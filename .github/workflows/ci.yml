@@ -78,7 +78,7 @@ jobs:
       # Every action pinned to a commit and every image to a digest, so a moved tag cannot change what runs here
       - run: cargo xtask check-workflows
       # The release's third-party notices, held to the lockfile, libghostty-vt's licenses and the toolchain
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-about@0.9.3
       - run: cargo xtask check-notices
@@ -87,7 +87,7 @@ jobs:
       # gate cannot notice that about itself. It belongs here rather than in `mutants.yml`, whose jobs are
       # scoped to the Rust a change touches: an exclusion is edited in a `.toml`, which that scope skips.
       # The binary is installed for this one step; `install-action` fetches a prebuilt one.
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-mutants@27.1.0
       - run: cargo xtask check-exclusions
@@ -130,7 +130,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-nextest@0.9.148
       # **macOS and Windows are linted where they are built.** `checks` lints Linux, where `cfg(windows)` and
