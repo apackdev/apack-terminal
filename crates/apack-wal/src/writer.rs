@@ -1013,6 +1013,13 @@ pub struct WalWorker;
 impl WalWorker {
     /// Spawns a background thread owning `writer` with bounded backlog shedding.
     pub fn spawn(writer: WalWriter) -> WalHandle {
+        Self::spawn_with_rollover_wake(writer, || {})
+    }
+
+    /// Also wakes the owner when a rollover first becomes pending, after publishing the hint.
+    /// The callback runs on the writer thread outside the queue lock. It must only signal
+    /// the owner, never wait for the owner or the worker.
+    pub fn spawn_with_rollover_wake(writer: WalWriter, wake: impl Fn() + Send + 'static) -> WalHandle {
         let max_backlog = writer.config().max_backlog_bytes;
         let max_blob = writer.config().max_blob_bytes();
         let writer_state = Some(writer.claim.state());
@@ -1051,6 +1058,7 @@ impl WalWorker {
                 worker_shared,
                 worker_failed,
                 worker_rollover,
+                &wake,
                 worker_has_refused,
                 worker_refused,
                 worker_headroom,
@@ -1104,12 +1112,6 @@ pub(crate) fn try_coalesce_output(
     true
 }
 
-fn note_rollover_hint(rollover_needed: &AtomicBool, hint: RolloverHint) {
-    if hint == RolloverHint::NeedKeyframe {
-        rollover_needed.store(true, Ordering::Release);
-    }
-}
-
 const MAX_REFUSED_LIVE_BLOBS: usize = 256;
 
 /// Outcome of draining asynchronously refused live-blob hashes from [`WalHandle`].
@@ -1146,11 +1148,24 @@ fn run_worker_loop(
     shared: Arc<(Mutex<QueueState>, Condvar)>,
     failed: Arc<AtomicBool>,
     rollover_needed: Arc<AtomicBool>,
+    wake: &dyn Fn(),
     has_refused_live_blobs: Arc<AtomicBool>,
     refused_live_blobs: Arc<Mutex<RefusedBlobState>>,
     live_blob_headroom_freed: Arc<AtomicBool>,
     completed_blob_seq: Arc<AtomicU64>,
 ) {
+    // The shard may already have chosen its idle timeout when this write completes.
+    // Publish before signalling, and coalesce requests until the owner takes the hint.
+    let request_rollover = || {
+        if !rollover_needed.swap(true, Ordering::Release) {
+            wake();
+        }
+    };
+    let note_rollover_hint = |hint| {
+        if hint == RolloverHint::NeedKeyframe {
+            request_rollover();
+        }
+    };
     let mut sticky_error: Option<String> = None;
 
     loop {
@@ -1184,7 +1199,7 @@ fn run_worker_loop(
                     None => match writer.flush_active_gaps(writer.last_at_ms, MAX_SEGMENT_FILE_BYTES) {
                         Ok(true) => Ok(()),
                         Ok(false) => {
-                            rollover_needed.store(true, Ordering::Release);
+                            request_rollover();
                             Err("pending WAL gap requires a new segment".to_owned())
                         }
                         Err(err) => {
@@ -1229,39 +1244,31 @@ fn run_worker_loop(
                     }
                     WorkerCmd::Output { at_ms, bytes, vt_at_ground } => {
                         if writer.active_segment_id().is_some() {
-                            writer
-                                .record_output(at_ms, &bytes, vt_at_ground)
-                                .map(|hint| note_rollover_hint(&rollover_needed, hint))
+                            writer.record_output(at_ms, &bytes, vt_at_ground).map(note_rollover_hint)
                         } else {
-                            rollover_needed.store(true, Ordering::Release);
+                            request_rollover();
                             Ok(())
                         }
                     }
                     WorkerCmd::Resize { at_ms, size, cell_px } => {
                         if writer.active_segment_id().is_some() {
-                            writer
-                                .record_resize(at_ms, size, cell_px)
-                                .map(|hint| note_rollover_hint(&rollover_needed, hint))
+                            writer.record_resize(at_ms, size, cell_px).map(note_rollover_hint)
                         } else {
-                            rollover_needed.store(true, Ordering::Release);
+                            request_rollover();
                             Ok(())
                         }
                     }
                     WorkerCmd::Marks { at_ms, key, last_seq } => {
                         if writer.active_segment_id().is_some() {
-                            writer
-                                .record_marks(at_ms, key, last_seq)
-                                .map(|hint| note_rollover_hint(&rollover_needed, hint))
+                            writer.record_marks(at_ms, key, last_seq).map(note_rollover_hint)
                         } else {
-                            rollover_needed.store(true, Ordering::Release);
+                            request_rollover();
                             Ok(())
                         }
                     }
                     WorkerCmd::BacklogGap { at_ms, dropped_bytes } => {
                         if writer.active_segment_id().is_some() {
-                            writer
-                                .record_gap(at_ms, dropped_bytes, GapReason::BacklogOverflow)
-                                .map(|hint| note_rollover_hint(&rollover_needed, hint))
+                            writer.record_gap(at_ms, dropped_bytes, GapReason::BacklogOverflow).map(note_rollover_hint)
                         } else {
                             Ok(())
                         }

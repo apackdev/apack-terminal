@@ -36,6 +36,11 @@ use super::replay::{
 use super::{DEFAULT_SCROLLBACK_LINES, End, LivePty, LiveSession, ReactorEvent, ShardRunner};
 
 impl ShardRunner {
+    pub(super) fn spawn_wal(&self, writer: WalWriter) -> apack_wal::WalHandle {
+        let wake = self.self_wake.clone();
+        WalWorker::spawn_with_rollover_wake(writer, move || wake.wake())
+    }
+
     pub(super) fn handle_spawn(
         &mut self,
         session_id: SessionId,
@@ -117,7 +122,7 @@ impl ShardRunner {
                 self.shared.wal_config,
                 self.shared.wal_registry.clone(),
             ) {
-                Ok(writer) => Some(WalWorker::spawn(writer)),
+                Ok(writer) => Some(self.spawn_wal(writer)),
                 Err(err) => {
                     self.emit(ReactorEvent::SpawnOrRewindFailed);
                     self.send_error(

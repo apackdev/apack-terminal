@@ -3078,12 +3078,58 @@ mod image_source_shard_tests {
     fn record_session(runner: &mut ShardRunner, sid: SessionId, dir: &std::path::Path, cfg: WalConfig) {
         let writer =
             apack_wal::WalWriter::open_or_create(dir, [9; 16], 1_000, cfg, runner.shared.wal_registry.clone()).unwrap();
+        let wal = runner.spawn_wal(writer);
         let sess = runner.sessions.get_mut(&sid).unwrap();
         let kf = super::super::replay::capture_keyframe(&sess.machine, &runner.shared.engine_abi_hash);
-        let wal = apack_wal::WalWorker::spawn(writer);
         assert!(wal.start_segment(1_000, kf));
         sess.wal = Some(wal);
         sess.wal_has_segment = true;
+    }
+
+    #[test]
+    fn rollover_after_the_idle_check_wakes_the_shard_once_per_request() {
+        fn take_wake(runner: &mut ShardRunner) -> bool {
+            #[cfg(unix)]
+            {
+                runner.poller.poll(&mut Vec::new(), Some(Duration::ZERO)).unwrap()
+            }
+            #[cfg(windows)]
+            {
+                std::mem::take(&mut runner.mailbox.lock().unwrap().woken)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut runner, _rx) = make_test_runner();
+        let sid = SessionId::new(1).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        let cfg = WalConfig { segment_target_bytes: apack_wal::MIN_SEGMENT_TARGET_BYTES, ..WalConfig::default() };
+        record_session(&mut runner, sid, dir.path(), cfg);
+        runner.sessions.get_mut(&sid).unwrap().compressed_idle = true;
+        runner.sessions[&sid].wal.as_ref().unwrap().flush_barrier().unwrap();
+        assert_eq!(runner.compute_wait_timeout(TimestampMs::from_millis(0)), Duration::from_secs(5));
+        assert!(!take_wake(&mut runner));
+
+        // Complete the worker's write between choosing that timeout and entering the poll.
+        // Barriers make this order deterministic without sleeping or generating PTY traffic.
+        let write = |runner: &mut ShardRunner, time| {
+            let wal = runner.sessions[&sid].wal.as_ref().unwrap();
+            assert!(wal.write_output(time, vec![b'x'; 4096], true));
+            wal.flush_barrier().unwrap();
+            assert!(wal.rollover_needed());
+            take_wake(runner)
+        };
+        assert!(write(&mut runner, 1_001), "the first request must interrupt the poll");
+        assert!(!write(&mut runner, 1_002), "the same pending request needs no second wake");
+
+        runner.run_tier2(TimestampMs::from_millis(2));
+        let wal = runner.sessions[&sid].wal.as_ref().unwrap();
+        wal.flush_barrier().unwrap();
+        assert!(!wal.rollover_needed());
+        assert!(write(&mut runner, 1_003), "a new request must wake the shard again");
+        runner.sessions.get_mut(&sid).unwrap().wal.take().unwrap().shutdown().unwrap();
+        let reader = WalReader::open(dir.path(), &runner.shared.wal_registry).unwrap();
+        assert_eq!(reader.segments().len(), 2);
     }
 
     /// The output records of `dir`'s latest segment, joined.

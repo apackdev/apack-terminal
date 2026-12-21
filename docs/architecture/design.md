@@ -333,6 +333,11 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   bytes inside a record can never spoof a sealed footer), and syncs the directory. Sealed historical segments
   verify via their SHA-256 footer; the tail/active segment and any live claimed directory always verify
   sequentially and truncate torn tails cleanly at `valid_records_end`.
+- **Rollover after a burst.** When the writer first requests a new keyframe it wakes the owning
+  shard. A request can arrive just after the shard has checked the flag and chosen its idle timeout.
+  The wake survives that race on both the Unix poller and the Windows mailbox. Further writes share
+  the pending request until the shard takes it. The shard still waits for a ground boundary before
+  capturing the keyframe.
 - **One writer per recording, across processes:** a writer takes an exclusive OS lock on `<dir>/.lock`
   (`File::try_lock`: `flock` on Unix, `LockFileEx` on Windows) before it recovers or writes anything, and holds
   it for its life; the in-process `RecordingRegistry` cannot see another broker, so without the lock a second
