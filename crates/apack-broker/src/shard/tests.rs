@@ -682,7 +682,7 @@ mod image_source_shard_tests {
                     quiet: ImageQuiet::No,
                 },
             });
-            sess.pending_image_tail = b"DROPPED".to_vec();
+            sess.pending_image_tail = b"\x1b\\BUFFERED_".to_vec();
         }
         runner.end_session(sid2, End::Kill);
         {
@@ -692,8 +692,10 @@ mod image_source_shard_tests {
             assert!(sess.pending_image_tail.is_empty());
             assert_ne!(sess.image_ticket, 600);
         }
-        runner.ingest_pty_bytes(sid2, b"TEARDOWN_AFTER_PENDING");
-        assert!(runner.sessions[&sid2].machine.vt().text_of(full_span, 4096).contains("TEARDOWN_AFTER_PENDING"));
+        ingest_over_turns(&mut runner, sid2, b"TEARDOWN_AFTER_PENDING");
+        assert!(
+            runner.sessions[&sid2].machine.vt().text_of(full_span, 4096).contains("BUFFERED_TEARDOWN_AFTER_PENDING")
+        );
 
         // Direct check of `drain_tail_pty_bytes` on a real Unix PTY master (no poller reads first).
         #[cfg(unix)]
@@ -2692,8 +2694,8 @@ mod image_source_shard_tests {
         insert_filled_session(&mut runner, hostile, false, 10_000);
         insert_filled_session(&mut runner, reference, false, 10_000);
 
-        // Repeated valid 24x24 Kitty uploads (~3.1 KiB each): tens of milliseconds of PNG encoding,
-        // far past a turn's 4 ms, and each slice costs > 500 µs so slice size shrinks below 4 KiB.
+        // Each upload ends with an expensive inflate, followed by cheap slices of the next
+        // upload. The slice size can grow back before the first turn ends.
         let mut storm = costly_vt_storm(32);
         storm.extend_from_slice(b"STORM_DONE");
 
@@ -2705,7 +2707,7 @@ mod image_source_shard_tests {
         assert!(!sess.vt_backlog.is_empty(), "what the budget left unfed waits for the next turn");
         assert!(sess.vt_backlog.len() < storm.len(), "the turn fed part of the storm");
         assert!(!sess.may_read_pty(1), "its PTY is not read again this turn");
-        assert!(sess.vt_budget.slice() < VT_SLICE_MAX_BYTES, "costly slices shrink the next ones");
+        let mut saw_shrink = sess.vt_budget.slice() < VT_SLICE_MAX_BYTES;
 
         // Output arriving while a backlog waits goes behind it.
         runner.ingest_pty_bytes(hostile, b"\r\nAFTER_STORM");
@@ -2721,7 +2723,9 @@ mod image_source_shard_tests {
             let sess = &runner.sessions[&hostile];
             assert!(sess.vt_backlog.len() < before, "every turn feeds some of the backlog");
             assert!(sess.vt_budget.slices() >= 1);
+            saw_shrink |= sess.vt_budget.slice() < VT_SLICE_MAX_BYTES;
         }
+        assert!(saw_shrink, "costly slices shrink the next ones");
         assert!(runner.sessions[&hostile].vt_budget.paused_turns() >= 2, "later turns paused too");
         assert!(runner.sessions[&hostile].may_read_pty(turns + 1));
 
@@ -3058,6 +3062,58 @@ mod image_source_shard_tests {
             .flatten()
             .copied()
             .collect()
+    }
+
+    #[test]
+    fn cancelling_named_image_preserves_queued_output_before_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("px.rgba");
+        std::fs::write(&img, [0xaau8; 16]).unwrap();
+        let b64 = String::from_utf8(encoded(img.to_string_lossy().as_bytes())).unwrap();
+        for (end, suffix) in [(End::Kill, "\x1b\\TEXT"), (End::HangUp, "\x1b\\TEXT"), (End::Kill, "\x1b[32mTEXT")] {
+            let (mut runner, rx) = make_test_runner();
+            let sid = SessionId::new(1).unwrap();
+            insert_image_session(&mut runner, sid, true);
+            let rec = tempfile::tempdir().unwrap();
+            record_session(&mut runner, sid, rec.path(), WalConfig::default());
+            runner.sessions.get_mut(&sid).unwrap().raw_output_subs.insert(StreamAttachmentId::new(1).unwrap());
+            let input = format!("\x1b_Ga=T,f=32,s=2,v=2,i=7,t=f;{b64}{suffix}");
+            ingest_over_turns(&mut runner, sid, input.as_bytes());
+            assert!(runner.sessions[&sid].pending_image.is_some());
+            if end == End::HangUp {
+                // Let the worker deliver the body, but cancel before Tier 1 can feed it.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while runner.sessions[&sid].pending_image.is_some() {
+                    assert!(Instant::now() < deadline);
+                    runner.drain_mailbox();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(runner.sessions[&sid].pending_image_feed.is_some());
+            }
+            runner.ingest_pty_bytes(sid, b"_QUEUED");
+            let sess = runner.sessions.get_mut(&sid).unwrap();
+            sess.vt_budget.charge(VT_TURN_BUDGET);
+            sess.reaped_exit = Some((Some(0), None));
+            runner.end_session(sid, end);
+            assert!(runner.sessions.contains_key(&sid), "exit must wait for already-read bytes");
+            runner.turn += 1;
+            runner.feed_vt_backlogs();
+            let text = cursor_text(&runner, sid);
+            assert!(text.starts_with("TEXT_QUEUED"), "{text:?}");
+            runner.try_reap_session(sid);
+            assert!(!runner.sessions.contains_key(&sid));
+            let raw: Vec<_> = rx
+                .try_iter()
+                .filter_map(|e| match e {
+                    ReactorEvent::PublishRawOutput { bytes, .. } => Some(bytes),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert_eq!(raw, format!("{input}_QUEUED").as_bytes());
+            assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));
+            assert!(recorded_output(&runner, rec.path()).ends_with(b"TEXT_QUEUED"));
+        }
     }
 
     /// Audit finding 28: a session killed while a Kitty file load is pending (the recording's last

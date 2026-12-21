@@ -138,7 +138,9 @@ impl ShardRunner {
         // image load, mid-Tier-1 image feed, or mid-scan), abort it with CAN (0x18) so subsequent
         // teardown output is not swallowed inside the unclosed APC string. Fed like any output, so
         // the recording, whose last bytes opened that APC, is closed too.
+        let mut st = Vec::new();
         if let Some(feed) = sess.pending_image_feed.take() {
+            st = feed.st;
             if feed.is_query {
                 sess.machine.vt_mut().set_kitty_command_bytes(None);
             }
@@ -150,6 +152,8 @@ impl ShardRunner {
                 sess.pending_wal_rollover = true;
             }
         } else if sess.pending_image.is_some() || sess.image_scanner.as_ref().is_some_and(ImageScanner::reading) {
+            let st_len = super::images::leading_st_len(&sess.pending_image_tail);
+            st = sess.pending_image_tail.drain(..st_len).collect();
             sess.feed_vt(&[0x18], |machine, _, input| {
                 machine.vt_mut().feed(input, &mut Vec::new());
                 (input.len(), ())
@@ -161,7 +165,13 @@ impl ShardRunner {
         sess.image_scanner = None;
         sess.image_ticket = sess.image_ticket.wrapping_add(1);
         sess.pending_image = None;
-        sess.pending_image_tail.clear();
+        // CAN closed the APC for the VT and WAL. Raw readers still need the original terminator.
+        // A lone ESC may introduce another sequence or a split ST, so feed it with the rest of
+        // the already-read output, ahead of any teardown bytes and before finalizing exit.
+        if st == b"\x1b" {
+            sess.vt_backlog.append(&mut st);
+        }
+        sess.vt_backlog.append(&mut sess.pending_image_tail);
         // Unpause PTY reads during teardown so macOS/BSD kernel `ttydrain()` cannot wedge an
         // exiting child in `?Es` state waiting for unread master PTY bytes!
         sess.paused_by_stream = false;
@@ -169,6 +179,7 @@ impl ShardRunner {
         sess.paused_by_pty_inflight = false;
         #[cfg(unix)]
         let raw_pid = sess.pid.map(|p| p.pid() as u32);
+        self.publish_pty_output(session_id, &st);
         self.sync_pty_interest(session_id);
 
         #[cfg(unix)]

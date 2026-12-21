@@ -40,7 +40,7 @@ pub(super) struct PendingImageFeed {
     body: Body,
     pending_chunks: VecDeque<Vec<u8>>,
     offset: usize,
-    st: Vec<u8>,
+    pub(super) st: Vec<u8>,
     pub(super) is_query: bool,
 }
 
