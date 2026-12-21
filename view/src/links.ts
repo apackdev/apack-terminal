@@ -226,22 +226,6 @@ function runsContiguous(row: PackedRow, leftIdx: number, rightIdx: number): bool
   return (leftCol & 0xffff) + (leftCol >>> 16) === (rightCol & 0xffff)
 }
 
-function hasPieceAt(row: PackedRow, col: number): boolean {
-  const pieces = row.pieces
-  if (!pieces || pieces.length === 0) return false
-  for (const piece of pieces) {
-    if (col >= piece.colStart && col < piece.colStart + piece.colLen) return true
-  }
-  return false
-}
-
-function firstCellWidthAtZero(row: PackedRow | undefined): number {
-  if (!row || row.runs.length < 4) return 0
-  if ((row.runs[0]! & 0xffff) !== 0) return 0
-  const cells = rowCells(row)
-  return cells[0]?.col === 0 ? cells[0]!.width : 0
-}
-
 /**
  * The link at a cell of a `PackedRow`, if there is one.
  *
@@ -317,9 +301,16 @@ export function linkAt(
     const part = joined[pIdx]!
     const cells = part === row ? targetCells : rowCells(part)
     const starts: number[] = []
+    const skipWrapSpacer =
+      columns !== undefined && pIdx + 1 < joined.length && isWrapped(part) && (part.flags & RowFlag.WRAP_SPACER) !== 0
+    const maxCol = columns !== undefined ? columns - 1 : -1
     let col = 0
     for (let i = 0; i < cells.length; i += 1) {
       const c = cells[i]!
+      if (skipWrapSpacer && c.col === maxCol) {
+        starts.push(-1)
+        continue
+      }
       if (c.col > col) text += ' '.repeat(c.col - col)
       starts.push(text.length)
       text += c.text
@@ -327,11 +318,10 @@ export function linkAt(
     }
     // Pad omitted trailing cells (e.g., blank cells or unresolved Kitty placeholders) on wrapped
     // rows up to `columns` so plain-text URLs cannot be spliced across invisible gaps (`B4`),
-    // while preserving 1-column `SPACER_HEAD` gaps before a wrapped 2-cell wide character.
-    if (columns !== undefined && pIdx + 1 < joined.length && isWrapped(part) && col < columns) {
-      const wideWrapSpacer =
-        columns - col === 1 && !hasPieceAt(part, columns - 1) && firstCellWidthAtZero(joined[pIdx + 1]) === 2
-      if (!wideWrapSpacer) text += ' '.repeat(columns - col)
+    // while excluding an authoritative `RowFlag.WRAP_SPACER` cell at `columns - 1`.
+    if (columns !== undefined && pIdx + 1 < joined.length && isWrapped(part)) {
+      const padCols = skipWrapSpacer ? columns - 1 : columns
+      if (col < padCols) text += ' '.repeat(padCols - col)
     }
     parts.push({ row: part, cells, starts })
   }
@@ -410,14 +400,11 @@ export function linkRuns(
     last += 4
   }
 
-  const reachesRightEdge = (r: PackedRow, runIdx: number, nextRow: PackedRow): boolean => {
+  const reachesRightEdge = (r: PackedRow, runIdx: number): boolean => {
     if (columns === undefined) return true
     const word = r.runs[runIdx]!
     const endCol = (word & 0xffff) + (word >>> 16)
-    return (
-      endCol >= columns
-      || (endCol === columns - 1 && !hasPieceAt(r, columns - 1) && firstCellWidthAtZero(nextRow) === 2)
-    )
+    return endCol >= columns || (endCol === columns - 1 && (r.flags & RowFlag.WRAP_SPACER) !== 0)
   }
 
   const above: LinkRun[] = []
@@ -427,7 +414,7 @@ export function linkRuns(
     const previous = rowAt(top.line - 1)
     if (!previous || !isWrapped(previous) || previous.runs.length === 0) break
     const end = previous.runs.length - 4
-    if (runTarget(previous, end) !== target || !reachesRightEdge(previous, end, top)) break
+    if (runTarget(previous, end) !== target || !reachesRightEdge(previous, end)) break
     let begin = end
     while (begin >= 4 && runTarget(previous, begin - 4) === target && runsContiguous(previous, begin - 4, begin)) {
       begin -= 4
@@ -447,7 +434,7 @@ export function linkRuns(
       || next.runs.length === 0
       || (next.runs[0]! & 0xffff) !== 0
       || runTarget(next, 0) !== target
-      || !reachesRightEdge(bottom, stop, next)
+      || !reachesRightEdge(bottom, stop)
     ) {
       break
     }

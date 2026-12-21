@@ -332,8 +332,21 @@ impl ShardRunner {
             let Some(&session_id) = self.token_to_session.get(&ev.token) else {
                 continue;
             };
-            if ev.writable {
+            if ev.writable || ev.hangup {
                 self.drain_pty_writes_for(session_id, true);
+            }
+            if ev.hangup {
+                // Level-triggered progress invariant: once the slave closes (`POLLHUP`/`EPOLLHUP`),
+                // a full slave input buffer can return `EAGAIN` without `POLLOUT` ever firing again.
+                // Latch `write_broken` and re-sync poller interest so a paused PTY drops to
+                // `Interest::NONE` instead of spinning the shard at 100% CPU.
+                if let Some(sess) = self.sessions.get_mut(&session_id) {
+                    let pending_after_drain = sess.machine.pty_write_len();
+                    if let Some(LivePty::Unix { write_broken, .. }) = sess.pty.as_mut() {
+                        *write_broken = unix_pty_write_broken_after_poll(*write_broken, ev.hangup, pending_after_drain);
+                    }
+                }
+                self.sync_pty_interest(session_id);
             }
             if ev.readable || ev.hangup {
                 self.read_unix_pty_quantum(session_id);
@@ -714,4 +727,16 @@ pub(super) fn record_wal_marks_with(
 #[cfg(unix)]
 pub(crate) const fn unix_pty_interest(paused: bool, write_broken: bool, pending_writes: usize) -> Interest {
     Interest { readable: !paused, writable: !write_broken && pending_writes != 0 }
+}
+
+/// Computes the post-poll `write_broken` latch on Unix PTYs: if the slave hung up (`POLLHUP`/
+/// `EPOLLHUP`) and queued writes still could not drain, latches `write_broken` so `Interest::WRITE`
+/// is disarmed instead of spinning in a level-triggered poll loop.
+#[cfg(unix)]
+pub(crate) const fn unix_pty_write_broken_after_poll(
+    write_broken: bool,
+    hangup: bool,
+    pending_writes_after_drain: usize,
+) -> bool {
+    write_broken || (hangup && pending_writes_after_drain != 0)
 }

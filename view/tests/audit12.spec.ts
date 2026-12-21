@@ -71,7 +71,7 @@ describe('Audit-12 View regressions', () => {
         { start: { line: 1, col: 0 }, end: { line: 1, col: 2 } },
       ],
       truncated: false,
-    })
+    }, true)
     foundEvents.length = 0
     search.findNext(1)
     expect(foundEvents).toEqual([{ current: 2, total: 2 }])

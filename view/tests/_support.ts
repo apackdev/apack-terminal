@@ -32,6 +32,7 @@ export function row(
   options: {
     readonly style?: number
     readonly wrapped?: boolean
+    readonly wrapSpacer?: boolean
     readonly prompt?: boolean
     readonly hasBlink?: boolean
     readonly styles?: readonly StyleSpec[]
@@ -45,6 +46,7 @@ export function row(
   const linkIdx = options.linkIdx ?? 0
   const flags =
     (options.wrapped ? RowFlag.WRAPPED : 0)
+    | (options.wrapSpacer ? RowFlag.WRAP_SPACER : 0)
     | (options.prompt ? RowFlag.PROMPT : 0)
     | (options.hasBlink ? RowFlag.HAS_BLINK : 0)
     | (options.pieces && options.pieces.length > 0 ? RowFlag.HAS_PLACEHOLDER : 0)

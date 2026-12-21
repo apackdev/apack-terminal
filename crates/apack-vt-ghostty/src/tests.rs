@@ -1751,7 +1751,7 @@ fn vt_ghostty_seams_placement_geometry_bounded_batch_ffi_guard_poison_and_sealed
         end: CellPos { line: meta.total_lines() - 1, col: meta.size.cols.get() - 1 },
     };
     let extracted = w_vt.text_of_batched(full_span, 10_000, 2);
-    assert_eq!(extracted.trim_end_matches('\n'), format!("FIRST\n{wrapped_line}\nSECOND"));
+    assert_eq!(extracted, format!("FIRST\n{wrapped_line}\nSECOND"));
     // Even a caller span ending mid-wrap (row 4 = `"dddd      "`) MUST still trim preceding `"FIRST   "`
     // while preserving the interior spaces at the end of row 4!
     let mid_wrap_span = CellSpan { start: CellPos { line: 0, col: 0 }, end: CellPos { line: 4, col: 9 } };
@@ -3998,14 +3998,27 @@ fn audit9_r2_vt_h1_bypasses_and_b4_wrapped_tail_blank() {
     let mut rows = Vec::new();
     vt_w.extract_viewport_rows(&[0, 1], &mut rows);
     assert_ne!(rows[0].flags & PackedRow::FLAG_WRAPPED, 0);
+    assert_ne!(rows[0].flags & PackedRow::FLAG_WRAP_SPACER, 0, "true SPACER_HEAD must set FLAG_WRAP_SPACER");
     let spacer_end = rows[0].runs.last().map_or(0, |r| r.col_start + r.col_len);
     assert_eq!(spacer_end, 19, "true SPACER_HEAD at cols-1 must remain omitted");
+
+    // Styled `SPACER_HEAD` (non-default background) must BOTH emit the styled tail run for
+    // painting AND set `FLAG_WRAP_SPACER` so local text/word/link extractors skip column `cols - 1`.
+    let mut vt_styled = mk_vt(10);
+    vt_styled.feed("\x1b[44mabcdefghi界".as_bytes(), &mut ev);
+    rows.clear();
+    vt_styled.extract_viewport_rows(&[0, 1], &mut rows);
+    assert_ne!(rows[0].flags & PackedRow::FLAG_WRAPPED, 0);
+    assert_ne!(rows[0].flags & PackedRow::FLAG_WRAP_SPACER, 0, "styled SPACER_HEAD must set FLAG_WRAP_SPACER");
+    let styled_end = rows[0].runs.last().map_or(0, |r| r.col_start + r.col_len);
+    assert_eq!(styled_end, 10, "styled SPACER_HEAD run must be emitted for background painting");
 
     let mut vt_ph = mk_vt(20);
     vt_ph.feed(format!("https://example.com{PLACEHOLDER}\u{FF0E}evil.com").as_bytes(), &mut ev);
     rows.clear();
     vt_ph.extract_viewport_rows(&[0, 1], &mut rows);
     assert_ne!(rows[0].flags & PackedRow::FLAG_WRAPPED, 0);
+    assert_eq!(rows[0].flags & PackedRow::FLAG_WRAP_SPACER, 0, "unresolved placeholder must not set FLAG_WRAP_SPACER");
     assert!(rows[0].pieces.is_empty(), "unresolved placeholder has no piece");
     let ph_end = rows[0].runs.last().map_or(0, |r| r.col_start + r.col_len);
     assert_eq!(ph_end, 20, "unresolved placeholder at cols-1 must emit explicit space run");
@@ -4684,4 +4697,90 @@ fn audit12_png_exif_cap_image_store_encoding_and_snapshot_anim_frames() {
         "trailerless snapshot must count base + animation frames, got {}",
         vt_ok.stored_images_tracked()
     );
+}
+
+#[test]
+fn audit_16_text_of_batched_chunk_invariance_and_ris_resets_title() {
+    let mut ev = Vec::new();
+
+    // 1. Chunk-invariance law: `text_of_batched(span, cap, k)` must equal single-batch output
+    //    across interior blank lines, leading blank lines, trailing blank lines, soft-wrapped
+    //    trailing spaces, and wide-terminal (`1000` cols -> 5-row batch) boundaries.
+    let cases: &[(&str, u16, u16, &[u8])] = &[
+        ("interior_blanks", 20, 10, b"hello\r\n\r\n\r\n\r\n\r\nworld"),
+        ("leading_blanks", 20, 10, b"\r\n\r\n\r\nhello"),
+        ("trailing_blanks", 20, 10, b"hello\r\n\r\n\r\n\r\n"),
+        ("all_blanks", 20, 8, b"\r\n\r\n\r\n"),
+        ("mixed_blanks_and_wrap", 10, 12, b"\r\n\r\nalpha\r\n\r\n\r\n1234567890abcdef\r\n\r\n\r\nomega\r\n\r\n"),
+        ("soft_wrapped_trailing_spaces", 10, 10, b"hi\r\nabc          \r\ndef\r\n"),
+        ("soft_wrapped_3row_trailing_spaces", 10, 10, b"hi\r\nabc                      \r\ndef\r\n"),
+        ("soft_wrapped_only_spaces", 10, 10, b"hi\r\n               \r\ndef\r\n"),
+        ("soft_wrapped_only_spaces_at_end", 10, 10, b"hi\r\n               "),
+        ("written_spaces_trailing", 10, 10, b"hi\r\n   \r\n   \r\n"),
+        ("written_spaces_only", 10, 10, b"   \r\n   \r\n"),
+        ("wrapped_from_line_zero", 10, 5, b"1234567890123456789012345"),
+        ("wide_1000_cols", 1000, 12, b"hello\r\n\r\n\r\n\r\n\r\nworld\r\n\r\n"),
+    ];
+    for &(name, cols, rows, stream) in cases {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(cols, rows))).unwrap();
+        vt.feed(stream, &mut ev);
+        let meta = vt.meta();
+        let full = CellSpan {
+            start: CellPos { line: 0, col: 0 },
+            end: CellPos { line: meta.total_lines() - 1, col: cols - 1 },
+        };
+        let reference = vt.text_of_batched(full, 65_536, u64::MAX);
+        for &batch_lines in &[1u64, 2, 3, 4, 5, 64] {
+            let got = vt.text_of_batched(full, 65_536, batch_lines);
+            assert_eq!(got, reference, "chunk-invariance violated for case `{name}` with batch_lines={batch_lines}");
+        }
+        // Also verify `vt.text_of` (production entry point) matches the single-batch reference.
+        assert_eq!(vt.text_of(full, 65_536), reference, "text_of diverged for `{name}`");
+        // Verify byte-cap truncation consistency across batch sizes.
+        for cap in [0usize, 1, 3, 7, 12] {
+            let expected_cap = &reference[..reference.floor_char_boundary(cap)];
+            for &batch_lines in &[1u64, 2, 3, 5] {
+                let got_cap = vt.text_of_batched(full, cap, batch_lines);
+                assert_eq!(
+                    got_cap, expected_cap,
+                    "truncated chunk-invariance violated for `{name}` cap={cap} batch_lines={batch_lines}"
+                );
+            }
+        }
+    }
+
+    // Explicit sanity checks for the exact Audit-16 repros:
+    let mut vt_wide = GhosttyEngine::new(GhosttyConfig::new(grid(1000, 10))).unwrap();
+    vt_wide.feed(b"hello\r\n\r\n\r\n\r\n\r\nworld", &mut ev);
+    assert_eq!(
+        vt_wide.text_of(CellSpan { start: CellPos { line: 0, col: 0 }, end: CellPos { line: 5, col: 999 } }, 4096),
+        "hello\n\n\n\n\nworld"
+    );
+
+    // 2. Dirty-everything RIS (`ESC c`) test: emits `VtEvent::Reset` (so `SessionMachine` clears
+    //    title and, in Claimed mode, CWD/running command), releases SyncOutput, clears palette/modes,
+    //    and preserves subsequent title changes in the same feed.
+    let mut vt_ris = GhosttyEngine::new(GhosttyConfig::new(grid(40, 8))).unwrap();
+    ev.clear();
+    vt_ris.feed(b"\x1b]2;my-title\x07\x1b]4;1;rgb:11/22/33\x07\x1b[?2004h\x1b[?2026hhello", &mut ev);
+    assert!(ev.iter().any(|e| matches!(e, VtEvent::Title(t) if t == "my-title")));
+    assert!(vt_ris.meta().modes.bracketed_paste);
+    assert!(!vt_ris.palette_overrides().palette.is_empty());
+
+    ev.clear();
+    vt_ris.feed(b"\x1bc", &mut ev);
+    assert!(
+        ev.iter().any(|e| matches!(e, VtEvent::Reset)),
+        "RIS must emit VtEvent::Reset so SessionMachine clears title and Claimed CWD; got {ev:?}"
+    );
+    assert!(ev.iter().any(|e| matches!(e, VtEvent::SyncOutput(false))), "RIS must release held SyncOutput; got {ev:?}");
+    assert!(!vt_ris.meta().modes.bracketed_paste);
+    assert!(vt_ris.palette_overrides().palette.is_empty());
+
+    // RIS followed by a new OSC 2 title in the same feed must preserve Reset before the fresh title.
+    ev.clear();
+    vt_ris.feed(b"\x1b]2;old\x07\x1bc\x1b]2;fresh\x07", &mut ev);
+    let reset_pos = ev.iter().position(|e| matches!(e, VtEvent::Reset)).expect("Reset emitted");
+    let fresh_pos = ev.iter().position(|e| matches!(e, VtEvent::Title(t) if t == "fresh")).expect("fresh title");
+    assert!(reset_pos < fresh_pos, "Reset must precede subsequent Title(\"fresh\"); got {ev:?}");
 }

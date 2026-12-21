@@ -326,12 +326,19 @@ pub(crate) fn extract_row(
             0
         };
 
+        // Record Ghostty's authoritative `SPACER_HEAD` at the right edge of a wrapped row so the
+        // view never has to guess from omitted cells (including styled or hyperlinked spacers).
+        let is_wrap_spacer = wrapped && col + 1 == safe_cols && wide == sys::CellWide::SPACER_HEAD;
+        if is_wrap_spacer {
+            row_flags |= PackedRow::FLAG_WRAP_SPACER;
+        }
         // Blank cell with default style and no hyperlink is omitted completely — EXCEPT the final
         // column of a wrapped row when it is NOT a `SPACER_HEAD` (e.g. an `ECH 1`-erased cell or
-        // an unresolved Kitty placeholder). Emitting an explicit `' '` run lets the view's wrapped
-        // link/text joiners distinguish true `SPACER_HEAD` padding from real trailing gaps (`B4`).
+        // an unresolved Kitty placeholder). Styled/hyperlinked `SPACER_HEAD` cells still emit a
+        // `' '` run so painters render their background/underline, while `FLAG_WRAP_SPACER` lets
+        // text/word/link extractors omit column `cols - 1` authoritatively.
         if text.len() == before {
-            let keep_wrapped_tail_blank = wrapped && col + 1 == safe_cols && wide != sys::CellWide::SPACER_HEAD;
+            let keep_wrapped_tail_blank = wrapped && col + 1 == safe_cols && !is_wrap_spacer;
             if !keep_wrapped_tail_blank && style == PackedStyle::default() && link_idx == 0 {
                 continue;
             }

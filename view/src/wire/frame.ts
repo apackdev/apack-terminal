@@ -3,11 +3,12 @@
  * `crates/apack-proto/src/frame.rs`.
  */
 import {
-  FIN_FRAME,
   FRAME_HEADER_LEN,
   INNER_HEADER_LEN,
   MAX_FRAME_PAYLOAD,
   WireError,
+  isUint8Array,
+  safeDescribe,
 } from './codec.ts'
 
 export interface FrameHeader {
@@ -28,16 +29,16 @@ export function encodeHeader(
   payloadLen: number,
 ): Uint8Array {
   if (!Number.isInteger(streamId) || streamId < 0 || streamId > 0xffff_ffff) {
-    throw new WireError('InvalidValue', `streamId out of range: ${streamId}`)
+    throw new WireError('InvalidValue', `streamId out of range: ${safeDescribe(streamId)}`)
   }
   if (!Number.isInteger(msgType) || msgType < 0 || msgType > 0xffff) {
-    throw new WireError('InvalidValue', `msgType out of range: ${msgType}`)
+    throw new WireError('InvalidValue', `msgType out of range: ${safeDescribe(msgType)}`)
   }
   if (!Number.isInteger(reqId) || reqId < 0 || reqId > 0xffff_ffff) {
-    throw new WireError('InvalidValue', `reqId out of range: ${reqId}`)
+    throw new WireError('InvalidValue', `reqId out of range: ${safeDescribe(reqId)}`)
   }
   if (!Number.isInteger(payloadLen) || payloadLen < 0) {
-    throw new WireError('InvalidValue', `payloadLen out of range: ${payloadLen}`)
+    throw new WireError('InvalidValue', `payloadLen out of range: ${safeDescribe(payloadLen)}`)
   }
   if (payloadLen > MAX_FRAME_PAYLOAD) {
     throw new WireError('FrameTooLarge', `wire frame payload ${payloadLen} bytes exceeds limit`)
@@ -57,6 +58,9 @@ export function encodeFrame(
   reqId: number,
   payload: Uint8Array,
 ): Uint8Array {
+  if (!isUint8Array(payload)) {
+    throw new WireError('InvalidValue', 'frame payload must be a Uint8Array')
+  }
   const header = encodeHeader(streamId, msgType, reqId, payload.length)
   if (payload.length === 0) return header
   const out = new Uint8Array(FRAME_HEADER_LEN + payload.length)
@@ -66,7 +70,7 @@ export function encodeFrame(
 }
 
 export function encodeFin(): Uint8Array {
-  return FIN_FRAME.slice()
+  return new Uint8Array(4)
 }
 
 type DecoderState =

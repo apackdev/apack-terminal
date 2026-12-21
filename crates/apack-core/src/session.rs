@@ -878,6 +878,15 @@ impl<V: VtEngine> SessionMachine<V> {
                     saw_epoch_event = true;
                     self.marks.on_epoch_change();
                 }
+                VtEvent::Reset => {
+                    self.title.clear();
+                    mark_effects.clear();
+                    let _ = self.marks.on_reset(at_ms, &mut mark_effects);
+                    if mark_effects.iter().any(|m| matches!(m, MarkEffect::CommandFinished(_))) {
+                        status_effects.clear();
+                        self.statuses.clear_active_on_command_finished(&mut status_effects);
+                    }
+                }
                 VtEvent::Osc133 { payload, cursor_line } => {
                     mark_effects.clear();
                     self.marks.on_osc133(&payload, cursor_line, at_ms, &mut mark_effects);
@@ -1215,6 +1224,18 @@ impl<V: VtEngine> SessionMachine<V> {
                 VtEvent::EpochChanged => {
                     saw_epoch_event = true;
                     self.marks.on_epoch_change();
+                }
+                VtEvent::Reset => {
+                    if !self.title.is_empty() {
+                        self.title.clear();
+                        self.broadcast_event(BrokerMsg::Title { title: String::new() }, effects);
+                    }
+                    let mut mark_effects = Vec::new();
+                    let cwd_cleared = self.marks.on_reset(wall, &mut mark_effects);
+                    self.apply_mark_effects(mark_effects, Some(&mut pending_verify), Some(now), effects);
+                    if cwd_cleared {
+                        self.broadcast_event(BrokerMsg::CwdChanged { cwd: String::new() }, effects);
+                    }
                 }
                 VtEvent::Osc133 { payload, cursor_line } => {
                     let mut mark_effects = Vec::new();
@@ -1819,12 +1840,15 @@ impl<V: VtEngine> SessionMachine<V> {
                 });
             }
             ClientMsg::Commands => {
+                // Deliver on the same FIFO `Event` lane as `CommandStarted` / `CommandFinished`
+                // so every pre-snapshot event (including delayed pre-epoch or evicted-burst events)
+                // arrives strictly before `CommandsReply` and every post-snapshot event arrives after.
                 effects.push(SessionEffect::Send {
                     conn,
                     stream_id: wire_stream,
                     attachment: att,
                     req_id,
-                    priority: OutboundPriority::Bulk,
+                    priority: OutboundPriority::Event,
                     msg: BrokerMsg::CommandsReply { commands: self.marks.commands() },
                 });
             }

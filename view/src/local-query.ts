@@ -126,16 +126,18 @@ export function localWordAt(store: RowStore, pos: CellPos, wordDelimiters: strin
   for (let line = logical.start.line; line <= logical.end.line; line += 1) {
     const row = store.row(line)
     const cells = row ? cellsOfRow(row) : []
-    const nextRow = line < logical.end.line ? store.row(line + 1) : undefined
-    const hasTrailingWideSpacer =
-      row !== undefined
-      && nextRow !== undefined
-      && !hasPieceAt(row, cols - 1)
-      && firstCellWidthAtZero(nextRow) === 2
+    const hasWrapSpacer = row !== undefined && (row.flags & RowFlag.WRAP_SPACER) !== 0
     let cursor = 0
     let cIdx = 0
     while (cursor < cols) {
       const next = cells[cIdx]
+      // Skip authoritative `SPACER_HEAD` at `cols - 1` (omitted or styled/hyperlinked) so words
+      // wrapping onto a wide char stay contiguous, unless the pointer literally targeted that cell.
+      if (hasWrapSpacer && cursor === cols - 1 && !(line === pos.line && pos.col === cursor)) {
+        if (next && next.col === cursor) cIdx += 1
+        cursor += 1
+        continue
+      }
       if (next && next.col === cursor) {
         if (line === pos.line && pos.col >= next.col && pos.col < next.col + next.width) {
           targetIdx = flat.length
@@ -144,13 +146,6 @@ export function localWordAt(store: RowStore, pos: CellPos, wordDelimiters: strin
         cursor += next.width
         cIdx += 1
       } else {
-        // Omit `SPACER_HEAD` at `cols - 1` before a wrapped 2-cell wide character so words
-        // wrapping onto a wide char stay contiguous (matching `localTextOf` and `linkAt`), unless
-        // the pointer literally targeted that trailing spacer cell itself.
-        if (hasTrailingWideSpacer && cursor === cols - 1 && !(line === pos.line && pos.col === cursor)) {
-          cursor += 1
-          continue
-        }
         if (line === pos.line && pos.col === cursor) {
           targetIdx = flat.length
         }
@@ -184,35 +179,21 @@ export function localWordAt(store: RowStore, pos: CellPos, wordDelimiters: strin
   }
 }
 
-function hasPieceAt(row: PackedRow, col: number): boolean {
-  const pieces = row.pieces
-  if (!pieces || pieces.length === 0) return false
-  for (const piece of pieces) {
-    if (col >= piece.colStart && col < piece.colStart + piece.colLen) return true
-  }
-  return false
-}
-
-function firstCellWidthAtZero(row: PackedRow | undefined): number {
-  if (!row || row.runs.length < 4) return 0
-  if ((row.runs[0]! & 0xffff) !== 0) return 0
-  const cells = cellsOfRow(row)
-  return cells[0]?.col === 0 ? cells[0]!.width : 0
-}
-
 function sliceRowText(
   row: PackedRow,
   fromCol: number,
   toColInclusive: number,
   trimTrailingSpaces: boolean,
-  wideWrapSpacer = false,
+  skipWrapSpacer = false,
 ): string {
+  const effectiveToCol = skipWrapSpacer ? toColInclusive - 1 : toColInclusive
+  if (effectiveToCol < fromCol) return ''
   const cells = cellsOfRow(row)
   let out = ''
   let col = fromCol
   for (const c of cells) {
     if (c.col + c.width <= fromCol) continue
-    if (c.col > toColInclusive) break
+    if (c.col > effectiveToCol) break
     if (c.col > col) {
       out += ' '.repeat(c.col - col)
       col = c.col
@@ -220,11 +201,8 @@ function sliceRowText(
     out += c.text
     col = c.col + c.width
   }
-  if (!trimTrailingSpaces && col <= toColInclusive) {
-    const missing = toColInclusive - col + 1
-    if (!(wideWrapSpacer && missing === 1)) {
-      out += ' '.repeat(missing)
-    }
+  if (!trimTrailingSpaces && col <= effectiveToCol) {
+    out += ' '.repeat(effectiveToCol - col + 1)
   }
   return trimTrailingSpaces ? out.replace(/[ ]+$/, '') : out
 }
@@ -244,12 +222,8 @@ export function localTextOf(store: RowStore, span: CellSpan): string | null {
     const fromCol = line === span.start.line ? span.start.col : 0
     const toCol = line === span.end.line ? span.end.col : maxCol
     const wrapped = (row.flags & RowFlag.WRAPPED) !== 0 && line < span.end.line
-    const wideWrapSpacer =
-      wrapped
-      && toCol === maxCol
-      && !hasPieceAt(row, maxCol)
-      && firstCellWidthAtZero(resolveLocalRow(store, line + 1)) === 2
-    parts.push(sliceRowText(row, fromCol, toCol, !wrapped, wideWrapSpacer))
+    const skipWrapSpacer = (row.flags & RowFlag.WRAP_SPACER) !== 0 && toCol === maxCol
+    parts.push(sliceRowText(row, fromCol, toCol, !wrapped, skipWrapSpacer))
     if (line < span.end.line && !wrapped) {
       parts.push('\n')
     }
@@ -265,11 +239,13 @@ export function localTextOfRect(store: RowStore, span: CellSpan): string | null 
   if (span.start.line < store.oldest || span.end.line >= store.end) return null
   const left = Math.min(span.start.col, span.end.col)
   const right = Math.max(span.start.col, span.end.col)
+  const maxCol = Math.max(0, store.columns - 1)
   const lines: string[] = []
   for (let line = span.start.line; line <= span.end.line; line += 1) {
     const row = resolveLocalRow(store, line)
     if (row === undefined) return null
-    lines.push(sliceRowText(row, left, right, true))
+    const skipWrapSpacer = (row.flags & RowFlag.WRAP_SPACER) !== 0 && right === maxCol
+    lines.push(sliceRowText(row, left, right, true, skipWrapSpacer))
   }
   return lines.join('\n')
 }

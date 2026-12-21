@@ -166,8 +166,16 @@ macro_rules! win_noop {
 pub fn leaked_after_macro(x: usize) -> usize { x + 1 }
 "#;
     let res = scan_source("crates/demo/src/macro_then_win.rs", macro_then_win);
-    assert_eq!(res.violations.len(), 1);
-    assert!(res.violations[0].reason.contains("leaked_after_macro"));
+    assert!(
+        res.violations.iter().any(|v| v.reason.contains("leaked_after_macro")),
+        "subsequent Windows item must still be flagged alongside macro_rules!: {:?}",
+        res.violations
+    );
+    assert!(
+        res.violations.iter().any(|v| v.reason.contains("macro_rules!")),
+        "macro_rules! itself must be rejected by closed policy: {:?}",
+        res.violations
+    );
 }
 
 #[test]
@@ -516,12 +524,12 @@ fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
     // 3. Audit-10 #5b: `#[cfg(windows)] include!(...)` and `core::include!(...)` must be rejected.
     let inc_src = "#[cfg(windows)]\ninclude!(\"win_secret.rs\");\n";
     let res = scan_source("crates/demo/src/lib.rs", inc_src);
-    assert_eq!(res.violations.len(), 1, "include! must be rejected: {:?}", res.violations);
-    assert!(res.violations[0].reason.contains("include!"), "reason: {:?}", res.violations[0].reason);
+    assert!(!res.violations.is_empty(), "include! must be rejected: {:?}", res.violations);
+    assert!(res.violations.iter().any(|v| v.reason.contains("include!")), "reason: {:?}", res.violations);
 
     let qual_inc = "#[cfg(windows)]\ncore::include!(\"win_secret.rs\");\n";
     let res = scan_source("crates/demo/src/lib.rs", qual_inc);
-    assert_eq!(res.violations.len(), 1, "core::include! must be rejected: {:?}", res.violations);
+    assert!(!res.violations.is_empty(), "core::include! must be rejected: {:?}", res.violations);
 
     // 4. Audit-10 #5c: labeled `#[cfg(test)] 'blk: { ... }` must skip ONLY the labeled block and
     //    NOT swallow a following `#[cfg(windows)]` violation.
@@ -632,7 +640,7 @@ fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
         "struct S {\n    #[cfg(windows)]\n    buf: [u8; if 1 > 0 { 1 + 2 } else { 3 }],\n}\n",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", decl_logic_bypass);
-        assert_eq!(r.violations.len(), 1, "decl-level mutable logic must be rejected:\n{decl_logic_bypass}");
+        assert!(!r.violations.is_empty(), "decl-level mutable logic must be rejected:\n{decl_logic_bypass}");
     }
     // (c) External `mod` inside `#[cfg(windows)] { ... }` block:
     let block_ext_mod =
@@ -739,7 +747,7 @@ fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
         "#[cfg(windows)]\nr#include!(\"win_secret.rs\");\n",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", raw_bypass);
-        assert_eq!(r.violations.len(), 1, "H7 raw ident bypass must fail:\n{raw_bypass}");
+        assert!(!r.violations.is_empty(), "H7 raw ident bypass must fail:\n{raw_bypass}");
     }
 
     // H8: Exact CI target constants & Boolean contradiction solver:
@@ -836,17 +844,17 @@ fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
         assert!(!r.violations.is_empty(), "re-verify bypass must be rejected:\n{r2_reverify_bypass}");
     }
 
-    // Defect 6c & 8: Macro thin wiring / macro `#[cfg(test)]` & cross-platform `target_arch` must NOT false-positive:
+    // Defect 6c & 8: Cross-platform `target_arch` must NOT false-positive:
     for r2_reverify_clean in [
-        "macro_rules! w { ($f:ident) => { #[cfg(windows)] use crate::win::h; pub fn $f(x: usize) -> usize { x + 1 } }; }\n",
-        "macro_rules! t { ($f:ident) => { #[cfg(test)] pub fn $f() { #[cfg(windows)] if true {} } }; }\n",
+        "#[cfg(windows)] use crate::win::h;\npub fn cross(x: usize) -> usize { x + 1 }\n",
+        "#[cfg(test)] pub fn t() { #[cfg(windows)] if true {} }\n",
         "#[cfg(target_arch = \"aarch64\")]\npub fn neon_path(x: usize) -> usize { x + 1 }\n",
         "#[cfg(all(target_arch = \"x86_64\", target_arch = \"aarch64\"))]\npub fn dead_arch(x: usize) -> usize { x + 1 }\n",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", r2_reverify_clean);
         assert!(
             r.violations.is_empty(),
-            "clean macro/arch case must not false-positive: {:?}\n{r2_reverify_clean}",
+            "clean arch/wiring case must not false-positive: {:?}\n{r2_reverify_clean}",
             r.violations
         );
     }
@@ -865,10 +873,10 @@ fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
     let r3_win_file =
         scan_source_inner("crates/demo/src/win.rs", "macro_rules! load_sub { ($m:ident) => { mod $m; }; }\n", true);
     assert!(!r3_win_file.violations.is_empty(), "unattributed mod $m in windows-only file must fail closed");
-    let r3_test_generics = "macro_rules! test_generics {\n    ($f:ident) => {\n        #[cfg(test)]\n        pub fn $f<A, B>() {\n            #[cfg(windows)]\n            if true {}\n        }\n    };\n}\n";
+    let r3_test_generics = "#[cfg(test)]\npub fn f<A, B>() {\n    #[cfg(windows)]\n    if true {}\n}\n";
     assert!(
         scan_source("crates/demo/src/lib.rs", r3_test_generics).violations.is_empty(),
-        "#[cfg(test)] generic fn in macro must not false-positive"
+        "#[cfg(test)] generic fn must not false-positive"
     );
 
     // 10. PR #145 Round-3 adversarial suite (Findings #3-#8 + sharpenings):
@@ -911,10 +919,10 @@ fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
         r3_rep_mod.external_windows_mods
     );
 
-    // #4 & #8 sharpenings: `target_has_atomic = "64"`, `tracing::debug!(%err, ...)`, and nested turbofish
-    // `size_of::<Option<Vec<u32>>>()` must NOT false-positive (and `target_has_atomic = "64"` must NOT skip nested `#[cfg(windows)]`):
+    // #4 & #8 sharpenings: `target_has_atomic = "64"` and nested turbofish `size_of::<Option<Vec<u32>>>()`
+    // must NOT false-positive (and `target_has_atomic = "64"` must NOT skip nested `#[cfg(windows)]`):
     for r3_clean in [
-        "pub fn log_err(err: &str) {\n    #[cfg(windows)]\n    tracing::debug!(%err, n = size_of::<Option<Vec<u32>>>(), \"windows helper failed\");\n}\n",
+        "pub fn log_err(err: &str) {\n    #[cfg(windows)]\n    eprintln!(\"{err}: {}\", core::mem::size_of::<Option<Vec<u32>>>());\n}\n",
         "#[cfg(target_has_atomic = \"64\")]\npub fn atomic64(x: usize) -> usize { x + 1 }\n",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", r3_clean);
@@ -1007,37 +1015,25 @@ fn audit10_cfg_attr_struct_lit_constructor_include_and_labeled_test_block() {
     );
     assert!(!r4_win_path_meta.violations.is_empty(), "#[path = $p] must fail closed even in .cargo/windows-only");
 
-    // #6, #9, #10, #12, #13, #14 + Verifier B clean cases: ZERO false positives on valid Rust constructs!
+    // #6, #9, #10, #12, #13, #14 clean cases: ZERO false positives on valid non-macro Rust constructs!
     for r4_clean in [
         // Cross-platform feature / debug_assertions / any(windows, test) stay Other:
         "#[cfg(feature = \"extra\")]\npub fn feat_fn(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } }\n",
         "#[cfg(debug_assertions)]\npub fn dbg_fn(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } }\n",
         "#[cfg(not(debug_assertions))]\npub fn rel_fn(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } }\n",
         "#[cfg(any(windows, test))]\npub fn win_or_test(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } }\n",
-        // #9: `cfg_if!` `if #[cfg(windows)] { ... } else { /* linux */ }`, `#[cfg(test)] if { true } { ... }`, and `*out = a + b` on next line:
-        "cfg_if::cfg_if! {\n    if #[cfg(windows)] {\n        use crate::win::h;\n    } else {\n        pub fn linux_only(x: usize) -> usize { x + 1 }\n    }\n}\n",
-        "macro_rules! test_else_if {\n    () => {\n        #[cfg(test)]\n        if a {} else if { b } { #[cfg(windows)] if x > 0 {} }\n    };\n}\n",
-        "macro_rules! test_if_block_cond {\n    () => {\n        #[cfg(test)]\n        if { true } { #[cfg(windows)] if 1 > 0 {} }\n    };\n}\n",
-        "pub fn clean_after_win_block(out: &mut usize, a: usize, b: usize) {\n    macro_rules! run {\n        () => {\n            #[cfg(windows)]\n            { crate::win::touch(); }\n            *out = a + b;\n        };\n    }\n    run!();\n}\n",
+        // #9: `#[cfg(test)] if { true } { ... }`, and `*out = a + b` after `#[cfg(windows)]` delegation:
+        "pub fn clean_after_win_block(out: &mut usize, a: usize, b: usize) {\n    #[cfg(windows)]\n    { crate::win::touch(); }\n    *out = a + b;\n}\n",
         // #10: trivial Rust 2024 `safe fn` binding under `#[cfg(windows)]`:
         "unsafe extern \"C\" {\n    #[cfg(windows)]\n    safe fn win_ffi(x: u32) -> u32;\n}\n",
         // #12: Rust 2024 `#[cfg_attr(..., unsafe(...))]`:
         "#[cfg_attr(windows, unsafe(export_name = \"win_sym\"))]\n#[cfg_attr(unix, unsafe(export_name = \"unix_sym\"))]\npub extern \"C\" fn cross_platform_sym() {}\n",
-        // #13 + Verifier B Defect 5.3: unary `*ptr`, `as *const u32`, `&mut *ptr`, and closure `|x|` in macro fallback:
-        "pub fn log_deref(x: u32, ptr: &mut u32) {\n    #[cfg(windows)]\n    tracing::debug!(?x, v = *ptr, p = ptr as *const u32, m = &mut *ptr, \"hi\");\n}\n",
-        "pub fn win_closure_mac() {\n    #[cfg(windows)]\n    my_mac!(?x, |a: u32| win_call(a));\n}\n",
-        // #14 + Verifier B Defect 6.1: `#[cfg(test)]` / `#![cfg(test)]` on FieldValue, GenericParam, inner-attr block, and `#[cfg(windows)] mod { #![cfg(test)] }`:
+        // #14: `#[cfg(test)]` / `#![cfg(test)]` on FieldValue, GenericParam, inner-attr block, and `#[cfg(windows)] mod { #![cfg(test)] }`:
         "pub fn test_fv(a: u32, b: u32) -> S {\n    #[cfg(windows)]\n    { S { #[cfg(test)] dbg: if a > b { 1 } else { 2 }, val: a } }\n}\n",
         "#[cfg(windows)]\npub struct WinS<#[cfg(test)] const N: usize = { if 1 > 0 { 1 + 2 } else { 3 } }>;\n",
         "pub fn test_inner_block(x: usize) {\n    #[cfg(windows)]\n    { #![cfg(test)] if x > 0 { drop(x); } }\n}\n",
         "#[cfg(windows)]\nmod win_tests {\n    #![cfg(test)]\n    fn helper(x: usize) -> usize { x + 1 }\n}\n",
-        // #4 clean & Verifier B Defect 6.2: `$crate` under `#[cfg(windows)]` and non-builtin `#[my_crate::path = $p]`:
-        "macro_rules! win_use { () => { #[cfg(windows)] pub use $crate::win::h; }; }\n",
-        "macro_rules! proc_attr { ($p:literal) => { #[my_crate::path = $p] pub struct Foo; }; }\n",
-        // Verifier B re-audit clean cases (`#[cfg(test)] const $n: bool = 2 > 1 && ...` and `#[cfg(test)] if unsafe/const { ... } { ... }`):
-        "macro_rules! test_const_gt {\n    ($n:ident) => {\n        #[cfg(test)]\n        const $n: bool = 2 > 1 && { #[cfg(windows)] if true { true } else { false } };\n    };\n}\n",
-        "macro_rules! test_if_unsafe_cond {\n    ($p:expr) => {\n        #[cfg(test)]\n        if unsafe { *$p > 0 } { #[cfg(windows)] if 1 > 0 {} }\n        #[cfg(test)]\n        if const { true } { #[cfg(windows)] if 1 > 0 {} }\n    };\n}\n",
-        "macro_rules! clean_win_const_gen {\n    ($s:ident) => {\n        pub struct $s<#[cfg(windows)] const N: usize = 1> {\n            pub x: u32,\n        }\n        pub fn cross(a: usize) -> usize { a + 1 }\n    };\n}\n",
+        "pub struct WinConst<#[cfg(windows)] const N: usize = 1> {\n    pub x: u32,\n}\npub fn cross(a: usize) -> usize { a + 1 }\n",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", r4_clean);
         assert!(r.violations.is_empty(), "clean R4 case must not false-positive: {:?}\n{r4_clean}", r.violations);
@@ -1724,182 +1720,96 @@ pub fn bypass_test_if_metavar_swallows_block(out: &mut usize, x: usize) {
     }
 
     for r5_clean in [
-        // R5 BLOCKER 2 bonus: `#[cfg(test)] id::<u8, u8>({ #[cfg(windows)] ... })` is test-only.
+        // Clean direct Rust syntax (closed macro policy forbids `macro_rules!` and unlisted macros):
         r#"
 pub fn clean_test_turbofish(val: usize) -> usize {
-    macro_rules! run {
-        ($v:expr) => {{
-            let x: usize = $v;
-            #[cfg(test)]
-            id::<u8, u8>({
-                #[cfg(windows)]
-                { if x > 0 { return x + 1; } }
-                0usize
-            });
-            x
-        }};
-    }
-    run!(val)
+    let x: usize = val;
+    #[cfg(test)]
+    id::<u8, u8>({
+        #[cfg(windows)]
+        { if x > 0 { return x + 1; } }
+        0usize
+    });
+    x
 }
 "#,
-        // R5 HIGH 2a: generic struct field (including multi-arg generic) under `#[cfg(windows)]` in macro.
         r#"
-macro_rules! def_state {
-    ($s:ident) => {
-        pub struct $s {
-            #[cfg(windows)]
-            pub handle: Option<usize>,
-            #[cfg(windows)]
-            pub map: std::collections::HashMap<String, usize>,
-        }
-    };
-}
-"#,
-        // R5 HIGH 2b: bodyless FFI & trait method declarations under `#[cfg(windows)]` in macro.
-        r#"
-macro_rules! def_ffi {
-    ($unused:ident) => {
-        unsafe extern "C" {
-            #[cfg(windows)]
-            fn win_ffi_decl(x: i32) -> i32;
-        }
-        trait Hooks {
-            #[cfg(windows)]
-            fn on_event(&self);
-        }
-    };
-}
-"#,
-        // R5 HIGH 2c: `#[cfg(test)] while { false } { ... }` and `if loop/match/'a: { ... } { ... }` in macro.
-        r#"
-pub fn fp_while_block_cond(x: usize) {
-    macro_rules! test_only {
-        ($v:expr) => {
-            #[cfg(test)]
-            while { false } {
-                #[cfg(windows)]
-                if $v > 0 { drop($v + 1); }
-            }
-            #[cfg(test)]
-            if loop { break false; } {
-                #[cfg(windows)]
-                if $v > 0 { drop($v + 1); }
-            }
-            #[cfg(test)]
-            if match $v { _ => false } {
-                #[cfg(windows)]
-                if $v > 0 { drop($v + 1); }
-            }
-            #[cfg(test)]
-            if 'a: { false } {
-                #[cfg(windows)]
-                if $v > 0 { drop($v + 1); }
-            }
-        };
-    }
-    test_only!(x);
-}
-"#,
-        // R5 HIGH 2d: trait object `+` bounds and raw-ident keywords (`r#match`) in macro fallback calls.
-        r#"
-pub fn log_it(x: &(dyn std::fmt::Debug + Send), r#match: u32) {
+pub struct State {
     #[cfg(windows)]
-    tracing::debug!(?r#match, p = x as &(dyn std::fmt::Debug + Send), "hi");
-}
-"#,
-        // R5 Verifier B #9: qualified path `<usize>::from(...)` after `#[cfg(windows)] { ... }`.
-        r#"
-pub fn fp_qualified_path_after_win_block(x: usize) -> usize {
-    macro_rules! run {
-        ($v:expr) => {{
-            let a: usize = $v;
-            #[cfg(windows)]
-            {
-                let _ = a;
-            }
-            <usize>::from(if a > 0 { 1u8 } else { 0u8 })
-        }};
-    }
-    run!(x)
-}
-"#,
-        // R5 Verifier B #10: multi-arg generic tuple struct field under `#[cfg(windows)]` in macro.
-        r#"
-macro_rules! def_tuple {
-    ($s:ident) => {
-        pub struct $s(
-            #[cfg(windows)]
-            pub std::collections::HashMap<String, usize>,
-        );
-    };
-}
-"#,
-        // R5 Verifier B #11: Rust 2024 `safe fn` FFI decl under `#[cfg(windows)]` with sibling metavar.
-        r#"
-macro_rules! def_ffi_2024 {
-    ($other:ident) => {
-        unsafe extern "C" {
-            fn $other();
-            #[cfg(windows)]
-            safe fn win_ffi_decl(x: i32) -> i32;
-        }
-    };
-}
-"#,
-        // R5 Verifier B round-2 #1/#5/#6/#7 clean cases: private generic fields, `#[cfg(test)]`
-        // pure binary continuation in array, lifetime `as &'static (dyn ...)`, and `(expr)` after `{ ...; }`.
-        r#"
-macro_rules! def_private_generics {
-    ($s:ident) => {
-        pub struct $s {
-            #[cfg(windows)]
-            map: std::collections::HashMap<String, usize>,
-        }
-        pub struct Tuple(
-            #[cfg(windows)]
-            std::collections::HashMap<String, usize>,
-        );
-    };
-}
-"#,
-        r#"
-pub fn fp_test_expr_cont_in_array(val: usize) -> usize {
-    macro_rules! run {
-        ($v:expr) => {{
-            let x: usize = $v;
-            let _: &[usize] = &[
-                #[cfg(test)]
-                { 1usize } + {
-                    #[cfg(windows)]
-                    if x > 0 { return x + 1; }
-                    2usize
-                },
-            ];
-            x
-        }};
-    }
-    run!(val)
-}
-"#,
-        r#"
-pub fn fp_lifetime_dyn_cast(x: &'static (dyn std::fmt::Debug + Send)) {
+    pub handle: Option<usize>,
     #[cfg(windows)]
-    tracing::debug!(?x, p = x as &'static (dyn std::fmt::Debug + Send), "hi");
+    pub map: std::collections::HashMap<String, usize>,
+    #[cfg(windows)]
+    private_map: std::collections::HashMap<String, usize>,
+}
+pub struct Tuple(
+    #[cfg(windows)]
+    pub std::collections::HashMap<String, usize>,
+);
+"#,
+        r#"
+unsafe extern "C" {
+    #[cfg(windows)]
+    fn win_ffi_decl(x: i32) -> i32;
+}
+trait Hooks {
+    #[cfg(windows)]
+    fn on_event(&self);
 }
 "#,
         r#"
-pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
-    macro_rules! run {
-        ($v:expr) => {{
-            let a: usize = $v;
-            #[cfg(windows)]
-            {
-                let _ = a;
-            }
-            (if a > 0 { a + 1 } else { 0 })
-        }};
+pub fn fp_while_block_cond(v: usize) {
+    #[cfg(test)]
+    while { false } {
+        #[cfg(windows)]
+        if v > 0 { drop(v + 1); }
     }
-    run!(x)
+    #[cfg(test)]
+    if loop { break false; } {
+        #[cfg(windows)]
+        if v > 0 { drop(v + 1); }
+    }
+    #[cfg(test)]
+    if match v { _ => false } {
+        #[cfg(windows)]
+        if v > 0 { drop(v + 1); }
+    }
+    #[cfg(test)]
+    if 'a: { false } {
+        #[cfg(windows)]
+        if v > 0 { drop(v + 1); }
+    }
+}
+"#,
+        r#"
+pub fn fp_qualified_path_after_win_block(a: usize) -> usize {
+    #[cfg(windows)]
+    {
+        let _ = a;
+    }
+    <usize>::from(if a > 0 { 1u8 } else { 0u8 })
+}
+"#,
+        r#"
+pub fn fp_test_expr_cont_in_array(x: usize) -> usize {
+    let _: &[usize] = &[
+        #[cfg(test)]
+        ({ 1usize } + {
+            #[cfg(windows)]
+            if x > 0 { return x + 1; }
+            2usize
+        }),
+    ];
+    x
+}
+"#,
+        r#"
+pub fn fp_paren_expr_after_win_block(a: usize) -> usize {
+    #[cfg(windows)]
+    {
+        let _ = a;
+    }
+    (if a > 0 { a + 1 } else { 0 })
 }
 "#,
     ] {
@@ -1940,8 +1850,6 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
         "#[cfg(test)] mod sneaky_tests;",
         "#[cfg(test)] mod tests;",
         "#[cfg(test)] #[path = \"tests/helper.rs\"] mod helper;",
-        "macro_rules! load { ($m:ident) => { #[cfg(test)] mod $m; }; }",
-        "macro_rules! wrap { ($outer:ident) => { #[cfg(test)] mod $outer { mod sneaky; } }; }",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", ok_test_mod);
         assert!(r.violations.is_empty(), "legitimate #[cfg(test)] mod must pass: {:?}\n{ok_test_mod}", r.violations);
@@ -2064,9 +1972,18 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
         "mod evil;\nalloc::vec!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\ncfg_if::cfg_if! { if #[cfg(all())] { use evil::alloc; } }\n",
         "mod evil;\nuse evil::core;\nalloc::vec!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\ncfg_if::cfg_if! { if #[cfg(all())] { use core::alloc; } }\n",
         "#![no_implicit_prelude]\nuse alloc::vec;\nvec!(#[cfg(windows)] tag, pub fn win_only(x: usize) -> usize { if x > 0 { x + 1 } else { 0 } });\ncfg_if::cfg_if! { if #[cfg(all())] { mod alloc; } }\n",
+        // Audit-16: closed macro/verbatim/attribute policy closes all 5 Audit-16 bypasses structurally.
+        "macro_rules! run { ($m:ident, $b:tt 0, $arg:tt) => { run!(@emit $m $b $arg); }; (@emit $($t:tt)*) => { $($t)*; }; }\nrun!(include, ! 0, (\"../unscanned.txt\"));\n",
+        "macro_rules! mk_use { ($u:ident; $b:tt) => { mk_use!(@emit $u $b); }; (@emit $($t:tt)*) => { $($t)*; }; }\nmk_use!(use; { core::include as load });\nload!(\"../unscanned.txt\");\n",
+        "use {::core::include as load};\nload!(\"../unscanned.txt\");\n",
+        "macro_rules! mk_win { ($h:tt, $attr:tt, $item:item) => { $h $attr $item }; }\nmk_win!(#, [cfg(windows)], pub fn secret(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } });\n",
+        "macro_rules! mk_attr { ($a:ident, $item:item) => { #[$a(windows)] $item }; }\nmk_attr!(cfg, pub fn secret(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } });\n",
+        "macro_rules! mk_path { ($a:ident, $item:item) => { #[$a = \"../tests/unscanned.rs\"] $item }; }\nmk_path!(path, mod evil;);\n",
+        "fn f() { let _ = vec![#[$a(windows)] 1]; }\n",
+        "fn f() { let _ = vec![#, [cfg(windows)] 1]; }\n",
     ] {
         let r = scan_source("crates/demo/src/lib.rs", bad);
-        assert!(!r.violations.is_empty(), "must reject audit-12/15 cfg-hygiene bypass: {bad}");
+        assert!(!r.violations.is_empty(), "must reject audit-12/15/16 cfg-hygiene bypass: {bad}");
     }
     // Audit-15 #7: inner `#![path = "unlisted_dir"]` on inline `mod` resolves `#[cfg(windows)] mod win;`
     // to `unlisted_dir/win.rs` (NOT `m/win.rs`) in `external_windows_mods`.
@@ -2082,18 +1999,10 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
         "inner #![path] must resolve external_windows_mods under unlisted_dir/: {:?}",
         r_inner_mod.external_windows_mods
     );
-    let test_inc =
-        "#[cfg(test)]\nmod tests { include!(\"ok_in_test.rs\"); }\nmy_macro!(#![cfg(test)] #![path = \"tests\"]);\n";
+    let test_inc = "#[cfg(test)]\nmod tests { include!(\"ok_in_test.rs\"); }\n";
     let r_ok = scan_source("crates/demo/src/lib.rs", test_inc);
-    assert!(r_ok.violations.is_empty(), "test-only include! stays allowed: {:?}", r_ok.violations);
+    assert!(r_ok.violations.is_empty(), "test-only mod stays skipped in cfg-hygiene: {:?}", r_ok.violations);
     let r2024_use = "use some_mod::flag as include;\n\
-        macro_rules! ok_as { () => { use some_mod::flag as include; }; }\n\
-        macro_rules! call_assoc { ($ty:ty, $m:ident) => { <$ty>::$m() }; }\n\
-        macro_rules! get_const { ($ty:ty, $c:ident) => { let _ = $ty::$c; let _ = $ty::$c as usize; let _ = $crate::$c; }; }\n\
-        macro_rules! call_sub { ($m:ident, $item:ident) => { $m::sub::$item.run(); $m::sub::$item = 1; }; }\n\
-        macro_rules! dsl_use { (use $x:ident) => { let $x = 1; }; }\n\
-        macro_rules! binop { ($a:expr, $op:tt, $b:expr) => { $a $op ($b) }; }\n\
-        macro_rules! neg { ($include:expr) => { !$include }; }\n\
         extern crate alloc;\n\
         thread_local! {\n\
             #[cfg(windows)] static WIN_SLOT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };\n\
@@ -2111,7 +2020,7 @@ pub fn fp_paren_expr_after_win_block(x: usize) -> usize {
     let r_2024 = scan_source("crates/demo/src/lib.rs", r2024_use);
     assert!(
         r_2024.violations.is_empty(),
-        "idiomatic macros, `$ty::$c`, `dsl_use`, `binop`, `thread_local!`, `vec!`, `format!`, and `as include` must not false-positive: {:?}",
+        "idiomatic allowlisted macros, `thread_local!`, `vec!`, `format!`, and `as include` must not false-positive: {:?}",
         r_2024.violations
     );
 }

@@ -227,12 +227,16 @@ fn cli_binary_usage_version_serve_inspect_and_proxy() {
     }
     let shell_spec = apack_proto::messages::SpawnSpec {
         argv: if cfg!(windows) {
-            vec![String::from("cmd.exe"), String::from("/C"), String::from("echo KEY=[%APACK_TERMINAL_AUTH_KEY%]")]
+            vec![
+                String::from("cmd.exe"),
+                String::from("/C"),
+                String::from("echo KEY=[%APACK_TERMINAL_AUTH_KEY%]& ping -n 30 127.0.0.1 >nul"),
+            ]
         } else {
             vec![
                 String::from("/bin/sh"),
                 String::from("-c"),
-                String::from("printf 'KEY=[%s]\\r\\n' \"$APACK_TERMINAL_AUTH_KEY\""),
+                String::from("printf 'KEY=[%s]\\r\\n' \"$APACK_TERMINAL_AUTH_KEY\"; exec sleep 30"),
             ]
         },
         cwd: None,
@@ -253,6 +257,7 @@ fn cli_binary_usage_version_serve_inspect_and_proxy() {
         auth_client.wait(auth_sid, apack_proto::types::WaitCondition::Text(String::from(expected_key)), 5_000).unwrap(),
         apack_proto::types::WaitOutcome::Met
     );
+    let _ = auth_client.kill(auth_sid);
     let _ = auth_client.send_fin();
     drop(auth_client);
     // `auth_srv` MUST auto-exit cleanly with status 0 once its sole client disconnects (tearing down

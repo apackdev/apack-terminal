@@ -17,6 +17,9 @@ export class CommandFoldController {
   private commandList: CommandRecord[] = []
   private commandStarts: readonly CommandLine[] = []
   private commandPrompts: readonly CommandLine[] = []
+  private pendingLive: CommandRecord[] = []
+  private fetchingCommands = false
+  private syncReplyCommands: readonly CommandRecord[] | null = null
   private foldList: readonly Fold[] = []
   private readonly foldRows = new Map<string, PackedRow>()
   private readonly foldDrawings = new Map<PackedRow, RowDrawing>()
@@ -125,16 +128,104 @@ export class CommandFoldController {
     this.commandList = []
     this.commandStarts = []
     this.commandPrompts = []
+    this.pendingLive = []
+    this.fetchingCommands = false
+    this.syncReplyCommands = null
+  }
+
+  beginCommandsFetch(): void {
+    this.pendingLive = []
+    this.fetchingCommands = true
+    this.syncReplyCommands = null
+  }
+
+  cancelCommandsFetch(): void {
+    this.pendingLive = []
+    this.fetchingCommands = false
+    this.syncReplyCommands = null
+  }
+
+  /**
+   * Applies an authoritative wire-ordered `CommandsReply` delivered synchronously via
+   * `SourceSink.onCommandsSnapshot` (same FIFO `Event` lane as `commandStarted` / `commandFinished`).
+   * Atomically supersedes all pre-snapshot events so delayed pre-epoch or evicted-burst pushes
+   * cannot corrupt or resurrect commands.
+   */
+  applyCommandsSnapshot(commands: readonly CommandRecord[]): void {
+    this.setCommands(commands)
+    this.syncReplyCommands = commands
+  }
+
+  /**
+   * Completes `source.commands()`. If the source already delivered the reply synchronously via
+   * `onCommandsSnapshot`, this is a no-op (preserving any post-snapshot pushes); otherwise falls
+   * back to reconciling with `pendingLive`.
+   */
+  finishCommandsFetch(snapshot: readonly CommandRecord[]): void {
+    if (this.syncReplyCommands === snapshot) {
+      this.syncReplyCommands = null
+      return
+    }
+    this.syncReplyCommands = null
+    this.mergeCommands(snapshot)
   }
 
   setCommands(commands: readonly CommandRecord[]): void {
+    this.pendingLive = []
+    this.fetchingCommands = false
+    this.syncReplyCommands = null
     this.commandList =
       commands.length > MAX_COMMANDS ? commands.slice(commands.length - MAX_COMMANDS) : [...commands]
     this.rebuildCommandIndex()
     this.onCommands?.(this.commandList)
   }
 
+  /**
+   * Fallback reconciliation for non-ordering `TerminalSource` implementations that resolve
+   * `commands()` without invoking `onCommandsSnapshot`. Preserves chronological order while never
+   * letting a stale pre-epoch push overwrite epoch-invalidated `null` coordinates.
+   */
+  mergeCommands(snapshot: readonly CommandRecord[]): void {
+    const merged = [...snapshot]
+    const livePushes = this.pendingLive
+    this.pendingLive = []
+    this.fetchingCommands = false
+    for (const live of livePushes) {
+      const idx = merged.findIndex((c) => c.id === live.id)
+      if (idx !== -1) {
+        const snap = merged[idx]!
+        const liveIsOlderRunning = snap.outcome.kind !== 'running' && live.outcome.kind === 'running'
+        const snapEpochInvalidated =
+          snap.outcome.kind !== 'running'
+          && snap.outcome.kind === live.outcome.kind
+          && snap.promptLine === null
+          && snap.outputLine === null
+          && snap.endLine === null
+          && (live.promptLine !== null || live.outputLine !== null || live.endLine !== null)
+        if (!liveIsOlderRunning && !snapEpochInvalidated) {
+          merged[idx] = live
+        }
+      } else {
+        merged.push(live)
+      }
+    }
+    this.commandList = merged.length > MAX_COMMANDS ? merged.slice(merged.length - MAX_COMMANDS) : merged
+    this.rebuildCommandIndex()
+    this.onCommands?.(this.commandList)
+  }
+
   upsertCommand(record: CommandRecord): void {
+    if (this.fetchingCommands) {
+      const pIdx = this.pendingLive.findIndex((c) => c.id === record.id)
+      if (pIdx === -1) {
+        this.pendingLive.push(record)
+        if (this.pendingLive.length > MAX_COMMANDS) {
+          this.pendingLive.splice(0, this.pendingLive.length - MAX_COMMANDS)
+        }
+      } else {
+        this.pendingLive[pIdx] = record
+      }
+    }
     const idx = this.commandList.findIndex((c) => c.id === record.id)
     if (idx === -1) {
       this.commandList.push(record)

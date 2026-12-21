@@ -85,6 +85,9 @@ pub enum VtEvent {
     SyncOutput(bool),
     /// Screen epoch changed mid-stream (e.g. alternate-screen switch or hard reset).
     EpochChanged,
+    /// Full terminal reset (RIS, `ESC c`): host-side title, and in `Claimed` mode CWD/running
+    /// command state, must be cleared (per `libghostty-vt`'s `TerminalResetFn` contract).
+    Reset,
     /// Raw OSC 133 payload (after `133;`), with the absolute epoch cursor line at the exact point of arrival.
     Osc133 {
         /// Raw OSC 133 payload after `133;`.

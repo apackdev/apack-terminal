@@ -21,7 +21,7 @@ import {
   MAX_SPAWN_ENV,
   MAX_STATUSES,
 } from './constants.ts'
-import { WireError, WireReader, WireWriter } from './codec.ts'
+import { WireError, WireReader, WireWriter, assertUnreachable, expectArray, expectObject, expectTuple, isUint8Array } from './codec.ts'
 import { encodeFrame } from './frame.ts'
 import {
   decodeBlobHash,
@@ -220,14 +220,17 @@ export interface SpawnSpec {
 
 function encodeSpawnSpec(w: WireWriter, v: SpawnSpec): void {
   w.atomic((w) => {
+    expectObject(v, 'SpawnSpec')
+    expectArray(v.argv, 'spawn argv')
     if (v.argv.length > MAX_SPAWN_ARGV) throw new WireError('LimitExceeded', 'wire limit exceeded: spawn argv')
+    expectArray(v.env, 'spawn env')
     if (v.env.length > MAX_SPAWN_ENV) throw new WireError('LimitExceeded', 'wire limit exceeded: spawn env')
     if (!Number.isInteger(v.scrollbackLimit) || v.scrollbackLimit < 0 || v.scrollbackLimit > MAX_SCROLLBACK_LINES) {
       throw new WireError('LimitExceeded', 'spawn scrollback_limit')
     }
     w.slice(v.argv, (wr, item) => { wr.str(item) })
     w.opt(v.cwd, (wr, item) => { wr.str(item) })
-    w.slice(v.env, (wr, [k, val]) => { wr.str(k); wr.str(val) })
+    w.slice(v.env, (wr, pair) => { expectTuple(pair, 2, 'env pair'); wr.str(pair[0]); wr.str(pair[1]) })
     encodeGridSize(w, v.size)
     encodeCellPx(w, v.cellPx)
     w.varU32(v.scrollbackLimit)
@@ -274,6 +277,7 @@ export interface SessionSummary {
 
 function encodeSessionSummary(w: WireWriter, v: SessionSummary): void {
   w.atomic((w) => {
+    expectObject(v, 'SessionSummary')
     encodeSessionId(w, v.id)
     encodeGridSize(w, v.size)
     w.bool(v.alive)
@@ -320,9 +324,11 @@ export interface FrameUpdate {
 
 function encodeFrameUpdate(w: WireWriter, v: FrameUpdate): void {
   w.atomic((w) => {
+    expectObject(v, 'FrameUpdate')
     if (v.scrollbackLines > v.firstActiveLine) {
       throw new WireError('InvalidValue', 'FrameUpdate.scrollback_lines > first_active_line')
     }
+    expectArray(v.rows, 'frame rows')
     if (v.rows.length > MAX_ROWS_PER_FETCH) throw new WireError('LimitExceeded', 'wire limit exceeded: frame rows')
     w.varU64(v.seq)
     w.varU64(v.epoch)
@@ -440,16 +446,18 @@ export type BrokerMsg =
   | { readonly kind: 'streamClosed'; readonly reason: string }
 
 export function encodeClientPayload(msg: ClientMsg): { readonly msgType: number; readonly payload: Uint8Array } {
+  if (msg === null || msg === undefined || typeof msg !== 'object') return assertUnreachable(msg as never, 'ClientMsg')
   const w = new WireWriter()
   switch (msg.kind) {
     case 'hello':
-      if (msg.clientNonce.length !== AUTH_TOKEN_LEN) throw new WireError('InvalidValue', 'clientNonce must be 32 bytes')
+      if (!isUint8Array(msg.clientNonce) || msg.clientNonce.length !== AUTH_TOKEN_LEN) throw new WireError('InvalidValue', 'clientNonce must be 32 bytes')
+      if (typeof msg.clientName !== 'string') throw new WireError('InvalidValue', 'Hello.client_name must be a string')
       w.u16(msg.protocolVersion)
       w.raw(msg.clientNonce)
       w.strBounded(msg.clientName, MAX_CLIENT_NAME_BYTES, 'Hello.client_name')
       return { msgType: MsgType.HELLO, payload: w.toBytes() }
     case 'authProof':
-      if (msg.hmac.length !== AUTH_TOKEN_LEN) throw new WireError('InvalidValue', 'hmac must be 32 bytes')
+      if (!isUint8Array(msg.hmac) || msg.hmac.length !== AUTH_TOKEN_LEN) throw new WireError('InvalidValue', 'hmac must be 32 bytes')
       w.raw(msg.hmac)
       return { msgType: MsgType.AUTH_PROOF, payload: w.toBytes() }
     case 'acquireLease':
@@ -569,6 +577,7 @@ export function encodeClientPayload(msg: ClientMsg): { readonly msgType: number;
       encodeCellSpan(w, msg.span)
       return { msgType: MsgType.TEXT_OF_RECT, payload: w.toBytes() }
     case 'setSearch':
+      if (typeof msg.query !== 'string') throw new WireError('InvalidValue', 'search query must be a string')
       w.strBounded(msg.query, MAX_SEARCH_NEEDLE_BYTES, 'search query')
       w.bool(msg.caseSensitive)
       return { msgType: MsgType.SET_SEARCH, payload: w.toBytes() }
@@ -585,6 +594,8 @@ export function encodeClientPayload(msg: ClientMsg): { readonly msgType: number;
       w.varU32(msg.offset)
       w.varU32(msg.maxBytes)
       return { msgType: MsgType.GET_IMAGE_BLOB, payload: w.toBytes() }
+    default:
+      return assertUnreachable(msg, 'ClientMsg')
   }
 }
 
@@ -886,10 +897,11 @@ export function decodeClientMsg(msgType: number, payload: Uint8Array): ClientMsg
 }
 
 export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number; readonly payload: Uint8Array } {
+  if (msg === null || msg === undefined || typeof msg !== 'object') return assertUnreachable(msg as never, 'BrokerMsg')
   const w = new WireWriter()
   switch (msg.kind) {
     case 'helloOk':
-      if (msg.serverNonce.length !== AUTH_TOKEN_LEN) throw new WireError('InvalidValue', 'serverNonce must be 32 bytes')
+      if (!isUint8Array(msg.serverNonce) || msg.serverNonce.length !== AUTH_TOKEN_LEN) throw new WireError('InvalidValue', 'serverNonce must be 32 bytes')
       w.u16(msg.protocolVersion)
       w.bool(msg.authRequired)
       w.raw(msg.serverNonce)
@@ -897,7 +909,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       w.u32(msg.capabilities)
       return { msgType: MsgType.HELLO_OK, payload: w.toBytes() }
     case 'authOk':
-      if (msg.serverHmac.length !== AUTH_TOKEN_LEN) throw new WireError('InvalidValue', 'serverHmac must be 32 bytes')
+      if (!isUint8Array(msg.serverHmac) || msg.serverHmac.length !== AUTH_TOKEN_LEN) throw new WireError('InvalidValue', 'serverHmac must be 32 bytes')
       w.raw(msg.serverHmac)
       return { msgType: MsgType.AUTH_OK, payload: w.toBytes() }
     case 'error':
@@ -918,6 +930,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       w.bool(msg.owned)
       return { msgType: MsgType.OWNS_REPLY, payload: w.toBytes() }
     case 'sessionsList':
+      expectArray(msg.sessions, 'sessions list')
       if (msg.sessions.length > MAX_SESSIONS_LIST) throw new WireError('LimitExceeded', 'wire limit exceeded: sessions list')
       w.slice(msg.sessions, encodeSessionSummary)
       return { msgType: MsgType.SESSIONS_LIST, payload: w.toBytes() }
@@ -936,6 +949,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       if (msg.scrollbackLines > msg.firstActiveLine) {
         throw new WireError('InvalidValue', 'Attached.scrollback_lines > first_active_line')
       }
+      expectArray(msg.statuses, 'attached statuses')
       if (msg.statuses.length > MAX_STATUSES) throw new WireError('LimitExceeded', 'wire limit exceeded: attached statuses')
       encodeSessionId(w, msg.session)
       encodeNonZeroStreamId(w, msg.streamId)
@@ -953,6 +967,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       encodeFrameUpdate(w, msg.frame)
       return { msgType: MsgType.FRAME, payload: w.toBytes() }
     case 'rows':
+      expectArray(msg.rows, 'rows reply')
       if (msg.rows.length > MAX_ROWS_PER_FETCH) throw new WireError('LimitExceeded', 'wire limit exceeded: rows reply')
       w.varU64(msg.epoch)
       encodePackedRows(w, msg.rows)
@@ -968,6 +983,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       w.str(msg.text)
       return { msgType: MsgType.TEXT_REPLY, payload: w.toBytes() }
     case 'searchMatches':
+      expectArray(msg.matches, 'search matches')
       if (msg.matches.length > MAX_SEARCH_MATCHES) throw new WireError('LimitExceeded', 'wire limit exceeded: search matches')
       w.varU64(msg.epoch)
       w.slice(msg.matches, encodeCellSpan)
@@ -975,6 +991,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       return { msgType: MsgType.SEARCH_MATCHES, payload: w.toBytes() }
     case 'searchDelta':
       if (msg.toLine < msg.fromLine) throw new WireError('InvalidValue', 'search delta to_line < from_line')
+      expectArray(msg.added, 'search delta')
       if (msg.added.length > MAX_SEARCH_MATCHES) throw new WireError('LimitExceeded', 'wire limit exceeded: search delta')
       for (const span of msg.added) {
         if (span.start.line < msg.fromLine || span.end.line >= msg.toLine) {
@@ -988,6 +1005,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       w.bool(msg.truncated)
       return { msgType: MsgType.SEARCH_DELTA, payload: w.toBytes() }
     case 'commandsReply':
+      expectArray(msg.commands, 'commands')
       if (msg.commands.length > MAX_COMMANDS) throw new WireError('LimitExceeded', 'wire limit exceeded: commands')
       w.slice(msg.commands, encodeCommandRecord)
       return { msgType: MsgType.COMMANDS_REPLY, payload: w.toBytes() }
@@ -995,11 +1013,13 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       w.opt(msg.text, (wr, item) => { wr.str(item) })
       return { msgType: MsgType.COMMAND_OUTPUT_REPLY, payload: w.toBytes() }
     case 'imagesReply':
+      expectArray(msg.placements, 'image placements')
       if (msg.placements.length > MAX_IMAGES_REPLY) throw new WireError('LimitExceeded', 'wire limit exceeded: image placements')
       w.varU64(msg.imagesGen)
       w.slice(msg.placements, encodeImagePlacement)
       return { msgType: MsgType.IMAGES_REPLY, payload: w.toBytes() }
     case 'imageBlobChunk':
+      if (!isUint8Array(msg.data)) throw new WireError('InvalidValue', 'image blob chunk must be a Uint8Array')
       if (msg.data.length > BULK_CHUNK_BYTES) throw new WireError('LimitExceeded', 'wire limit exceeded: image blob chunk')
       if (msg.offset + msg.data.length > msg.totalBytes) {
         throw new WireError('InvalidValue', 'image blob chunk exceeds total_bytes')
@@ -1024,7 +1044,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       w.str(msg.body)
       return { msgType: MsgType.NOTIFICATION, payload: w.toBytes() }
     case 'progress':
-      if (msg.percent !== null) { if (!Number.isInteger(msg.percent) || msg.percent < 0 || msg.percent > MAX_PROGRESS_PERCENT) throw new WireError('InvalidValue', 'progress percent > 100') }
+      if (msg.percent !== null && msg.percent !== undefined) { if (!Number.isInteger(msg.percent) || msg.percent < 0 || msg.percent > MAX_PROGRESS_PERCENT) throw new WireError('InvalidValue', 'progress percent > 100') }
       if (msg.percent !== null && (msg.state === 'none' || msg.state === 'indeterminate')) {
         throw new WireError('InvalidValue', 'progress percent invalid for state')
       }
@@ -1047,6 +1067,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       w.str(msg.cwd)
       return { msgType: MsgType.CWD_CHANGED, payload: w.toBytes() }
     case 'exited':
+      expectArray(msg.survivors, 'exit survivors')
       if (msg.survivors.length > MAX_EXIT_SURVIVORS) throw new WireError('LimitExceeded', 'wire limit exceeded: exit survivors')
       w.opt(msg.exitCode, (wr, item) => { wr.i32(item) })
       w.opt(msg.signal, (wr, item) => { wr.str(item) })
@@ -1064,6 +1085,8 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
     case 'streamClosed':
       w.str(msg.reason)
       return { msgType: MsgType.STREAM_CLOSED, payload: w.toBytes() }
+    default:
+      return assertUnreachable(msg, 'BrokerMsg')
   }
 }
 

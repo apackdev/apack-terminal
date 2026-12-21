@@ -893,8 +893,9 @@ interface Subscription {
 
 type QueuedDelivery =
   | { readonly kind: 'frame'; readonly frame: FrameUpdate }
-  | { readonly kind: 'searchMatches'; readonly snapshot: SearchSnapshot }
+  | { readonly kind: 'searchMatches'; readonly snapshot: SearchSnapshot; readonly isReply: boolean }
   | { readonly kind: 'searchDelta'; readonly patch: SearchPatch }
+  | { readonly kind: 'commandsSnapshot'; readonly commands: readonly CommandRecord[] }
   | { readonly kind: 'event'; readonly event: SessionEvent }
   | { readonly kind: 'exited'; readonly event: SessionEvent; readonly terminal: boolean }
   | { readonly kind: 'closed'; readonly reason: string }
@@ -920,6 +921,12 @@ export class BrokerSessionSource implements TerminalSource {
    * replaced and are dropped: subscribers see exactly the reply of the latest request and the pushes after it.
    */
   private searchesInFlight = 0
+  /**
+   * `Commands` requests sent and not yet answered. Because the broker enqueues `CommandsReply` on
+   * the same FIFO `Event` lane as `CommandStarted` / `CommandFinished`, delivering only the latest
+   * reply synchronously in wire order lets subscribers atomically replace pre-snapshot state.
+   */
+  private commandsInFlight = 0
   private endedEvent: SessionEvent | null = null
   private _initialStatuses: readonly StatusRecord[] = []
 
@@ -1085,10 +1092,13 @@ export class BrokerSessionSource implements TerminalSource {
             }
             break
           case 'searchMatches':
-            this.forEachActiveSub((sub) => sub.sink.onSearchMatches(item.snapshot))
+            this.forEachActiveSub((sub) => sub.sink.onSearchMatches(item.snapshot, item.isReply))
             break
           case 'searchDelta':
             this.forEachActiveSub((sub) => sub.sink.onSearchDelta(item.patch))
+            break
+          case 'commandsSnapshot':
+            this.forEachActiveSub((sub) => sub.sink.onCommandsSnapshot?.(item.commands))
             break
           case 'event':
             this.forEachActiveSub((sub) => sub.sink.onEvent?.(item.event))
@@ -1173,6 +1183,7 @@ export class BrokerSessionSource implements TerminalSource {
           this.deliverSearch({
             kind: 'searchMatches',
             snapshot: { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated },
+            isReply: false,
           })
         }
         break
@@ -1235,8 +1246,10 @@ export class BrokerSessionSource implements TerminalSource {
     }
   }
 
-  /** Queues a search update for subscribers in wire order; with none, there is no one to keep it for. */
-  private deliverSearch(item: Extract<QueuedDelivery, { kind: 'searchMatches' | 'searchDelta' }>): void {
+  /** Queues a wire-ordered search or commands snapshot for subscribers; with none, nothing is kept. */
+  private deliverSearch(
+    item: Extract<QueuedDelivery, { kind: 'searchMatches' | 'searchDelta' | 'commandsSnapshot' }>,
+  ): void {
     if (this.disposed || (this.subs.size === 0 && !this.draining)) return
     this.liveQueue.push(item)
     if (!this.draining) this.drainBuffered()
@@ -1444,7 +1457,9 @@ export class BrokerSessionSource implements TerminalSource {
           release()
           if (msg.kind !== 'searchMatches') return
           installed = { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated }
-          if (this.searchesInFlight === 0) this.deliverSearch({ kind: 'searchMatches', snapshot: installed })
+          if (this.searchesInFlight === 0) {
+            this.deliverSearch({ kind: 'searchMatches', snapshot: installed, isReply: true })
+          }
         },
         {
           onRegister: () => {
@@ -1464,9 +1479,38 @@ export class BrokerSessionSource implements TerminalSource {
 
   async commands(): Promise<readonly CommandRecord[]> {
     this.ensureActive()
-    const reply = await this.client.request(this.streamId, { kind: 'commands' })
-    if (reply.kind !== 'commandsReply') throw new WireError('InvalidTag', `expected commandsReply, got ${reply.kind}`)
-    return reply.commands
+    let installed: readonly CommandRecord[] | null = null
+    let tracked = false
+    const release = () => {
+      if (!tracked) return
+      tracked = false
+      this.commandsInFlight -= 1
+    }
+    try {
+      const reply = await this.client.requestOrdered(
+        this.streamId,
+        { kind: 'commands' },
+        (msg) => {
+          release()
+          if (msg.kind !== 'commandsReply') return
+          installed = msg.commands
+          if (this.commandsInFlight === 0) {
+            this.deliverSearch({ kind: 'commandsSnapshot', commands: installed })
+          }
+        },
+        {
+          onRegister: () => {
+            tracked = true
+            this.commandsInFlight += 1
+          },
+          onWriteError: release,
+        },
+      )
+      if (reply.kind !== 'commandsReply') throw new WireError('InvalidTag', `expected commandsReply, got ${reply.kind}`)
+      return installed ?? reply.commands
+    } finally {
+      release()
+    }
   }
 
   async commandOutput(commandId: number): Promise<string | null> {

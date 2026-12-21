@@ -57,16 +57,16 @@ describe('Audit-9 B4/H6/L6 view hardening', () => {
       'https://good.com    .evil.com',
     )
 
-    // Review #4: 1-column `SPACER_HEAD` before a wrapped 2-cell wide char (`中`) at col `columns - 1`
-    // must NOT insert a spurious space in linkAt, linkRuns, or localTextOf!
-    const w0 = packedRow(0, 'https://a', true) // 9 cols on a 10-col terminal -> 1-col SPACER_HEAD
+    // Review #4: authoritative `RowFlag.WRAP_SPACER` (`SPACER_HEAD`) before a wrapped 2-cell wide
+    // char (`中`) at col `columns - 1` must NOT insert a spurious space in linkAt, linkRuns, or localTextOf!
+    const w0 = row(0, 'https://a', { wrapped: true, wrapSpacer: true }) // 9 cols on a 10-col terminal -> SPACER_HEAD
     const w1 = packedRow(1, '中b', false) // col 0 is width-2 `中`
     const wMap = new Map<number, PackedRow>([
       [0, w0],
       [1, w1],
     ])
     expect(linkAt(w0, 4, [urls], (l) => wMap.get(l), 10)?.target).toBe('https://a中b')
-    const dw0 = packedRow(0, 'https://a', true, 'https://example.org')
+    const dw0 = row(0, 'https://a', { wrapped: true, wrapSpacer: true, links: ['', 'https://example.org'], linkIdx: 1 })
     const dw1 = packedRow(1, '中b', false, 'https://example.org')
     const dwMap = new Map<number, PackedRow>([
       [0, dw0],

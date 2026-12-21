@@ -15,6 +15,9 @@ export interface SearchHost {
  * Incremental server-side `SearchWatch` state (zero client-side polling).
  */
 export class SearchController {
+  private state: 'idle' | 'syncing' | 'active' = 'idle'
+  private brokerWatchActive = false
+  private inFlightNonEmpty = 0
   private needle = ''
   private matchCase = false
   private matches: CellSpan[] = []
@@ -23,8 +26,8 @@ export class SearchController {
   private currentMatch = -1
   private finding = 0
   private matchVersion = 0
-  /** Snapshots delivered via `onSearchMatches` during the current `install()`, so `install` never clobbers a newer push. */
-  private readonly sinkSnapshots = new Set<SearchSnapshot>()
+  /** Wire-ordered reply snapshot delivered via `onSearchMatches(..., true)` during `'syncing'`. */
+  private syncReplySnapshot: SearchSnapshot | null = null
 
   constructor(private readonly host: SearchHost) {}
 
@@ -50,7 +53,7 @@ export class SearchController {
    * Leaves the viewport where it is.
    */
   resync(): void {
-    if (this.needle === '' || this.host.isDisposed()) return
+    if (this.state === 'idle' || this.needle === '' || this.host.isDisposed()) return
     void this.install(this.needle, this.matchCase, false)
   }
 
@@ -62,18 +65,31 @@ export class SearchController {
   private async install(needle: string, matchCase: boolean, reveal: boolean): Promise<number> {
     if (this.host.isDisposed()) return 0
     const asked = (this.finding += 1)
-    this.needle = needle
-    this.matchCase = matchCase
     if (needle === '') {
-      this.clear()
+      this.needle = ''
+      this.matchCase = matchCase
+      this.state = 'idle'
+      this.brokerWatchActive = false
+      // Emit wire teardown BEFORE `this.clear()` fires `host.onFound()` so any re-entrant `find()`
+      // inside `onFound()` serializes strictly after this teardown on the wire.
       void this.host.source.setSearch('', this.matchCase).catch(() => {})
+      this.clear()
       return 0
     }
-    this.sinkSnapshots.clear()
+    const mayHaveBrokerWatch = this.brokerWatchActive || this.inFlightNonEmpty > 0
+    this.needle = needle
+    this.matchCase = matchCase
+    this.state = 'syncing'
+    this.syncReplySnapshot = null
+    this.inFlightNonEmpty += 1
     try {
       const snapshot = await this.host.source.setSearch(needle, this.matchCase)
       if (this.host.isDisposed() || asked !== this.finding) return this.matches.length
-      if (!this.sinkSnapshots.has(snapshot)) this.commitSnapshot(snapshot)
+      const alreadyCommitted = this.syncReplySnapshot === snapshot
+      this.syncReplySnapshot = null
+      this.brokerWatchActive = true
+      this.state = 'active'
+      if (!alreadyCommitted) this.commitSnapshot(snapshot)
       const epoch = this.host.epoch()
       if (epoch >= 0 && snapshot.epoch !== epoch) {
         // The broker's epoch is ahead of the frames shown: what is held belongs to the needle before this
@@ -84,13 +100,24 @@ export class SearchController {
       if (reveal) this.reveal()
       return this.matches.length
     } catch {
-      if (!this.host.isDisposed() && asked === this.finding) this.clear()
+      if (!this.host.isDisposed() && asked === this.finding) {
+        this.needle = ''
+        this.state = 'idle'
+        // Emit wire teardown BEFORE `this.clear()` invokes `host.onFound()` (wire-before-callback law).
+        if (mayHaveBrokerWatch) {
+          this.brokerWatchActive = false
+          void this.host.source.setSearch('', false).catch(() => {})
+        }
+        this.clear()
+      }
       return 0
+    } finally {
+      this.inFlightNonEmpty = Math.max(0, this.inFlightNonEmpty - 1)
     }
   }
 
   private clear(): void {
-    this.sinkSnapshots.clear()
+    this.syncReplySnapshot = null
     this.matches = []
     this.moreMatches = false
     this.clientTruncated = false
@@ -118,13 +145,16 @@ export class SearchController {
     this.host.onFound(this.found)
   }
 
-  applySnapshot(snapshot: SearchSnapshot): void {
-    this.sinkSnapshots.add(snapshot)
+  applySnapshot(snapshot: SearchSnapshot, isReply = false): void {
+    if (this.state === 'syncing') {
+      if (!isReply && this.syncReplySnapshot === null) return
+      if (isReply) this.syncReplySnapshot = snapshot
+    }
     this.commitSnapshot(snapshot)
   }
 
   private commitSnapshot(snapshot: SearchSnapshot): void {
-    if (this.needle === '') return
+    if (this.state === 'idle' || this.needle === '') return
     const epoch = this.host.epoch()
     if (epoch >= 0 && snapshot.epoch !== epoch) return
     const sorted = sortMatchesNewestFirst(snapshot.matches)
@@ -133,7 +163,7 @@ export class SearchController {
   }
 
   applyDelta(patch: SearchPatch): void {
-    if (this.needle === '') return
+    if (this.state === 'idle' || (this.state === 'syncing' && this.syncReplySnapshot === null) || this.needle === '') return
     const epoch = this.host.epoch()
     if (epoch >= 0 && patch.epoch !== epoch) return
     if (patch.fromLine >= patch.toLine && patch.added.length === 0) {
@@ -176,6 +206,7 @@ export class SearchController {
   /** Clears matches on an epoch move without invoking `onFound`; returns whether matches were cleared. */
   resetForEpochSilent(): boolean {
     const hadMatches = this.matches.length > 0 || this.moreMatches
+    this.syncReplySnapshot = null
     // Keep `this.needle` across epoch resets: the broker preserves the active SearchWatch and
     // immediately pushes a fresh `SearchMatches` for the new epoch.
     this.matches = []

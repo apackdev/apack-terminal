@@ -1143,8 +1143,10 @@ impl PackedRow {
     pub const FLAG_HAS_BLINK: u8 = 0x04;
     /// Row contains Kitty Unicode placeholder cells.
     pub const FLAG_HAS_PLACEHOLDER: u8 = 0x08;
+    /// Final column of this wrapped row is a `SPACER_HEAD` padding cell before a wrapped wide char.
+    pub const FLAG_WRAP_SPACER: u8 = 0x10;
     /// Mask of all defined row flag bits.
-    pub const ALL_FLAGS_MASK: u8 = 0x0F;
+    pub const ALL_FLAGS_MASK: u8 = 0x1F;
     /// Mask of row flag bits that remain valid when runs, styles, links, and pieces are cleared
     /// (`FLAG_WRAPPED | FLAG_PROMPT`).
     pub const PLAIN_FLAGS_MASK: u8 = 0x03;

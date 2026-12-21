@@ -141,8 +141,13 @@ export type SessionEvent =
 /** Callbacks installed by `TerminalView` when attaching to a `TerminalSource`. */
 export interface SourceSink {
   onFrame(frame: FrameUpdate): void
-  onSearchMatches(snapshot: SearchSnapshot): void
+  onSearchMatches(snapshot: SearchSnapshot, isReply?: boolean): void
   onSearchDelta(patch: SearchPatch): void
+  /**
+   * Optional wire-ordered `CommandsReply` delivery emitted synchronously before any subsequent
+   * `commandStarted` / `commandFinished` events in the same stream read.
+   */
+  onCommandsSnapshot?(commands: readonly CommandRecord[]): void
   onEvent?(event: SessionEvent): void
 }
 

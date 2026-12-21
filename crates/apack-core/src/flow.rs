@@ -547,9 +547,9 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
 pub enum OutboundPriority {
     /// Priority 0: Control replies, handshake, auth, errors, stream lifecycle.
     Control,
-    /// Priority 2: Ordered side-effect events (`Title`, `Bell`, `ProgramStatus`, `Exited`, `SearchDelta`).
+    /// Priority 2: Ordered side-effect events (`Title`, `Bell`, `ProgramStatus`, `Exited`, `SearchDelta`, `CommandsReply`).
     Event,
-    /// Priority 3: Fair-queued 64 KiB bulk payloads (`ImageBlobChunk`, `Rows`, `SearchMatches`, `CommandsReply`).
+    /// Priority 3: Fair-queued 64 KiB bulk payloads (`ImageBlobChunk`, `Rows`, `SearchMatches`).
     Bulk,
     /// Priority 4: Fair-queued `SUB_RAW_OUTPUT` chunks (`Output`, `Throttled`, `OutputDropped`, exit `StreamClosed`).
     RawOutput,

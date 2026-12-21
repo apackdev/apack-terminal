@@ -22,8 +22,16 @@ import {
 } from './constants.ts'
 import {
   WireError,
+  assertUnreachable,
   decodeUtf8Strict,
   encodeUtf8,
+  expectArray,
+  expectEnumTag,
+  expectObject,
+  expectTuple,
+  isUint32Array,
+  isUint8Array,
+  safeDescribe,
   type WireReader,
   type WireWriter,
 } from './codec.ts'
@@ -53,7 +61,8 @@ export const RowFlag = {
   PROMPT: 0x02,
   HAS_BLINK: 0x04,
   HAS_PLACEHOLDER: 0x08,
-  ALL_MASK: 0x0f,
+  WRAP_SPACER: 0x10,
+  ALL_MASK: 0x1f,
 } as const
 
 export const RunFlag = {
@@ -101,7 +110,7 @@ const SIGNAL_TO_TAG: Record<SignalKind, number> = {
 }
 const TAG_TO_SIGNAL: readonly (SignalKind | undefined)[] = [undefined, 'hup', 'int', 'quit', 'term', 'kill', 'usr1', 'usr2', 'stop', 'cont']
 export function encodeSignalKind(w: WireWriter, value: SignalKind): void {
-  w.u8(SIGNAL_TO_TAG[value])
+  w.u8(expectEnumTag(SIGNAL_TO_TAG, value, 'SignalKind'))
 }
 export function decodeSignalKind(r: WireReader): SignalKind {
   const tag = r.u8()
@@ -118,7 +127,7 @@ const UNKNOWN_TO_TAG: Record<UnknownReason, number> = {
 }
 const TAG_TO_UNKNOWN: readonly (UnknownReason | undefined)[] = ['noStatus', 'superseded', 'sessionEnded']
 function encodeUnknownReason(w: WireWriter, value: UnknownReason): void {
-  w.u8(UNKNOWN_TO_TAG[value])
+  w.u8(expectEnumTag(UNKNOWN_TO_TAG, value, 'UnknownReason'))
 }
 function decodeUnknownReason(r: WireReader): UnknownReason {
   const tag = r.u8()
@@ -143,7 +152,7 @@ const ERROR_CODE_TO_TAG: Record<ErrorCode, number> = {
 }
 const TAG_TO_ERROR_CODE: readonly (ErrorCode | undefined)[] = [undefined, 'handshake', 'unauthorized', 'malformed', 'noSuchSession', 'noSuchStream', 'staleEpoch', 'pty', 'outsideSession', 'unsupported', 'resourceLimit', 'busy']
 export function encodeErrorCode(w: WireWriter, value: ErrorCode): void {
-  w.u16(ERROR_CODE_TO_TAG[value])
+  w.u16(expectEnumTag(ERROR_CODE_TO_TAG, value, 'ErrorCode'))
 }
 export function decodeErrorCode(r: WireReader): ErrorCode {
   const tag = r.u16()
@@ -160,7 +169,7 @@ const RESIZE_TO_TAG: Record<ResizePolicy, number> = {
 }
 const TAG_TO_RESIZE: readonly (ResizePolicy | undefined)[] = ['latestActive', 'minFit', 'explicitOverride']
 export function encodeResizePolicy(w: WireWriter, value: ResizePolicy): void {
-  w.u8(RESIZE_TO_TAG[value])
+  w.u8(expectEnumTag(RESIZE_TO_TAG, value, 'ResizePolicy'))
 }
 export function decodeResizePolicy(r: WireReader): ResizePolicy {
   const tag = r.u8()
@@ -178,7 +187,7 @@ const CURSOR_TO_TAG: Record<CursorShape, number> = {
 }
 const TAG_TO_CURSOR: readonly (CursorShape | undefined)[] = ['block', 'bar', 'underline', 'hollow']
 export function encodeCursorShape(w: WireWriter, value: CursorShape): void {
-  w.u8(CURSOR_TO_TAG[value])
+  w.u8(expectEnumTag(CURSOR_TO_TAG, value, 'CursorShape'))
 }
 export function decodeCursorShape(r: WireReader): CursorShape {
   const tag = r.u8()
@@ -194,7 +203,7 @@ const IMAGE_ENCODING_TO_TAG: Record<ImageEncoding, number> = {
 }
 const TAG_TO_IMAGE_ENCODING: readonly (ImageEncoding | undefined)[] = ['png', 'zstdRgba']
 export function encodeImageEncoding(w: WireWriter, value: ImageEncoding): void {
-  w.u8(IMAGE_ENCODING_TO_TAG[value])
+  w.u8(expectEnumTag(IMAGE_ENCODING_TO_TAG, value, 'ImageEncoding'))
 }
 export function decodeImageEncoding(r: WireReader): ImageEncoding {
   const tag = r.u8()
@@ -213,7 +222,7 @@ const STATUS_TO_TAG: Record<StatusState, number> = {
 }
 const TAG_TO_STATUS: readonly (StatusState | undefined)[] = ['idle', 'working', 'blocked', 'done', 'error']
 export function encodeStatusState(w: WireWriter, value: StatusState): void {
-  w.u8(STATUS_TO_TAG[value])
+  w.u8(expectEnumTag(STATUS_TO_TAG, value, 'StatusState'))
 }
 export function decodeStatusState(r: WireReader): StatusState {
   const tag = r.u8()
@@ -230,7 +239,7 @@ const BLOCKED_TO_TAG: Record<BlockedKind, number> = {
 }
 const TAG_TO_BLOCKED: readonly (BlockedKind | undefined)[] = ['permission', 'question', 'auth']
 function encodeBlockedKind(w: WireWriter, value: BlockedKind): void {
-  w.u8(BLOCKED_TO_TAG[value])
+  w.u8(expectEnumTag(BLOCKED_TO_TAG, value, 'BlockedKind'))
 }
 function decodeBlockedKind(r: WireReader): BlockedKind {
   const tag = r.u8()
@@ -247,7 +256,7 @@ const CONFIRMED_TO_TAG: Record<Confirmed, number> = {
 }
 const TAG_TO_CONFIRMED: readonly (Confirmed | undefined)[] = ['matched', 'mismatched', 'unknown']
 function encodeConfirmed(w: WireWriter, value: Confirmed): void {
-  w.u8(CONFIRMED_TO_TAG[value])
+  w.u8(expectEnumTag(CONFIRMED_TO_TAG, value, 'Confirmed'))
 }
 function decodeConfirmed(r: WireReader): Confirmed {
   const tag = r.u8()
@@ -266,7 +275,7 @@ const PROGRESS_TO_TAG: Record<ProgressState, number> = {
 }
 const TAG_TO_PROGRESS: readonly (ProgressState | undefined)[] = ['none', 'running', 'error', 'indeterminate', 'paused']
 export function encodeProgressState(w: WireWriter, value: ProgressState): void {
-  w.u8(PROGRESS_TO_TAG[value])
+  w.u8(expectEnumTag(PROGRESS_TO_TAG, value, 'ProgressState'))
 }
 export function decodeProgressState(r: WireReader): ProgressState {
   const tag = r.u8()
@@ -283,7 +292,7 @@ const KEY_ACTION_TO_TAG: Record<KeyAction, number> = {
 }
 const TAG_TO_KEY_ACTION: readonly (KeyAction | undefined)[] = ['press', 'repeat', 'release']
 function encodeKeyAction(w: WireWriter, value: KeyAction): void {
-  w.u8(KEY_ACTION_TO_TAG[value])
+  w.u8(expectEnumTag(KEY_ACTION_TO_TAG, value, 'KeyAction'))
 }
 function decodeKeyAction(r: WireReader): KeyAction {
   const tag = r.u8()
@@ -304,7 +313,7 @@ const POINTER_TO_TAG: Record<PointerAction, number> = {
 }
 const TAG_TO_POINTER: readonly (PointerAction | undefined)[] = ['press', 'release', 'motion', 'wheelUp', 'wheelDown', 'wheelLeft', 'wheelRight']
 function encodePointerAction(w: WireWriter, value: PointerAction): void {
-  w.u8(POINTER_TO_TAG[value])
+  w.u8(expectEnumTag(POINTER_TO_TAG, value, 'PointerAction'))
 }
 function decodePointerAction(r: WireReader): PointerAction {
   const tag = r.u8()
@@ -320,7 +329,7 @@ const PASTE_OUTCOME_TO_TAG: Record<PasteOutcome, number> = {
 }
 const TAG_TO_PASTE_OUTCOME: readonly (PasteOutcome | undefined)[] = ['pasted', 'unsafe']
 export function encodePasteOutcome(w: WireWriter, value: PasteOutcome): void {
-  w.u8(PASTE_OUTCOME_TO_TAG[value])
+  w.u8(expectEnumTag(PASTE_OUTCOME_TO_TAG, value, 'PasteOutcome'))
 }
 export function decodePasteOutcome(r: WireReader): PasteOutcome {
   const tag = r.u8()
@@ -337,7 +346,7 @@ const WAIT_OUTCOME_TO_TAG: Record<WaitOutcome, number> = {
 }
 const TAG_TO_WAIT_OUTCOME: readonly (WaitOutcome | undefined)[] = ['met', 'timeout', 'exited']
 export function encodeWaitOutcome(w: WireWriter, value: WaitOutcome): void {
-  w.u8(WAIT_OUTCOME_TO_TAG[value])
+  w.u8(expectEnumTag(WAIT_OUTCOME_TO_TAG, value, 'WaitOutcome'))
 }
 export function decodeWaitOutcome(r: WireReader): WaitOutcome {
   const tag = r.u8()
@@ -360,7 +369,7 @@ export type Rgb24 = number
 
 export function encodeRgb24(w: WireWriter, rgb: Rgb24): void {
   if (!Number.isInteger(rgb) || rgb < 0 || rgb > 0xff_ffff) {
-    throw new WireError('InvalidValue', `rgb24 out of range: ${rgb}`)
+    throw new WireError('InvalidValue', `rgb24 out of range: ${safeDescribe(rgb)}`)
   }
   w.u8((rgb >>> 16) & 0xff)
   w.u8((rgb >>> 8) & 0xff)
@@ -431,7 +440,9 @@ export function decodeSubFlags(r: WireReader): number {
 
 const HEX_MARKS_KEY = new RegExp(`^[0-9a-f]{${MARKS_KEY_LEN}}$`)
 export function encodeMarksKey(w: WireWriter, key: string): void {
-  if (!HEX_MARKS_KEY.test(key)) throw new WireError('InvalidValue', 'marks key must be 32 lowercase hex chars')
+  if (typeof key !== 'string' || !HEX_MARKS_KEY.test(key)) {
+    throw new WireError('InvalidValue', 'marks key must be 32 lowercase hex chars')
+  }
   w.raw(encodeUtf8(key))
 }
 export function decodeMarksKey(r: WireReader): string {
@@ -446,7 +457,9 @@ export function decodeMarksKey(r: WireReader): string {
 }
 
 export function encodeBlobHash(w: WireWriter, hash: Uint8Array): void {
-  if (hash.length !== BLOB_HASH_LEN) throw new WireError('InvalidValue', 'blob hash must be 32 bytes')
+  if (!isUint8Array(hash) || hash.length !== BLOB_HASH_LEN) {
+    throw new WireError('InvalidValue', 'blob hash must be 32 bytes')
+  }
   w.raw(hash)
 }
 export function decodeBlobHash(r: WireReader): Uint8Array {
@@ -468,6 +481,7 @@ export type SignalScope =
 
 export function encodeSignalScope(w: WireWriter, v: SignalScope): void {
   w.atomic((w) => {
+    if (v === null || v === undefined || typeof v !== 'object') return assertUnreachable(v as never, 'SignalScope')
     switch (v.kind) {
       case 'leader':
         w.u8(0)
@@ -479,6 +493,8 @@ export function encodeSignalScope(w: WireWriter, v: SignalScope): void {
         w.u8(2)
         encodeSignalTarget(w, v.pid)
         return
+      default:
+        return assertUnreachable(v, 'SignalScope')
     }
   })
 }
@@ -508,6 +524,7 @@ export type CommandOutcome =
 
 export function encodeCommandOutcome(w: WireWriter, v: CommandOutcome): void {
   w.atomic((w) => {
+    if (v === null || v === undefined || typeof v !== 'object') return assertUnreachable(v as never, 'CommandOutcome')
     switch (v.kind) {
       case 'running':
         w.u8(0)
@@ -524,6 +541,8 @@ export function encodeCommandOutcome(w: WireWriter, v: CommandOutcome): void {
         w.u8(3)
         w.opt(v.code, (wr, item) => { wr.i32(item) })
         return
+      default:
+        return assertUnreachable(v, 'CommandOutcome')
     }
   })
 }
@@ -557,13 +576,14 @@ export type LeaseKind =
 
 export function encodeLeaseKind(w: WireWriter, v: LeaseKind): void {
   w.atomic((w) => {
+    if (v === null || v === undefined || typeof v !== 'object') return assertUnreachable(v as never, 'LeaseKind')
     switch (v.kind) {
       case 'brokerImmediate':
         w.u8(0)
         return
       case 'brokerGrace':
         if (!Number.isInteger(v.graceMs) || v.graceMs < 1 || v.graceMs > MAX_LEASE_GRACE_MS) throw new WireError('LimitExceeded', 'lease grace_ms')
-        if (v.resumeToken.length !== RESUME_TOKEN_LEN) throw new WireError('InvalidValue', 'resumeToken must be 32 bytes')
+        if (!isUint8Array(v.resumeToken) || v.resumeToken.length !== RESUME_TOKEN_LEN) throw new WireError('InvalidValue', 'resumeToken must be 32 bytes')
         if (v.resumeToken.every((b) => b === 0)) throw new WireError('InvalidValue', 'resumeToken must be non-zero')
         w.u8(1)
         w.varU32(v.graceMs)
@@ -573,6 +593,8 @@ export function encodeLeaseKind(w: WireWriter, v: LeaseKind): void {
         w.u8(2)
         encodeSessionId(w, v.session)
         return
+      default:
+        return assertUnreachable(v, 'LeaseKind')
     }
   })
 }
@@ -606,16 +628,19 @@ export type WaitCondition =
 
 export function encodeWaitCondition(w: WireWriter, v: WaitCondition): void {
   w.atomic((w) => {
+    if (v === null || v === undefined || typeof v !== 'object') return assertUnreachable(v as never, 'WaitCondition')
     switch (v.kind) {
       case 'idle':
         w.u8(0)
         return
       case 'text':
+        if (typeof v.needle !== 'string') throw new WireError('InvalidValue', 'wait text needle must be a string')
         if (v.needle.length === 0) throw new WireError('InvalidValue', 'wait text needle must be non-empty')
         w.u8(1)
         w.strBounded(v.needle, MAX_SEARCH_NEEDLE_BYTES, 'wait text needle')
         return
       case 'status':
+        expectArray(v.states, 'wait states')
         if (v.states.length > MAX_WAIT_STATUSES) throw new WireError('LimitExceeded', 'wire limit exceeded: wait states')
         if (v.states.length === 0) throw new WireError('InvalidValue', 'wait status list must be non-empty')
         w.u8(2)
@@ -624,6 +649,8 @@ export function encodeWaitCondition(w: WireWriter, v: WaitCondition): void {
       case 'exit':
         w.u8(3)
         return
+      default:
+        return assertUnreachable(v, 'WaitCondition')
     }
   })
 }
@@ -661,6 +688,10 @@ export interface CursorState {
 
 export function encodeCursorState(w: WireWriter, state: CursorState): void {
   w.atomic((w) => {
+    expectObject(state, 'CursorState')
+    if (typeof state.blinking !== 'boolean' || typeof state.hidden !== 'boolean') {
+      throw new WireError('InvalidValue', 'CursorState flags must be booleans')
+    }
     w.u16(state.col)
     w.u16(state.row)
     encodeCursorShape(w, state.shape)
@@ -684,6 +715,15 @@ export interface ViewModes {
 }
 
 export function encodeViewModes(w: WireWriter, m: ViewModes): void {
+  expectObject(m, 'ViewModes')
+  if (
+    typeof m.altScreen !== 'boolean' ||
+    typeof m.mouse !== 'boolean' ||
+    typeof m.reverseVideo !== 'boolean' ||
+    typeof m.bracketedPaste !== 'boolean'
+  ) {
+    throw new WireError('InvalidValue', 'ViewModes fields must be booleans')
+  }
   w.u8((m.altScreen ? 1 : 0) | (m.mouse ? 2 : 0) | (m.reverseVideo ? 4 : 0) | (m.bracketedPaste ? 8 : 0))
 }
 export function decodeViewModes(r: WireReader): ViewModes {
@@ -704,6 +744,7 @@ export interface GridSize {
 
 export function encodeGridSize(w: WireWriter, v: GridSize): void {
   w.atomic((w) => {
+    expectObject(v, 'GridSize')
     if (!Number.isInteger(v.cols) || !Number.isInteger(v.rows) || v.cols < 1 || v.cols > MAX_GRID_COLS || v.rows < 1 || v.rows > MAX_GRID_ROWS) {
       throw new WireError('InvalidValue', 'grid dimensions out of range')
     }
@@ -727,6 +768,7 @@ export interface CellPx {
 
 export function encodeCellPx(w: WireWriter, v: CellPx): void {
   w.atomic((w) => {
+    expectObject(v, 'CellPx')
     w.u16(v.width)
     w.u16(v.height)
   })
@@ -747,6 +789,7 @@ export interface ViewportHint {
 
 export function encodeViewportHint(w: WireWriter, v: ViewportHint): void {
   w.atomic((w) => {
+    expectObject(v, 'ViewportHint')
     encodeGridSize(w, v.size)
     encodeCellPx(w, v.cellPx)
     w.bool(v.visible)
@@ -769,6 +812,7 @@ export interface FrameCredit {
 
 export function encodeFrameCredit(w: WireWriter, v: FrameCredit): void {
   w.atomic((w) => {
+    expectObject(v, 'FrameCredit')
     w.u16(v.maxFrames)
     w.varU32(v.maxBytes)
   })
@@ -789,11 +833,13 @@ export interface PaletteOverrides {
 
 export function encodePaletteOverrides(w: WireWriter, v: PaletteOverrides): void {
   w.atomic((w) => {
+    expectObject(v, 'PaletteOverrides')
+    expectArray(v.palette, 'palette overrides')
     if (v.palette.length > MAX_PALETTE_OVERRIDES) throw new WireError('LimitExceeded', 'wire limit exceeded: palette overrides')
     w.opt(v.fg, encodeRgb24)
     w.opt(v.bg, encodeRgb24)
     w.opt(v.cursor, encodeRgb24)
-    w.slice(v.palette, (wr, entry) => { wr.u8(entry.index); encodeRgb24(wr, entry.rgb) })
+    w.slice(v.palette, (wr, entry) => { expectObject(entry, 'palette entry'); wr.u8(entry.index); encodeRgb24(wr, entry.rgb) })
   })
 }
 export function decodePaletteOverrides(r: WireReader): PaletteOverrides {
@@ -815,12 +861,15 @@ export interface ImagePiece {
 
 export function encodeImagePiece(w: WireWriter, v: ImagePiece): void {
   w.atomic((w) => {
+    expectObject(v, 'ImagePiece')
     if (!Number.isInteger(v.colStart) || !Number.isInteger(v.colLen) || v.colStart < 0 || v.colLen < 1 || v.colStart + v.colLen > 0xffff) {
       throw new WireError('InvalidValue', 'invalid ImagePiece column span')
     }
+    expectTuple(v.srcRect, 4, 'tuple')
     if (!v.srcRect.every((n) => Number.isInteger(n) && n >= 0 && n <= 0xffff_ffff) || v.srcRect[2] === 0 || v.srcRect[3] === 0 || v.srcRect[0] + v.srcRect[2] > 0xffff_ffff || v.srcRect[1] + v.srcRect[3] > 0xffff_ffff) {
       throw new WireError('InvalidValue', 'invalid ImagePiece src_rect')
     }
+    expectTuple(v.dstPx, 2, 'tuple')
     if (!v.dstPx.every((n) => Number.isInteger(n) && n >= 1 && n <= 0xffff_ffff)) throw new WireError('InvalidValue', 'invalid ImagePiece dst_px')
     encodeBlobHash(w, v.blob)
     w.u16(v.colStart)
@@ -856,6 +905,7 @@ export interface CellPos {
 
 export function encodeCellPos(w: WireWriter, v: CellPos): void {
   w.atomic((w) => {
+    expectObject(v, 'CellPos')
     w.varU64(v.line)
     w.u16(v.col)
   })
@@ -874,6 +924,7 @@ export interface CellSpan {
 
 export function encodeCellSpan(w: WireWriter, v: CellSpan): void {
   w.atomic((w) => {
+    expectObject(v, 'CellSpan')
     if (v.end.line < v.start.line || (v.end.line === v.start.line && v.end.col < v.start.col)) {
       throw new WireError('InvalidValue', 'CellSpan end before start')
     }
@@ -897,6 +948,7 @@ export interface ForegroundProcess {
 
 export function encodeForegroundProcess(w: WireWriter, v: ForegroundProcess): void {
   w.atomic((w) => {
+    expectObject(v, 'ForegroundProcess')
     encodeSignalTarget(w, v.pid)
     w.opt(v.name, (wr, item) => { wr.str(item) })
   })
@@ -922,6 +974,7 @@ export interface CommandRecord {
 
 export function encodeCommandRecord(w: WireWriter, v: CommandRecord): void {
   w.atomic((w) => {
+    expectObject(v, 'CommandRecord')
     w.varU64(v.id)
     w.opt(v.command, (wr, item) => { wr.str(item) })
     w.opt(v.cwd, (wr, item) => { wr.str(item) })
@@ -962,10 +1015,11 @@ export interface StatusRecord {
 
 export function encodeStatusRecord(w: WireWriter, v: StatusRecord): void {
   w.atomic((w) => {
+    expectObject(v, 'StatusRecord')
     if (v.state !== 'blocked' && v.kind !== null) {
       throw new WireError('InvalidValue', 'status kind requires Blocked state')
     }
-    if (v.progress !== null) { if (!Number.isInteger(v.progress) || v.progress < 0 || v.progress > MAX_PROGRESS_PERCENT) throw new WireError('InvalidValue', 'progress must be 0..=100') }
+    if (v.progress !== null && v.progress !== undefined) { if (!Number.isInteger(v.progress) || v.progress < 0 || v.progress > MAX_PROGRESS_PERCENT) throw new WireError('InvalidValue', 'progress must be 0..=100') }
     w.str(v.id)
     encodeStatusState(w, v.state)
     w.opt(v.kind, encodeBlockedKind)
@@ -1006,6 +1060,7 @@ export interface KeyInput {
 
 export function encodeKeyInput(w: WireWriter, v: KeyInput): void {
   w.atomic((w) => {
+    expectObject(v, 'KeyInput')
     if (!Number.isInteger(v.modifiers) || v.modifiers < 0 || v.modifiers > MODIFIER_ALL_MASK) throw new WireError('InvalidValue', 'unknown KeyInput modifier bits')
     if (!Number.isInteger(v.unshiftedCodepoint) || v.unshiftedCodepoint < 0 || v.unshiftedCodepoint > 0x10_ffff || (v.unshiftedCodepoint >= 0xd800 && v.unshiftedCodepoint <= 0xdfff)) {
       throw new WireError('InvalidValue', 'invalid Unicode scalar codepoint')
@@ -1043,6 +1098,7 @@ export interface PointerInput {
 
 export function encodePointerInput(w: WireWriter, v: PointerInput): void {
   w.atomic((w) => {
+    expectObject(v, 'PointerInput')
     if (!Number.isInteger(v.button) || v.button < 0 || (v.button > POINTER_MAX_BUTTON && v.button !== POINTER_BUTTON_NONE)) {
       throw new WireError('InvalidValue', 'invalid PointerInput button')
     }
@@ -1082,10 +1138,15 @@ export interface ImagePlacement {
 
 export function encodeImagePlacement(w: WireWriter, v: ImagePlacement): void {
   w.atomic((w) => {
+    expectObject(v, 'ImagePlacement')
+    expectTuple(v.sourceRect, 4, 'tuple')
     if (!v.sourceRect.every((n) => Number.isInteger(n) && n >= 0 && n <= 0xffff_ffff) || v.sourceRect[2] === 0 || v.sourceRect[3] === 0 || v.sourceRect[0] + v.sourceRect[2] > 0xffff_ffff || v.sourceRect[1] + v.sourceRect[3] > 0xffff_ffff) {
       throw new WireError('InvalidValue', 'invalid ImagePlacement source_rect')
     }
+    expectTuple(v.cellOffset, 2, 'tuple')
+    expectTuple(v.pixelSize, 2, 'tuple')
     if (!v.pixelSize.every((n) => Number.isInteger(n) && n >= 1 && n <= 0xffff_ffff)) throw new WireError('InvalidValue', 'invalid ImagePlacement pixel_size')
+    expectTuple(v.cellSpan, 2, 'tuple')
     if (!v.cellSpan.every((n) => Number.isInteger(n) && n >= 1 && n <= 0xffff)) throw new WireError('InvalidValue', 'invalid ImagePlacement cell_span')
     encodeBlobHash(w, v.blob)
     w.varU64(v.line)
@@ -1133,6 +1194,7 @@ export interface MetricsSnapshot {
 
 export function encodeMetricsSnapshot(w: WireWriter, v: MetricsSnapshot): void {
   w.atomic((w) => {
+    expectObject(v, 'MetricsSnapshot')
     w.varU32(v.liveSessions)
     w.varU32(v.rewoundSessions)
     w.varU32(v.connections)
@@ -1223,12 +1285,16 @@ function buildUtf16ToUtf8Map(text: string): Int32Array {
 
 export function encodePackedRow(w: WireWriter, row: PackedRow): void {
   w.atomic((w) => {
+    expectObject(row, 'PackedRow')
     if (!Number.isInteger(row.flags) || row.flags < 0 || row.flags > RowFlag.ALL_MASK) {
       throw new WireError('InvalidValue', 'unknown PackedRow flag bits')
     }
     const utf8 = encodeUtf8(row.text)
     if (utf8.length > MAX_PACKED_ROW_TEXT_BYTES) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: packed row text')
+    }
+    if (!isUint32Array(row.runs)) {
+      throw new WireError('InvalidValue', 'PackedRow.runs must be a Uint32Array')
     }
     if (row.runs.length % 4 !== 0) {
       throw new WireError('InvalidValue', 'PackedRow.runs length must be a multiple of 4')
@@ -1237,12 +1303,18 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
     if (runCount > MAX_PACKED_RUNS) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: packed runs')
     }
+    if (!isUint32Array(row.styles)) {
+      throw new WireError('InvalidValue', 'PackedRow.styles must be a Uint32Array')
+    }
     if (row.styles.length % 4 !== 0) {
       throw new WireError('InvalidValue', 'PackedRow.styles length must be a multiple of 4')
     }
     const styleCount = row.styles.length >>> 2
     if (styleCount > MAX_PACKED_STYLES) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: packed styles')
+    }
+    if (!Array.isArray(row.links)) {
+      throw new WireError('InvalidValue', 'PackedRow.links must be an array')
     }
     if (row.links.length > MAX_PACKED_LINKS) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: packed links')
@@ -1252,13 +1324,17 @@ export function encodePackedRow(w: WireWriter, row: PackedRow): void {
     }
     let totalLinkBytes = 0
     for (let i = 1; i < row.links.length; i += 1) {
-      if (row.links[i] === '') {
+      const link = row.links[i]
+      if (typeof link !== 'string' || link === '') {
         throw new WireError('InvalidValue', 'non-zero link entry must be non-empty')
       }
-      totalLinkBytes += encodeUtf8(row.links[i]!).length
+      totalLinkBytes += encodeUtf8(link).length
       if (totalLinkBytes > MAX_PACKED_ROW_LINK_BYTES) {
         throw new WireError('LimitExceeded', 'wire limit exceeded: packed row links')
       }
+    }
+    if (row.pieces !== undefined && !Array.isArray(row.pieces)) {
+      throw new WireError('InvalidValue', 'PackedRow.pieces must be an array')
     }
     const pieces = row.pieces ?? []
     if (pieces.length > MAX_PACKED_PIECES) {
@@ -1350,9 +1426,15 @@ export function decodePackedRow(r: WireReader): PackedRow {
 
 export function encodePackedRows(w: WireWriter, rows: readonly PackedRow[]): void {
   w.atomic((w) => {
+    expectArray(rows, 'PackedRow[]')
     let totalLinks = 0
     for (let i = 0; i < rows.length; i += 1) {
-      totalLinks += rows[i]!.links.length
+      const row = rows[i]
+      expectObject(row, 'PackedRow')
+      if (!Array.isArray(row.links)) {
+        throw new WireError('InvalidValue', 'PackedRow.links must be an array')
+      }
+      totalLinks += row.links.length
       if (totalLinks > MAX_TOTAL_PACKED_LINKS) {
         throw new WireError('LimitExceeded', 'wire limit exceeded: total packed links')
       }

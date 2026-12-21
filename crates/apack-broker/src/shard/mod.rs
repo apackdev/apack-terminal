@@ -70,7 +70,7 @@ pub use protocol::{InflightCredit, ReactorEvent, SHARD_JOIN_TIMEOUT, ShardCmd, S
 pub(crate) use protocol::{PTY_INFLIGHT_SESSION_LOW_WATER, PTY_INFLIGHT_SHARD_LOW_WATER, crossed_low_water};
 pub(crate) use protocol::{ShardCmdPermit, ShardMailboxState, should_pause_pty_inflight};
 #[cfg(all(test, unix))]
-pub(crate) use pty_io::{drain_unix_pty_nonblocking, unix_pty_interest};
+pub(crate) use pty_io::{drain_unix_pty_nonblocking, unix_pty_interest, unix_pty_write_broken_after_poll};
 #[cfg(test)]
 pub(crate) use replay::restore_machine_from_slice;
 #[cfg(test)]

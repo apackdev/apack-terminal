@@ -590,45 +590,106 @@ impl GhosttyEngine {
         let start_col = clamped.start.col;
         let end_col = clamped.end.col;
         let step = cols_aware_batch_rows(self.size.cols.get(), batch_lines);
-        let max_batch_rows = step.saturating_mul(2).min(MAX_FORMAT_BATCH_ROWS);
         let max_col = self.size.cols.get().saturating_sub(1);
         let mut out = String::new();
+        let mut pending_newlines: usize = 0;
+        let mut pending_spaces: usize = 0;
+        let mut in_wrapped_line = false;
         let mut cur_line = start_line;
-        let mut prev_wrapped = false;
-        while cur_line <= end_line && out.len() < max_bytes {
+        while cur_line <= end_line {
+            if out.len() == max_bytes {
+                break;
+            }
             let base_end = cur_line.saturating_add(step.saturating_sub(1)).min(end_line);
-            let hard_end = cur_line.saturating_add(max_batch_rows.saturating_sub(1)).min(end_line);
-            let batch_end = match self.line_at(base_end) {
-                Some(logical) => {
-                    let ext = logical.end.line.clamp(base_end, hard_end);
-                    // Never mix earlier unwrapped lines with a mid-wrap cut in the same formatter batch,
-                    // because `FormatterOption::TRIM = false` applies to every line in the batch.
-                    if self.screen_row_is_wrapped(ext) && logical.start.line > cur_line {
-                        logical.start.line - 1
-                    } else {
-                        ext
-                    }
+            // Never mix earlier unwrapped lines with a mid-wrap cut in the same formatter batch,
+            // because `FormatterOption::TRIM = false` applies to every line in the batch.
+            let batch_end = if self.screen_row_is_wrapped(base_end) {
+                let mut logical_start = base_end;
+                while logical_start > cur_line && self.screen_row_is_wrapped(logical_start - 1) {
+                    logical_start -= 1;
                 }
-                None => base_end,
+                if logical_start > cur_line { logical_start - 1 } else { base_end }
+            } else {
+                base_end
             };
             let sub = CellSpan {
                 start: CellPos { line: cur_line, col: if cur_line == start_line { start_col } else { 0 } },
                 end: CellPos { line: batch_end, col: if batch_end == end_line { end_col } else { max_col } },
             };
-            if cur_line > start_line && !prev_wrapped {
-                out.push('\n');
+            let mut logical_lines: usize = 1;
+            for r in cur_line..batch_end {
+                if !self.screen_row_is_wrapped(r) {
+                    logical_lines += 1;
+                }
             }
             let wrapped = self.screen_row_is_wrapped(batch_end);
+            let mid_wrap_cut = wrapped && sub.end.col == max_col;
+            let defer_trailing_spaces = mid_wrap_cut && batch_end < end_line;
             // Preserve interior trailing spaces when a batch cuts mid-way through a soft-wrapped logical line.
-            let trim = !(wrapped && sub.end.col == max_col);
+            let trim = !mid_wrap_cut;
             let chunk = self.format_span_raw(sub, trim);
-            let remaining = max_bytes.saturating_sub(out.len());
-            let take = chunk.floor_char_boundary(remaining);
-            out.push_str(&chunk[..take]);
-            if take != chunk.len() {
-                break;
+            if chunk.is_empty() {
+                if !mid_wrap_cut {
+                    pending_spaces = 0;
+                    pending_newlines = pending_newlines.saturating_add(logical_lines);
+                    in_wrapped_line = false;
+                }
+            } else {
+                let (body, trail_spaces) = if defer_trailing_spaces {
+                    let trimmed = chunk.trim_end_matches(' ');
+                    (trimmed, chunk.len() - trimmed.len())
+                } else if !mid_wrap_cut {
+                    // Canonicalize trailing spaces-only lines (which `libghostty-vt` can emit as
+                    // trailing `\n`s after trimming spaces) into `pending_newlines` so written-space
+                    // and unwritten blank lines obey identical chunk-invariance across batch sizes.
+                    (chunk.trim_end_matches('\n'), 0)
+                } else {
+                    (chunk.as_str(), 0)
+                };
+                if body.is_empty() {
+                    if mid_wrap_cut {
+                        // Entire mid-wrap batch was spaces: defer both spaces and any preceding newlines
+                        // until we know whether non-space content follows on this wrapped logical line.
+                        pending_spaces = pending_spaces.saturating_add(trail_spaces);
+                        in_wrapped_line = true;
+                    } else {
+                        pending_spaces = 0;
+                        pending_newlines = pending_newlines.saturating_add(logical_lines);
+                        in_wrapped_line = false;
+                    }
+                } else {
+                    // If `body` starts with `\n` while continuing a wrapped line, the tail of that
+                    // wrapped line was blank/spaces-only and got trimmed, so drop its deferred spaces.
+                    if in_wrapped_line && body.starts_with('\n') {
+                        pending_spaces = 0;
+                    }
+                    let nl_take = pending_newlines.min(max_bytes.saturating_sub(out.len()));
+                    for _ in 0..nl_take {
+                        out.push('\n');
+                    }
+                    pending_newlines = 0;
+                    let sp_take = pending_spaces.min(max_bytes.saturating_sub(out.len()));
+                    for _ in 0..sp_take {
+                        out.push(' ');
+                    }
+                    pending_spaces = 0;
+                    let remaining = max_bytes.saturating_sub(out.len());
+                    let take = body.floor_char_boundary(remaining);
+                    out.push_str(&body[..take]);
+                    if take != body.len() {
+                        break;
+                    }
+                    if mid_wrap_cut {
+                        pending_spaces = trail_spaces;
+                        in_wrapped_line = true;
+                    } else {
+                        let emitted_lines = body.bytes().filter(|&b| b == b'\n').count() + 1;
+                        let stripped_blanks = logical_lines.saturating_sub(emitted_lines);
+                        pending_newlines = stripped_blanks.saturating_add(1);
+                        in_wrapped_line = false;
+                    }
+                }
             }
-            prev_wrapped = wrapped;
             let Some(next) = batch_end.checked_add(1) else {
                 break;
             };

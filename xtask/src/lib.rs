@@ -8,6 +8,7 @@ pub mod leftovers;
 pub mod mutants;
 pub mod notices;
 pub mod pre_push;
+pub mod rust_gate;
 pub mod safety;
 pub mod versions;
 pub mod vt_prebuilt;

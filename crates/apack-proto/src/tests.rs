@@ -777,6 +777,8 @@ fn domain_invariants_reject_illegal_values() {
     assert_eq!(PackedRow::FLAG_PROMPT, 0x02);
     assert_eq!(PackedRow::FLAG_HAS_BLINK, 0x04);
     assert_eq!(PackedRow::FLAG_HAS_PLACEHOLDER, 0x08);
+    assert_eq!(PackedRow::FLAG_WRAP_SPACER, 0x10);
+    assert_eq!(PackedRow::ALL_FLAGS_MASK, 0x1F);
 
     // LeaseGraceMs, ResumeToken (redacted), and LeaseKind invariants
     assert!(LeaseGraceMs::new(0).is_none());
@@ -1209,7 +1211,7 @@ fn packed_row_style_piece_and_run_invariants() {
 
     // Unknown row flag bit & run flag bit
     let mut bad = plain.clone();
-    bad.flags = 0x10;
+    bad.flags = 0x20;
     let mut w = Writer::new();
     BrokerMsg::Rows { epoch: 1, rows: vec![bad], truncated: false }.encode(&mut w);
     assert_eq!(
@@ -1817,7 +1819,7 @@ fn audit12_packed_row_link_caps_and_sanitize_structural() {
     // Exact boundary: text.len() == MAX_PACKED_ROW_TEXT_BYTES with invalid flags must NOT truncate text.
     let mut exact_text_bad_flags = PackedRow {
         line: 4,
-        flags: 0x10,
+        flags: 0x20,
         text: "x".repeat(crate::MAX_PACKED_ROW_TEXT_BYTES),
         runs: vec![],
         styles: vec![],

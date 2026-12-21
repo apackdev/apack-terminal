@@ -147,8 +147,11 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           zig=$(dirname "$(readlink -f "$(command -v zig)")")
+          # Always restore ownership of workspace & `.zig-cache` even if the container fails midway,
+          # so `mlugg/setup-zig` post-job cleanup never hits EACCES on root-owned files.
+          trap 'sudo chown -R "$(id -u):$(id -g)" .' EXIT
           # The image by digest and rustup by version and checksum, so the build environment changes only in a commit
-          docker run --rm -v "$PWD:/w" -w /w -v "$zig:/opt/zig:ro" -e CARGO_TERM_COLOR -e GHOSTTY_VT_RS_SYS_OPTIMIZE \
+          docker run --rm -v "$PWD:/w" -w /w -v "$zig:/opt/zig:ro" -e CARGO_TERM_COLOR -e GHOSTTY_VT_RS_SYS_OPTIMIZE -e ZIG_GLOBAL_CACHE_DIR=/w/.zig-cache \
             quay.io/pypa/manylinux_2_28_x86_64:2026.11.27-1@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f bash -euc '
             curl --proto "=https" --tlsv1.2 -sSfo /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
             echo "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  /tmp/rustup-init" | sha256sum -c -
@@ -163,7 +166,6 @@ jobs:
             cargo build --release --locked --bin apack-terminal
             target/release/apack-terminal 2>&1 | grep usage
           '
-          sudo chown -R "$(id -u):$(id -g)" .
       # The newest glibc symbol version the Linux binary needs, held to the floor stated above. A symbol left with no
       # version at all is one the C library it was linked against doesn't have, which a binary built against newer
       # headers than its library leaves (`__isoc23_strtol`)

@@ -139,7 +139,12 @@ pub(super) unsafe extern "C" fn cb_reset(_term: sys::Terminal, userdata: *mut st
             return;
         }
         // SAFETY: `userdata` is our live `CallbackState`.
-        unsafe { &mut *userdata.cast::<CallbackState>() }.full_reset = true;
+        let state = unsafe { &mut *userdata.cast::<CallbackState>() };
+        state.full_reset = true;
+        // Per `TerminalResetFn`, `libghostty-vt` clears internal title & PWD on RIS without firing
+        // `TITLE_CHANGED` or `PWD_CHANGED`; emit `VtEvent::Reset` so `SessionMachine` enforces
+        // trust-boundary policy (always clear title; clear CWD/running command in `Claimed` only).
+        state.events.push(VtEvent::Reset);
     });
 }
 

@@ -216,12 +216,39 @@ fn review_regressions_env_grace_pipelined_fin_teardown_spawn_and_seek_cell_px() 
     assert!(drain_deadline_expired(t1, t0));
     #[cfg(unix)]
     {
-        let i_normal = crate::shard::unix_pty_interest(false, false, 4);
-        assert!(i_normal.readable && i_normal.writable);
-        let i_broken = crate::shard::unix_pty_interest(false, true, 4);
-        assert!(i_broken.readable && !i_broken.writable);
-        let i_paused = crate::shard::unix_pty_interest(true, false, 0);
-        assert!(!i_paused.readable && !i_paused.writable);
+        // Exhaustive truth table for `unix_pty_write_broken_after_poll` + `unix_pty_interest`:
+        // level-triggered progress invariant requires that a paused hung-up PTY ALWAYS transitions
+        // to `Interest::NONE` after poll handling, never leaving `POLLOUT` armed to busy-spin.
+        for paused in [false, true] {
+            for write_broken in [false, true] {
+                for hangup in [false, true] {
+                    for pending_writes in [0usize, 4] {
+                        let next_broken =
+                            crate::shard::unix_pty_write_broken_after_poll(write_broken, hangup, pending_writes);
+                        assert_eq!(
+                            next_broken,
+                            write_broken || (hangup && pending_writes != 0),
+                            "exact latch formula failed (write_broken={write_broken}, hangup={hangup}, pending={pending_writes})"
+                        );
+                        let interest = crate::shard::unix_pty_interest(paused, next_broken, pending_writes);
+                        assert_eq!(interest.readable, !paused);
+                        assert_eq!(interest.writable, !next_broken && pending_writes != 0);
+                        if hangup {
+                            assert!(
+                                !interest.writable,
+                                "hung-up PTY must never keep writable interest armed (paused={paused}, write_broken={write_broken}, pending={pending_writes})"
+                            );
+                        }
+                        if paused && hangup {
+                            assert!(
+                                !interest.readable && !interest.writable,
+                                "paused hung-up PTY must drop to Interest::NONE"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 6. Unix non-blocking draining_unix (has_draining_conns keeps broker alive, poll_draining_unix
@@ -1534,6 +1561,50 @@ fn pr3_e2e_final_exit_frame_under_pacer_backpressure_pipelined_kill_fin_and_idle
     assert!(saw_list, "pipelined ListSessions + FIN_FRAME must deliver SessionsList reply before close");
     assert!(saw_kill_ok, "pipelined Kill + FIN_FRAME must deliver Ok reply before close");
 
+    drop(client);
+    srv.shutdown().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_16_unix_paused_pty_hangup_with_pending_writes_does_not_spin() {
+    let dir = tempdir().unwrap();
+    let endpoint = unique_endpoint(dir.path(), "audit-16-hangup");
+    let cfg = BrokerConfig::for_socket(&endpoint);
+    let mut srv = BrokerServer::bind(cfg).unwrap().spawn().unwrap();
+    let mut client = BrokerClient::connect(&endpoint, &AuthConfig::None, "audit-16-hangup").unwrap();
+
+    // Child sleeps briefly so we can pause + queue >16 KiB into the slave buffer, then closes all
+    // stdio fds (triggering POLLHUP on master) while staying alive.
+    let mut spec = echo_command_spec("x", None, None);
+    spec.argv = vec![
+        String::from("/bin/sh"),
+        String::from("-c"),
+        String::from("sleep 0.15; exec </dev/null >/dev/null 2>&1; sleep 30"),
+    ];
+    let (sid, _) = client.spawn(spec).unwrap();
+    let st = NonZeroStreamId::new(1).unwrap();
+    client
+        .attach(
+            sid,
+            st,
+            SubFlags::from_bits(SubFlags::RAW_OUTPUT).unwrap(),
+            None,
+            4096,
+            FrameCredit { max_frames: 4, max_bytes: 65_536 },
+        )
+        .unwrap();
+    client.send_raw(st.as_stream_id(), RequestId::PUSH, &ClientMsg::Pause).unwrap();
+    // Queue enough input to hit EAGAIN on macOS/Linux PTY input buffer and arm Interest::WRITE.
+    let blob = vec![b'x'; 8192];
+    for _ in 0..4 {
+        client.send_raw(st.as_stream_id(), RequestId::PUSH, &ClientMsg::Write { data: blob.clone() }).unwrap();
+    }
+    // Wait past the child's stdio close (POLLHUP) and verify the shard stays responsive (not spinning).
+    std::thread::sleep(Duration::from_millis(300));
+    let listed = client.list_sessions().unwrap();
+    assert!(listed.iter().any(|s| s.id == sid));
+    client.kill(sid).unwrap();
     drop(client);
     srv.shutdown().unwrap();
 }

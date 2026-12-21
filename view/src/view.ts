@@ -477,8 +477,9 @@ export class TerminalView {
     const unsub = this.source.subscribe(
       {
         onFrame: (frame) => this.take(frame),
-        onSearchMatches: (snapshot) => { if (!this.disposed && !this.disposing && this.listening) this.search.applySnapshot(snapshot) },
+        onSearchMatches: (snapshot, isReply) => { if (!this.disposed && !this.disposing && this.listening) this.search.applySnapshot(snapshot, isReply) },
         onSearchDelta: (patch) => { if (!this.disposed && !this.disposing && this.listening) this.search.applyDelta(patch) },
+        onCommandsSnapshot: (commands) => { if (!this.disposed && !this.disposing && this.listening) { this.commandFolds.applyCommandsSnapshot(commands); this.schedule() } },
         onEvent: (event) => this.handleEvent(event),
       },
       {
@@ -511,6 +512,7 @@ export class TerminalView {
   private pause(): void {
     this.listenGen += 1
     this.commandsSeq += 1
+    this.commandFolds.cancelCommandsFetch()
     try {
       this.flushAck()
     } finally {
@@ -537,7 +539,6 @@ export class TerminalView {
     switch (event.kind) {
       case 'commandStarted':
       case 'commandFinished':
-        this.commandsSeq += 1
         this.commandFolds.upsertCommand(event.record)
         if (!this.isCurrent(gen)) return
         this.schedule()
@@ -564,11 +565,14 @@ export class TerminalView {
     if (this.disposed || this.ended) return
     const epoch = this.store.epoch
     const seq = ++this.commandsSeq
+    this.commandFolds.beginCommandsFetch()
     void this.source.commands().then((commands) => {
       if (this.disposed || !this.listening || seq !== this.commandsSeq || (epoch >= 0 && epoch !== this.store.epoch)) return
-      this.commandFolds.setCommands(commands)
+      this.commandFolds.finishCommandsFetch(commands)
       this.schedule()
-    }, () => {})
+    }, () => {
+      if (seq === this.commandsSeq) this.commandFolds.cancelCommandsFetch()
+    })
   }
 
   private take(frame: FrameUpdate): void {

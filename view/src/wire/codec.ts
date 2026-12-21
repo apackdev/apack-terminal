@@ -54,6 +54,70 @@ export class WireError extends Error {
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
+const getTypedArrayTag = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag,
+)?.get
+const getArrayBufferDetached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get
+
+function isDetachedBuffer(buf: ArrayBufferLike): boolean {
+  if (getArrayBufferDetached === undefined) return false
+  try {
+    return getArrayBufferDetached.call(buf) === true
+  } catch {
+    // SharedArrayBuffer throws on ArrayBuffer.prototype.detached and cannot be detached.
+    return false
+  }
+}
+
+function isExactTypedArray(value: unknown, expected: 'Uint8Array' | 'Uint32Array'): boolean {
+  if (!ArrayBuffer.isView(value) || getTypedArrayTag === undefined) return false
+  if (getTypedArrayTag.call(value) !== expected) return false
+  return !isDetachedBuffer(value.buffer)
+}
+
+export function isUint8Array(value: unknown): value is Uint8Array {
+  return isExactTypedArray(value, 'Uint8Array')
+}
+
+export function isUint32Array(value: unknown): value is Uint32Array {
+  return isExactTypedArray(value, 'Uint32Array')
+}
+
+export function safeDescribe(value: unknown): string {
+  if (typeof value === 'symbol') return value.toString()
+  try {
+    return String(value)
+  } catch {
+    return Object.prototype.toString.call(value)
+  }
+}
+
+export function expectObject(value: unknown, label: string): asserts value is object {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    throw new WireError('InvalidValue', `${label} must be an object`)
+  }
+}
+
+export function expectArray(value: unknown, label: string): asserts value is readonly unknown[] {
+  if (!Array.isArray(value)) {
+    throw new WireError('InvalidValue', `${label} must be an array`)
+  }
+}
+
+export function expectTuple(value: unknown, len: number, label: string): void {
+  if (!Array.isArray(value) || value.length !== len) {
+    throw new WireError('InvalidValue', `${label} must be a ${len}-element array`)
+  }
+}
+
+export function expectEnumTag(map: Readonly<Record<string, number>>, value: unknown, label: string): number {
+  if (typeof value !== 'string' || !Object.hasOwn(map, value)) {
+    throw new WireError('InvalidTag', `invalid ${label}: ${safeDescribe(value)}`)
+  }
+  return map[value]!
+}
+
 export class WireWriter {
   private buf: Uint8Array
   private view: DataView
@@ -97,20 +161,23 @@ export class WireWriter {
 
   u8(value: number): void {
     if (!Number.isInteger(value) || value < 0 || value > 0xff) {
-      throw new WireError('InvalidValue', `u8 out of range: ${value}`)
+      throw new WireError('InvalidValue', `u8 out of range: ${safeDescribe(value)}`)
     }
     this.ensure(1)
     this.buf[this.len++] = value
   }
 
   bool(value: boolean): void {
+    if (typeof value !== 'boolean') {
+      throw new WireError('InvalidValue', `bool must be boolean: ${safeDescribe(value)}`)
+    }
     this.ensure(1)
     this.buf[this.len++] = value ? 1 : 0
   }
 
   u16(value: number): void {
     if (!Number.isInteger(value) || value < 0 || value > 0xffff) {
-      throw new WireError('InvalidValue', `u16 out of range: ${value}`)
+      throw new WireError('InvalidValue', `u16 out of range: ${safeDescribe(value)}`)
     }
     this.ensure(2)
     this.view.setUint16(this.len, value, true)
@@ -119,7 +186,7 @@ export class WireWriter {
 
   u32(value: number): void {
     if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
-      throw new WireError('InvalidValue', `u32 out of range: ${value}`)
+      throw new WireError('InvalidValue', `u32 out of range: ${safeDescribe(value)}`)
     }
     this.ensure(4)
     this.view.setUint32(this.len, value, true)
@@ -128,7 +195,7 @@ export class WireWriter {
 
   i32(value: number): void {
     if (!Number.isInteger(value) || value < -0x8000_0000 || value > 0x7fff_ffff) {
-      throw new WireError('InvalidValue', `i32 out of range: ${value}`)
+      throw new WireError('InvalidValue', `i32 out of range: ${safeDescribe(value)}`)
     }
     this.ensure(4)
     this.view.setInt32(this.len, value, true)
@@ -137,7 +204,7 @@ export class WireWriter {
 
   varU32(value: number): void {
     if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
-      throw new WireError('InvalidValue', `varU32 out of range: ${value}`)
+      throw new WireError('InvalidValue', `varU32 out of range: ${safeDescribe(value)}`)
     }
     let v = value >>> 0
     this.ensure(5)
@@ -156,12 +223,12 @@ export class WireWriter {
     let v: bigint
     if (typeof value === 'bigint') {
       if (value < 0n || value > MAX_WIRE_U64_BIGINT) {
-        throw new WireError('InvalidValue', `varU64 out of range: ${value}`)
+        throw new WireError('InvalidValue', `varU64 out of range: ${safeDescribe(value)}`)
       }
       v = value
     } else {
       if (!Number.isInteger(value) || value < 0 || value > MAX_WIRE_U64) {
-        throw new WireError('InvalidValue', `varU64 out of safe range: ${value}`)
+        throw new WireError('InvalidValue', `varU64 out of safe range: ${safeDescribe(value)}`)
       }
       v = BigInt(value)
     }
@@ -178,17 +245,25 @@ export class WireWriter {
   }
 
   raw(bytes: Uint8Array): void {
+    if (!isUint8Array(bytes)) {
+      throw new WireError('InvalidValue', 'wire bytes must be a Uint8Array')
+    }
     this.ensure(bytes.length)
     this.buf.set(bytes, this.len)
     this.len += bytes.length
   }
 
   bytes(bytes: Uint8Array): void {
+    if (!isUint8Array(bytes)) {
+      throw new WireError('InvalidValue', 'wire bytes must be a Uint8Array')
+    }
     if (bytes.length > MAX_BLOB_BYTES) {
       throw new WireError('LimitExceeded', 'wire limit exceeded: blob bytes')
     }
-    this.varU32(bytes.length)
-    this.raw(bytes)
+    this.atomic(() => {
+      this.varU32(bytes.length)
+      this.raw(bytes)
+    })
   }
 
   str(text: string): void {
@@ -196,8 +271,11 @@ export class WireWriter {
   }
 
   strBounded(text: string, maxLen: number, label: string): void {
+    if (typeof text !== 'string') {
+      throw new WireError('InvalidValue', `wire string must be a string: ${label}`)
+    }
     if (!Number.isFinite(maxLen) || maxLen < 0) {
-      throw new WireError('InvalidValue', `invalid string max length: ${maxLen}`)
+      throw new WireError('InvalidValue', `invalid string max length: ${safeDescribe(maxLen)}`)
     }
     const encoded = textEncoder.encode(text)
     const cap = Math.min(maxLen, MAX_STRING_BYTES)
@@ -218,7 +296,13 @@ export class WireWriter {
     }
   }
 
-  slice<T>(items: readonly T[], encode: (w: WireWriter, item: T) => void): void {
+  slice<T>(items: readonly T[], encode: (w: WireWriter, item: T) => void, maxItems = MAX_VEC_ITEMS): void {
+    if (!Array.isArray(items)) {
+      throw new WireError('InvalidValue', 'wire slice must be an array')
+    }
+    if (items.length > maxItems) {
+      throw new WireError('LimitExceeded', 'wire limit exceeded: vec items')
+    }
     this.atomic(() => {
       this.varU32(items.length)
       for (let i = 0; i < items.length; i += 1) {
@@ -233,6 +317,9 @@ export class WireReader {
   private offset = 0
 
   constructor(private readonly bytesBuf: Uint8Array) {
+    if (!isUint8Array(bytesBuf)) {
+      throw new WireError('InvalidValue', 'WireReader requires a Uint8Array')
+    }
     this.view = new DataView(bytesBuf.buffer, bytesBuf.byteOffset, bytesBuf.byteLength)
   }
 
@@ -248,7 +335,7 @@ export class WireReader {
 
   take(len: number): Uint8Array {
     if (!Number.isInteger(len) || len < 0) {
-      throw new WireError('InvalidValue', `invalid take length: ${len}`)
+      throw new WireError('InvalidValue', `invalid take length: ${safeDescribe(len)}`)
     }
     if (this.offset + len > this.bytesBuf.length) {
       throw new WireError('UnexpectedEof', 'unexpected end of wire input')
@@ -346,7 +433,7 @@ export class WireReader {
 
   bytesBounded(maxLen: number, label: string): Uint8Array {
     if (!Number.isFinite(maxLen) || maxLen < 0) {
-      throw new WireError('InvalidValue', `invalid bytes max length: ${maxLen}`)
+      throw new WireError('InvalidValue', `invalid bytes max length: ${safeDescribe(maxLen)}`)
     }
     const cap = Math.min(maxLen, MAX_BLOB_BYTES)
     const len = this.varU32()
@@ -370,7 +457,7 @@ export class WireReader {
 
   strBounded(maxLen: number, label: string): string {
     if (!Number.isFinite(maxLen) || maxLen < 0) {
-      throw new WireError('InvalidValue', `invalid string max length: ${maxLen}`)
+      throw new WireError('InvalidValue', `invalid string max length: ${safeDescribe(maxLen)}`)
     }
     const raw = this.bytesBounded(Math.min(maxLen, MAX_STRING_BYTES), label)
     try {
@@ -387,7 +474,7 @@ export class WireReader {
 
   vecBounded<T>(maxItems: number, label: string, decode: (r: WireReader) => T): T[] {
     if (!Number.isFinite(maxItems) || maxItems < 0) {
-      throw new WireError('InvalidValue', `invalid vec max items: ${maxItems}`)
+      throw new WireError('InvalidValue', `invalid vec max items: ${safeDescribe(maxItems)}`)
     }
     const cap = Math.min(maxItems, MAX_VEC_ITEMS)
     const count = this.varU32()
@@ -403,6 +490,9 @@ export class WireReader {
 }
 
 export function decodeUtf8Strict(bytes: Uint8Array): string {
+  if (!isUint8Array(bytes)) {
+    throw new WireError('InvalidValue', 'decodeUtf8Strict requires a Uint8Array')
+  }
   try {
     return textDecoder.decode(bytes)
   } catch {
@@ -411,5 +501,20 @@ export function decodeUtf8Strict(bytes: Uint8Array): string {
 }
 
 export function encodeUtf8(text: string): Uint8Array {
+  if (typeof text !== 'string') {
+    throw new WireError('InvalidValue', 'encodeUtf8 requires a string')
+  }
   return textEncoder.encode(text)
+}
+
+/**
+ * Compile-time exhaustiveness guard (`value: never`) that also fails closed with
+ * `WireError('InvalidTag', ...)` when an untyped/JS caller supplies an unknown discriminant.
+ */
+export function assertUnreachable(value: never, label: string): never {
+  const raw =
+    value !== null && typeof value === 'object' && 'kind' in value
+      ? (value as { readonly kind?: unknown }).kind
+      : value
+  throw new WireError('InvalidTag', `invalid ${label} kind: ${safeDescribe(raw)}`)
 }

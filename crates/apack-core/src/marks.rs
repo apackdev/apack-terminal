@@ -315,6 +315,30 @@ impl MarksTracker {
         }
     }
 
+    /// Handles a full terminal reset (RIS, `ESC c`).
+    ///
+    /// In [`MarksMode::Claimed`], clears `last_cwd` (returning `true` iff it was previously set),
+    /// resets pending prompt state, and closes any unvouched running command. In
+    /// [`MarksMode::Keyed`], vouched CWD and commands remain protected from hostile PTY resets.
+    pub fn on_reset(&mut self, wall: WallMs, effects: &mut Vec<MarkEffect>) -> bool {
+        let ModeState::Claimed { active_index, pending_prompt_line, pending_command, at_prompt } = &mut self.state
+        else {
+            return false;
+        };
+        *pending_prompt_line = None;
+        *pending_command = None;
+        *at_prompt = false;
+        if let Some(idx) = active_index.take()
+            && let Some(cmd) = self.commands.get_mut(idx)
+            && matches!(cmd.outcome, CommandOutcome::Running)
+        {
+            cmd.outcome = CommandOutcome::Claimed(None);
+            cmd.finished_ms = Some(wall.as_millis());
+            effects.push(MarkEffect::CommandFinished(cmd.clone()));
+        }
+        self.last_cwd.take().is_some()
+    }
+
     /// Invalidates line coordinates across all stored commands when the screen epoch changes (reflow/alt-screen).
     pub fn on_epoch_change(&mut self) {
         self.state.clear_prompt_line();

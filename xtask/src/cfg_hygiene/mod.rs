@@ -5456,6 +5456,9 @@ fn scan_source_inner(rel_path: &str, source: &str, file_is_windows_only: bool) -
         }
     };
     let mut visitor = HygieneVisitor::new(rel_path, file_is_windows_only);
+    for pv in crate::rust_gate::check_closed_policy(&parsed, crate::rust_gate::GatePolicy { skip_cfg_test: true }) {
+        visitor.push_violation(pv.line, pv.reason);
+    }
     visitor.visit_file(&parsed);
     visitor.result
 }

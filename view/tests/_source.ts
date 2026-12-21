@@ -150,7 +150,7 @@ export class FakeSource implements TerminalSource {
   async setSearch(query: string, caseSensitive: boolean): Promise<SearchSnapshot> {
     this.searches.push({ query, caseSensitive })
     const snapshot = { ...this.searchResult, epoch: this.epoch }
-    this.sink?.onSearchMatches(snapshot)
+    this.sink?.onSearchMatches(snapshot, true)
     return snapshot
   }
 

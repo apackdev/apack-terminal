@@ -5097,3 +5097,90 @@ fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
     assert_eq!(live_base.marks_key(), Some(live_key));
     assert!(live_base.active_statuses().is_empty());
 }
+
+#[test]
+fn pr150_vt_reset_clears_title_and_claimed_cwd_while_protecting_keyed_marks_and_commands_reply_uses_event_lane() {
+    let mut fx = Vec::new();
+    let k1 = (conn(1), nz_stream(1));
+    let cell_px = CellPx { width: 8, height: 16 };
+
+    // 1. Claimed mode: RIS (`VtEvent::Reset`) clears title, clears CWD (broadcasting empty
+    //    Title/CwdChanged), and closes any running unvouched command.
+    let mut claimed =
+        SessionMachine::new(sid(150), StubVt::new(40, 4), ResizePolicy::LatestActive, MarksMode::Claimed, cell_px);
+    claimed.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
+    claimed.vt_mut().next_events = vec![
+        VtEvent::Title("my-title".into()),
+        VtEvent::Cwd("/work/dir".into()),
+        VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 },
+    ];
+    fx.clear();
+    claimed.on_pty_output(b"a", ts(10), wall(10), &mut fx);
+    assert_eq!(claimed.title(), "my-title");
+    assert_eq!(claimed.cwd(), Some("/work/dir"));
+    assert_eq!(claimed.commands().len(), 1);
+    assert_eq!(claimed.commands()[0].outcome, apack_proto::types::CommandOutcome::Running);
+
+    claimed.vt_mut().next_events = vec![VtEvent::Reset];
+    fx.clear();
+    claimed.on_pty_output(b"\x1bc", ts(20), wall(20), &mut fx);
+    assert_eq!(claimed.title(), "");
+    assert_eq!(claimed.cwd(), None);
+    assert_eq!(claimed.commands()[0].outcome, apack_proto::types::CommandOutcome::Claimed(None));
+    assert!(
+        fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Title { title }, .. } if title.is_empty()))
+    );
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::CwdChanged { cwd }, .. } if cwd.is_empty()))
+    );
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::CommandFinished(_), .. })));
+
+    // CommandsReply must be scheduled on `OutboundPriority::Event` (same FIFO lane as CommandStarted/Finished).
+    fx.clear();
+    claimed.handle_stream_msg(k1, att_for(k1), RequestId::from_raw(7), ClientMsg::Commands, &mut fx);
+    assert!(
+        fx.iter().any(|e| matches!(
+            e,
+            SessionEffect::Send {
+                priority: crate::flow::OutboundPriority::Event,
+                msg: BrokerMsg::CommandsReply { .. },
+                ..
+            }
+        )),
+        "CommandsReply must share OutboundPriority::Event with CommandStarted/CommandFinished: {fx:?}"
+    );
+
+    // 2. Keyed mode: RIS clears title, but MUST NOT clear vouched CWD or vouched commands!
+    let key = MarksKey::parse(b"0123456789abcdef0123456789abcdef").unwrap();
+    let mut keyed =
+        SessionMachine::new(sid(151), StubVt::new(40, 4), ResizePolicy::LatestActive, MarksMode::Keyed(key), cell_px);
+    keyed.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
+    keyed.vt_mut().next_events = vec![
+        VtEvent::Title("keyed-title".into()),
+        VtEvent::Osc633 { payload: format!("V;S;1;{};echo hi", key.as_str()), cursor_line: 0 },
+        VtEvent::Osc633 { payload: format!("V;F;1;{};0;/vouched/dir", key.as_str()), cursor_line: 1 },
+        VtEvent::Osc633 { payload: format!("V;S;2;{};sleep 10", key.as_str()), cursor_line: 2 },
+    ];
+    fx.clear();
+    keyed.on_pty_output(b"b", ts(30), wall(30), &mut fx);
+    assert_eq!(keyed.title(), "keyed-title");
+    assert_eq!(keyed.cwd(), Some("/vouched/dir"));
+    assert_eq!(keyed.commands().len(), 2);
+    assert_eq!(keyed.commands()[1].outcome, apack_proto::types::CommandOutcome::Running);
+
+    keyed.vt_mut().next_events = vec![VtEvent::Reset];
+    fx.clear();
+    keyed.on_pty_output(b"\x1bc", ts(40), wall(40), &mut fx);
+    assert_eq!(keyed.title(), "");
+    assert_eq!(keyed.cwd(), Some("/vouched/dir"), "Keyed vouched CWD must survive hostile PTY RIS");
+    assert_eq!(
+        keyed.commands()[1].outcome,
+        apack_proto::types::CommandOutcome::Running,
+        "Keyed vouched running command must survive hostile PTY RIS"
+    );
+    assert!(
+        !fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::CwdChanged { .. }, .. })),
+        "Keyed RIS must not broadcast CwdChanged"
+    );
+}

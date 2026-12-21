@@ -3224,6 +3224,12 @@ fn check_file_source_at(source: &str, rel_path: &Path) -> Result<(usize, Vec<(us
 
     let mut missing = Vec::new();
     let mut reported_lines = HashSet::new();
+    for pv in crate::rust_gate::check_closed_policy(&file, crate::rust_gate::GatePolicy { skip_cfg_test: false }) {
+        if reported_lines.insert(pv.line) {
+            let snippet = lines.get(pv.line.saturating_sub(1)).copied().unwrap_or("").trim().to_owned();
+            missing.push((pv.line, format!("closed policy violation ({}): {snippet}", pv.reason)));
+        }
+    }
     for line in include_lines {
         if reported_lines.insert(line) {
             let snippet = lines.get(line.saturating_sub(1)).copied().unwrap_or("").trim().to_owned();
@@ -4808,23 +4814,21 @@ mod tests {
             "macro_rules! s6_bracket { ($semi:tt, $u:ident) => { const _: () = { $u core::include as load $semi [0]; load!(\"evil.inc\"); }; }; }\ns6_bracket!(;, use);\n",
             "macro_rules! s6_col { ($semi:tt, $u:ident) => { const _: () = { $u core::include as load $semi ::core::assert!(true); load!(\"evil.inc\"); }; }; }\ns6_col!(;, use);\n",
             "foo! { include!(\"evil.inc\"); }\n",
+            // Audit-16: closed macro/verbatim/attribute policy closes all bypasses structurally.
+            "macro_rules! run { ($m:ident, $b:tt 0, $arg:tt) => { run!(@emit $m $b $arg); }; (@emit $($t:tt)*) => { $($t)*; }; }\nrun!(include, ! 0, (\"../unscanned.txt\"));\n",
+            "macro_rules! mk_use { ($u:ident; $b:tt) => { mk_use!(@emit $u $b); }; (@emit $($t:tt)*) => { $($t)*; }; }\nmk_use!(use; { core::include as load });\nload!(\"../unscanned.txt\");\n",
+            "use {::core::include as load};\nload!(\"../unscanned.txt\");\n",
         ] {
             let (_, missing) = check_file_source(src).expect("parse include test");
             assert!(!missing.is_empty(), "check-safety must reject include!: {src}");
         }
         let (ok_count, ok_unjust) = check_file_source(
             "use some_mod::flag as include;\n\
-             macro_rules! call_assoc { ($ty:ty, $m:ident) => { <$ty>::$m() }; }\n\
-             macro_rules! get_const { ($ty:ty, $c:ident) => { let _ = $ty::$c; let _ = $ty::$c as usize; let _ = $crate::$c; }; }\n\
-             macro_rules! call_sub { ($m:ident, $item:ident) => { $m::sub::$item.run(); $m::sub::$item = 1; }; }\n\
-             macro_rules! dsl_use { (use $x:ident) => { let $x = 1; }; }\n\
-             macro_rules! binop { ($a:expr, $op:tt, $b:expr) => { $a $op ($b) }; }\n\
-             macro_rules! neg { ($include:expr) => { !$include }; }\n\
              fn f(include: &bool) -> bool { assert!(!*include); let _ = format!(\"{}\", !*include); !*include }\n\
              fn f2(include: bool) -> impl Copy + use<> { let _ = format!(\"{}\", !include); include }\n\
              struct S { include: bool }\n",
         )
-        .expect("idiomatic macros, `$ty::$c`, `dsl_use`, `binop`, and `as include` must not false-positive in check-safety");
+        .expect("idiomatic allowlisted macros, `impl Copy + use<>`, and `as include` must not false-positive in check-safety");
         assert_eq!((ok_count, ok_unjust.len()), (0, 0));
     }
 
@@ -4941,19 +4945,8 @@ mod tests {
         // Must accept legitimate repo `#[path = "..."]` pointing to `.rs` files inside ROOTS.
         for (rel_path, src) in [
             ("tests/fuzz_corpus.rs", "#[path = \"../fuzz/src/harnesses.rs\"]\nmod harnesses;\n"),
-            (
-                "tests/fuzz_corpus.rs",
-                "macro_rules! noop { () => {}; }\n#[path = \"../fuzz/src/harnesses.rs\"]\nmod harnesses;\n",
-            ),
-            (
-                "src/lib.rs",
-                "cfg_if! {\n    if #[cfg(unix)] {\n        #[path = \"unix_impl.rs\"]\n        mod platform;\n    }\n}\n",
-            ),
             ("crates/apack-broker/tests/wire_vectors_v2.rs", "#[path = \"wire_vectors_v2/value.rs\"]\nmod value;\n"),
-            (
-                "src/lib.rs",
-                "#[cfg_attr(unix, path = \"unix_impl.rs\")]\nmod platform;\n#[my_crate::path = \"not_builtin.inc\"]\nstruct S;\n",
-            ),
+            ("src/lib.rs", "#[cfg_attr(unix, path = \"unix_impl.rs\")]\nmod platform;\nstruct S;\n"),
         ] {
             let (count, missing) = check_file_source_at(src, Path::new(rel_path)).expect("parse valid path test");
             assert_eq!((count, missing), (0, Vec::new()), "valid #[path] in {rel_path} must pass: {src}");
