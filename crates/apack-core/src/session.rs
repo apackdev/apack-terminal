@@ -1073,6 +1073,12 @@ impl<V: VtEngine> SessionMachine<V> {
         self.cancel_orphaned_text_wait_flush();
     }
 
+    fn schedule_text_wait_flush(&mut self, now: TimestampMs) {
+        self.text_wait_flush_timer.get_or_insert_with(|| {
+            self.timers.schedule(now.saturating_add(SEARCH_COALESCE_MS), SessionTimer::TextWaitFlush)
+        });
+    }
+
     fn cancel_orphaned_text_wait_flush(&mut self) {
         if !self.waiters.iter().any(|w| matches!(w.condition, WaitCondition::Text(_)))
             && let Some(tid) = self.text_wait_flush_timer.take()
@@ -1325,10 +1331,8 @@ impl<V: VtEngine> SessionMachine<V> {
                 if total_lines.saturating_sub(oldest_line) > TEXT_SCAN_CHUNK_LINES {
                     let active_from = after_meta.first_active_line.saturating_sub(total_margin).max(oldest_line);
                     self.check_text_waiters(active_from, total_lines, false, effects);
-                    if self.text_waiter_bounds().is_some() && self.text_wait_flush_timer.is_none() {
-                        let tid =
-                            self.timers.schedule(now.saturating_add(SEARCH_COALESCE_MS), SessionTimer::TextWaitFlush);
-                        self.text_wait_flush_timer = Some(tid);
+                    if self.text_waiter_bounds().is_some() {
+                        self.schedule_text_wait_flush(now);
                     }
                 } else {
                     if let Some(tid) = self.text_wait_flush_timer.take() {
@@ -1349,6 +1353,13 @@ impl<V: VtEngine> SessionMachine<V> {
                     (exp_from.max(from.saturating_sub(wrap_margin)), exp_to.min(to.saturating_add(wrap_margin)))
                 };
                 self.check_text_waiters(scan_from, scan_to, false, effects);
+                // A formatted selection trims trailing blank lines. A distant nonblank
+                // row can make a newline visible, even if only that distant row changed.
+                if (scan_from, scan_to) != (oldest_line, total_lines)
+                    && self.waiters.iter().any(|w| matches!(&w.condition, WaitCondition::Text(n) if n.ends_with('\n')))
+                {
+                    self.schedule_text_wait_flush(now);
+                }
             }
         }
 
@@ -1404,7 +1415,7 @@ impl<V: VtEngine> SessionMachine<V> {
         }
         if let Some(tid) = self.text_wait_flush_timer.take() {
             self.timers.cancel(tid);
-            // Flush any deferred epoch-change Text waiter scan before resolving waiters as Exited.
+            // Flush any deferred Text waiter scan before resolving waiters as Exited.
             let meta = self.vt.meta();
             self.check_text_waiters(meta.oldest_line(), meta.total_lines(), true, effects);
         }
@@ -1488,7 +1499,7 @@ impl<V: VtEngine> SessionMachine<V> {
                     }
                 }
                 SessionTimer::WaitTimeout => {
-                    // Flush any deferred epoch-change Text waiter scan before declaring a Text
+                    // Flush any deferred Text waiter scan before declaring a Text
                     // waiter timed out (handles both earlier WaitTimeout deadlines and same-tick
                     // ties where WaitTimeout has a lower TimerId than TextWaitFlush).
                     if self.waiters.iter().any(|w| w.timer == tid && matches!(w.condition, WaitCondition::Text(_)))
@@ -2613,49 +2624,22 @@ pub(crate) fn needles_in_lines<V: VtEngine>(
     if from_line >= to_line || needles.iter().all(|n| n.is_empty()) {
         return found;
     }
-    let step = chunk_lines.max(1);
-    let meta = vt.meta();
-    let max_col = meta.size.cols.get().saturating_sub(1);
-    let end_line = to_line.saturating_sub(1);
-    let keep = needles.iter().map(|n| n.len()).max().unwrap_or(0).saturating_sub(1);
-    let mut carry = String::new();
-    let mut prev_wrapped = false;
-    let mut cur = from_line;
-    let mut cur_step = step;
-    while cur <= end_line {
-        let chunk_end = cur.saturating_add(cur_step.saturating_sub(1)).min(end_line);
-        let span = CellSpan { start: CellPos { line: cur, col: 0 }, end: CellPos { line: chunk_end, col: max_col } };
-        let chunk = vt.text_of(span, MAX_STRING_BYTES);
-        let mut combined = String::with_capacity(carry.len() + 1 + chunk.len());
-        combined.push_str(&carry);
-        if cur > from_line && !prev_wrapped {
-            combined.push('\n');
-        }
-        combined.push_str(&chunk);
+    let longest = needles.iter().map(|n| n.len()).max().unwrap_or(0);
+    let keep = longest.saturating_sub(1);
+    let mut combined = String::new();
+    vt.visit_text(from_line, to_line, chunk_lines, &mut |newlines, spaces, chunk| {
+        // No needle can distinguish a longer run of identical bytes. Keep the formatted
+        // boundary without allocating a scrollback-sized string of blank rows.
+        combined.extend(core::iter::repeat_n('\n', newlines.min(longest)));
+        combined.extend(core::iter::repeat_n(' ', spaces.min(longest)));
+        combined.push_str(chunk);
         for (hit, needle) in found.iter_mut().zip(needles) {
             *hit = *hit || (!needle.is_empty() && combined.contains(needle));
         }
-        if found.iter().all(|&hit| hit) {
-            break;
-        }
-        // If a multi-row chunk hit `MAX_STRING_BYTES` (accounting for up to 3 bytes dropped at a
-        // UTF-8 char boundary), halve the actual clamped span length and retry from `cur` so
-        // trailing rows are never silently skipped and near-`end_line` spans shrink immediately.
-        if chunk_end > cur && chunk.len() >= MAX_STRING_BYTES.saturating_sub(3) {
-            let span_len = chunk_end.saturating_sub(cur).saturating_add(1);
-            cur_step = (span_len / 2).max(1);
-            continue;
-        }
-        if chunk_end >= end_line {
-            break;
-        }
-        prev_wrapped = vt.line_at(chunk_end).is_some_and(|l| l.end.line > chunk_end);
         let start = combined.ceil_char_boundary(combined.len().saturating_sub(keep));
-        carry.clear();
-        carry.push_str(&combined[start..]);
-        cur = chunk_end.saturating_add(1);
-        cur_step = step;
-    }
+        combined.drain(..start);
+        !found.iter().all(|&hit| hit)
+    });
     found
 }
 

@@ -139,9 +139,13 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     (`DEFAULT_KILL_ESCALATE = 2 s`), and caller `Wait` deadlines
 
 - **Search and `Wait` cost:** `libghostty-vt` searches the whole terminal whatever rows are asked for, so
-  `WaitCondition::Text` waiters are checked after a feed by reading the lines it changed (expanded to whole
-  logical lines) once and looking for every waiter's text in them; only an epoch change searches the
-  whole terminal per waiter. A session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION = 4` search
+  the session normally checks `WaitCondition::Text` once over the changed rows with a bounded margin
+  for wraps and newlines. Ghostty streams the same formatted text used for selections. A batch boundary
+  preserves interior spaces and blank lines, while the end of the selection trims trailing blanks.
+  An epoch change or a pending needle ending in a newline can require a full scan. A distant nonblank
+  row can turn that trailing newline into an interior one. The session shares one deferred scan across
+  waiters, coalesces it for up to 150 ms and runs it before timeout or process exit.
+  A session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION = 4` search
   watches (one per stream); a `SetSearch` from another stream past that is refused with `ResourceLimit`.
   A watch's counts are kept per line from deltas over the lines output changed. `libghostty-vt` reports
   overlapping matches (`aa` three times in `aaaa`), so a line's matches never depend on where its logical
@@ -373,8 +377,9 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   is checked with, and the CAN that closes an APC left open when a session ending cancels its load. Before,
   the probes and the CAN reached the engine only, so a session killed during a file load left a recording
   whose last bytes opened an APC: a rewind swallowed what followed, and a session restored from it started
-  inside the APC. A named load's path, which the scanner swallows and the engine is never fed, is never
-  recorded.
+  inside the APC. On cancellation raw subscribers receive the original terminator. The session drains
+  already-read output following it through the normal VT and recording path before exit. A named load's
+  path, which the scanner swallows and the engine is never fed, is never recorded.
 - **Dual-layer `KeyframeV2` & transactional replay:** Record 0 of every segment is a zlib-compressed
   `KeyframeV2` (capped at `32 MiB` uncompressed; multi-keyframe amplification bombs after record 0 are
   rejected before inflation). Live shards persist image blobs (`write_blob`) and vouched marks (`write_marks`)
@@ -393,7 +398,11 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
      live session limits (`512 MiB` total, `112 MiB` per allocation).
 - **Principled overload accounting:** Continuous non-ground escape runs (`DEFAULT_MAX_NON_GROUND_BYTES = 4 MiB`)
   or slow-disk backlogs (`DEFAULT_MAX_BACKLOG_BYTES = 16 MiB`) emit explicit `WalRecord::Gap` records rather
-  than silently dropping bytes or stalling PTY ingestion.
+  than silently dropping bytes or stalling PTY ingestion. Output chunks can share a record only when
+  their timestamps and ground states agree, so a seek between writes sees the earlier bytes. Pending
+  loss is recorded at the last omitted chunk before the next control record or return to ground.
+  A flush barrier also writes pending loss without resetting the escape run. If the gap cannot fit,
+  the barrier reports an error and requests a new segment so the caller can submit a keyframe and retry.
 
 ## Transport Security & Remote `proxy`
 

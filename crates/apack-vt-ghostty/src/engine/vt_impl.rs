@@ -226,6 +226,22 @@ impl VtEngine for GhosttyEngine {
         self.text_of_batched(span, max_bytes, MAX_FORMAT_BATCH_ROWS)
     }
 
+    fn visit_text(
+        &self,
+        from_line: u64,
+        to_line: u64,
+        chunk_lines: u64,
+        visit: &mut dyn FnMut(usize, usize, &str) -> bool,
+    ) {
+        if let Some(last) = (from_line..to_line).next_back() {
+            let span = CellSpan {
+                start: CellPos { line: from_line, col: 0 },
+                end: CellPos { line: last, col: self.size.cols.get().saturating_sub(1) },
+            };
+            self.visit_formatted(span, chunk_lines, visit);
+        }
+    }
+
     fn text_of_rect(&self, span: CellSpan, max_bytes: usize) -> String {
         if max_bytes == 0 {
             return String::new();
@@ -577,13 +593,30 @@ impl GhosttyEngine {
     }
 
     pub(crate) fn text_of_batched(&self, span: CellSpan, max_bytes: usize, batch_lines: u64) -> String {
+        let mut out = String::new();
+        if max_bytes == 0 {
+            return out;
+        }
+        self.visit_formatted(span, batch_lines, &mut |newlines, spaces, body| {
+            out.extend(std::iter::repeat_n('\n', newlines.min(max_bytes.saturating_sub(out.len()))));
+            out.extend(std::iter::repeat_n(' ', spaces.min(max_bytes.saturating_sub(out.len()))));
+            let take = body.floor_char_boundary(max_bytes.saturating_sub(out.len()));
+            out.push_str(&body[..take]);
+            take == body.len() && out.len() != max_bytes
+        });
+        out
+    }
+
+    // Selection and text waits share one formatter. A batch end is never a selection end:
+    // whitespace trimmed there would be lost if a later batch had visible text.
+    fn visit_formatted(&self, span: CellSpan, batch_lines: u64, visit: &mut dyn FnMut(usize, usize, &str) -> bool) {
         let oldest = self.first_active_line.saturating_sub(self.scrollback_lines);
         let Some(last_valid) = self.first_active_line.saturating_add(u64::from(self.size.rows.get())).checked_sub(1)
         else {
-            return String::new();
+            return;
         };
         let Some(clamped) = span.clamp_linear(oldest, last_valid, self.size.cols.get()) else {
-            return String::new();
+            return;
         };
         let start_line = clamped.start.line;
         let end_line = clamped.end.line;
@@ -591,15 +624,11 @@ impl GhosttyEngine {
         let end_col = clamped.end.col;
         let step = cols_aware_batch_rows(self.size.cols.get(), batch_lines);
         let max_col = self.size.cols.get().saturating_sub(1);
-        let mut out = String::new();
         let mut pending_newlines: usize = 0;
         let mut pending_spaces: usize = 0;
         let mut in_wrapped_line = false;
         let mut cur_line = start_line;
         while cur_line <= end_line {
-            if out.len() == max_bytes {
-                break;
-            }
             let base_end = cur_line.saturating_add(step.saturating_sub(1)).min(end_line);
             // Never mix earlier unwrapped lines with a mid-wrap cut in the same formatter batch,
             // because `FormatterOption::TRIM = false` applies to every line in the batch.
@@ -663,22 +692,11 @@ impl GhosttyEngine {
                     if in_wrapped_line && body.starts_with('\n') {
                         pending_spaces = 0;
                     }
-                    let nl_take = pending_newlines.min(max_bytes.saturating_sub(out.len()));
-                    for _ in 0..nl_take {
-                        out.push('\n');
-                    }
-                    pending_newlines = 0;
-                    let sp_take = pending_spaces.min(max_bytes.saturating_sub(out.len()));
-                    for _ in 0..sp_take {
-                        out.push(' ');
-                    }
-                    pending_spaces = 0;
-                    let remaining = max_bytes.saturating_sub(out.len());
-                    let take = body.floor_char_boundary(remaining);
-                    out.push_str(&body[..take]);
-                    if take != body.len() {
+                    if !visit(pending_newlines, pending_spaces, body) {
                         break;
                     }
+                    pending_newlines = 0;
+                    pending_spaces = 0;
                     if mid_wrap_cut {
                         pending_spaces = trail_spaces;
                         in_wrapped_line = true;
@@ -695,7 +713,6 @@ impl GhosttyEngine {
             };
             cur_line = next;
         }
-        out
     }
 
     #[allow(clippy::too_many_arguments)]

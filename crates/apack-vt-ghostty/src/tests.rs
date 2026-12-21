@@ -4707,6 +4707,7 @@ fn audit_16_text_of_batched_chunk_invariance_and_ris_resets_title() {
     //    across interior blank lines, leading blank lines, trailing blank lines, soft-wrapped
     //    trailing spaces, and wide-terminal (`1000` cols -> 5-row batch) boundaries.
     let cases: &[(&str, u16, u16, &[u8])] = &[
+        ("utf8_at_byte_cap", 10, 4, "é\r\nx".as_bytes()),
         ("interior_blanks", 20, 10, b"hello\r\n\r\n\r\n\r\n\r\nworld"),
         ("leading_blanks", 20, 10, b"\r\n\r\n\r\nhello"),
         ("trailing_blanks", 20, 10, b"hello\r\n\r\n\r\n\r\n"),
@@ -4783,4 +4784,97 @@ fn audit_16_text_of_batched_chunk_invariance_and_ris_resets_title() {
     let reset_pos = ev.iter().position(|e| matches!(e, VtEvent::Reset)).expect("Reset emitted");
     let fresh_pos = ev.iter().position(|e| matches!(e, VtEvent::Title(t) if t == "fresh")).expect("fresh title");
     assert!(reset_pos < fresh_pos, "Reset must precede subsequent Title(\"fresh\"); got {ev:?}");
+}
+
+#[test]
+fn text_waits_match_the_formatted_screen_across_blank_rows_at_scan_boundaries() {
+    use apack_core::lease::ConnId;
+    use apack_core::session::SessionEffect;
+    use apack_proto::types::{WaitCondition, WaitOutcome};
+
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(16, 260))).unwrap();
+    // The first 128-row scan ends with a blank. The second ends with one
+    // written-space row, followed only by unwritten blanks.
+    vt.feed(b"\x1b[127;1HA\x1b[129;1HB\x1b[255;1HC\x1b[256;1H  ", &mut Vec::new());
+    let text = vt.text_of(CellSpan { start: CellPos { line: 0, col: 0 }, end: CellPos { line: 259, col: 15 } }, 4096);
+    assert!(text.contains("A\n\nB"));
+    assert!(text.ends_with('C'));
+
+    let mut session = SessionMachine::new(
+        SessionId::new(1).unwrap(),
+        vt,
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let mut effects = Vec::new();
+    for (id, needle) in [(1, "A\n\nB"), (2, "A\nB"), (3, "C\n")] {
+        session.register_wait(
+            ConnId::new(1).unwrap(),
+            RequestId::from_raw(id),
+            WaitCondition::Text(needle.into()),
+            10,
+            TimestampMs::from_millis(0),
+            &mut effects,
+        );
+    }
+    session.poll_timers(TimestampMs::from_millis(10), &mut effects);
+    let answers: Vec<_> = effects
+        .into_iter()
+        .filter_map(|e| match e {
+            SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome }, .. } => Some((req_id, outcome)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            (RequestId::from_raw(1), WaitOutcome::Met),
+            (RequestId::from_raw(2), WaitOutcome::Timeout),
+            (RequestId::from_raw(3), WaitOutcome::Timeout),
+        ]
+    );
+}
+
+#[test]
+fn text_wait_ending_in_newline_checks_for_distant_content_after_a_dirty_row() {
+    use apack_core::lease::ConnId;
+    use apack_core::session::SessionEffect;
+    use apack_core::time::WallMs;
+    use apack_proto::types::{WaitCondition, WaitOutcome};
+
+    for (first, second) in
+        [(b"\x1b[20;1HB\x1b[H".as_slice(), b"A".as_slice()), (b"A".as_slice(), b"\x1b[20;1HB".as_slice())]
+    {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(16, 24))).unwrap();
+        vt.feed(first, &mut Vec::new());
+        vt.take_dirty_viewport();
+        let mut session = SessionMachine::new(
+            SessionId::new(1).unwrap(),
+            vt,
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx::default(),
+        );
+        let mut events = Vec::new();
+        session.register_wait(
+            ConnId::new(1).unwrap(),
+            RequestId::from_raw(1),
+            WaitCondition::Text("A\n".into()),
+            500,
+            TimestampMs::from_millis(0),
+            &mut events,
+        );
+        assert!(events.is_empty());
+        session.on_pty_output(second, TimestampMs::from_millis(1), WallMs::from_millis(1), &mut events);
+        session.poll_timers(TimestampMs::from_millis(1 + apack_core::SEARCH_COALESCE_MS), &mut events);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SessionEffect::Send { msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
+            )),
+            "first {first:?}, second {second:?}: {events:?}"
+        );
+        assert_eq!(session.next_deadline(), None);
+    }
 }

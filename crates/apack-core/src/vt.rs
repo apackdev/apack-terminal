@@ -215,6 +215,44 @@ pub trait VtEngine {
     /// Extracts plain UTF-8 text across an inclusive cell span, stopping at `max_bytes`.
     fn text_of(&self, span: CellSpan, max_bytes: usize) -> String;
 
+    /// Streams formatted rows in the half-open range from_line..to_line. Each chunk consists of a run of
+    /// newlines, a run of spaces and the supplied text. Return false to stop. Engines that
+    /// trim trailing blanks must carry those runs across batches until more text arrives.
+    /// The default is for engines whose selections preserve every hard line break.
+    fn visit_text(
+        &self,
+        from_line: u64,
+        to_line: u64,
+        chunk_lines: u64,
+        visit: &mut dyn FnMut(usize, usize, &str) -> bool,
+    ) {
+        use apack_proto::MAX_STRING_BYTES;
+        let max_col = self.meta().size.cols.get().saturating_sub(1);
+        let mut cur = from_line;
+        let mut previous = None;
+        while cur < to_line {
+            let newlines = usize::from(previous.is_some_and(|end| self.line_at(end).is_none_or(|l| l.end.line <= end)));
+            let mut count = chunk_lines.max(1).min(to_line - cur);
+            loop {
+                let end = cur + (count - 1);
+                let span = CellSpan { start: CellPos { line: cur, col: 0 }, end: CellPos { line: end, col: max_col } };
+                let chunk = self.text_of(span, MAX_STRING_BYTES);
+                // A UTF-8 boundary can leave up to three bytes unused. Retry a smaller
+                // span before visiting so a truncated prefix is never emitted twice.
+                if count > 1 && chunk.len() >= MAX_STRING_BYTES.saturating_sub(3) {
+                    count /= 2;
+                    continue;
+                }
+                if !visit(newlines, 0, &chunk) {
+                    return;
+                }
+                previous = Some(end);
+                cur = end + 1;
+                break;
+            }
+        }
+    }
+
     /// Extracts rectangular block UTF-8 text across an inclusive cell span, stopping at `max_bytes`.
     fn text_of_rect(&self, span: CellSpan, max_bytes: usize) -> String;
 
