@@ -9,6 +9,58 @@ import { mountedView } from './_view.ts'
 
 beforeEach(() => installFrames())
 
+describe.each(['unmount', 'dispose', 'remount'])('synchronous %s during pointer input', (action) => {
+  function app(mouse: boolean) {
+    const mounted = mountedView({
+      onEvent: () => {
+        if (action === 'dispose') return mounted.view.dispose()
+        mounted.view.unmount()
+        if (action === 'remount') mounted.view.mount(mounted.host)
+      },
+    })
+    mounted.source.send(frame({ modes: { altScreen: true, mouse, reverseVideo: false, bracketedPaste: false } }))
+    mounted.painted()
+    return mounted
+  }
+
+  it('abandons a press if focusing the field tears down the view', () => {
+    const { source, point } = app(true)
+    source.sendFocus = (focused) => {
+      source.focus_.push(focused)
+      if (focused && source.focus_.length === 1) source.pushEvent({ kind: 'title', title: 'changed' })
+    }
+    point('pointerdown', 1, 0)
+    expect(source.focus_).toEqual([true, false])
+    expect(source.pointers).toEqual([])
+    if (action === 'remount') {
+      point('pointerdown', 2, 0)
+      point('pointerup', 2, 0)
+      expect(source.pointers.map((p) => p.action)).toEqual(['press', 'release'])
+    }
+  })
+
+  it.each([true, false])('stops a wheel burst after its first send with mouse reporting %s', (mouse) => {
+    const { source, view } = app(mouse)
+    source.sendPointer = (p) => {
+      if (source.pointers.push(p) === 1) source.pushEvent({ kind: 'title', title: 'changed' })
+    }
+    source.sendKey = (k) => {
+      if (source.keys.push(k) === 1) source.pushEvent({ kind: 'title', title: 'changed' })
+    }
+    const wheel = (deltaY: number) =>
+      view.element.dispatchEvent(new WheelEvent('wheel', { deltaY, deltaMode: 1, cancelable: true }))
+    const sent = mouse ? source.pointers : source.keys
+    wheel(3.75)
+    expect(sent).toHaveLength(1)
+    if (action === 'remount') {
+      wheel(0.5)
+      expect(sent).toHaveLength(1)
+      wheel(0.5)
+      expect(sent).toHaveLength(2)
+    }
+  })
+})
+
 describe('pointer, selection, wheel, links, and layout caching', () => {
   it('selects words/lines/blocks synchronously in 0 ms and copies on release when copyOnSelect is enabled', async () => {
     const copied: string[] = []

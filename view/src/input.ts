@@ -295,7 +295,8 @@ export class Input {
       })
     }
     this.source.sendKey(key)
-    if (!MODIFIER_KEYS.has(event.key)) this.options.typed?.()
+    // A synchronous transport can deliver a host event that resets the field during the send.
+    if (generation === this.resetGeneration && !MODIFIER_KEYS.has(event.key)) this.options.typed?.()
   }
 
   /** A release is sent for a key whose press was: one the host kept, or the app's, never went down for the program */
@@ -340,8 +341,9 @@ export class Input {
       this.options.paste(text)
       return
     }
+    const generation = this.resetGeneration
     this.source.sendText(text)
-    this.options.typed?.()
+    if (generation === this.resetGeneration) this.options.typed?.()
   }
 
   /**

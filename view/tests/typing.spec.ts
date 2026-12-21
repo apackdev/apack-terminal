@@ -33,6 +33,41 @@ describe('text a host types into a program', () => {
     view.view.typeText('x')
     expect(view.view.viewport.following).toBe(true)
   })
+
+  it('still follows direct input initiated while detached', async () => {
+    const { view, source } = mountedView()
+    source.send(frame({ firstActiveLine: 10, scrollbackLines: 10, rows: [row(10, 'live')] }))
+    view.unmount()
+    view.scrollBy(-5)
+    view.typeText('x')
+    expect(source.texts).toEqual(['x'])
+    expect(view.viewport.following).toBe(true)
+    view.scrollBy(-5)
+    await view.paste('y')
+    expect(source.pastes).toEqual([{ text: 'y', allowUnsafe: false }])
+    expect(view.viewport.following).toBe(true)
+  })
+
+  it.each(['before', 'during'])('cancels an unsafe paste on remount %s confirmation', async (when) => {
+    let confirmations = 0
+    const { view, host, source } = mountedView({
+      confirmPaste: async () => {
+        confirmations += 1
+        if (when === 'during') remount()
+        return true
+      },
+    })
+    const remount = () => {
+      view.unmount()
+      view.mount(host)
+    }
+    source.pasteOutcome = 'unsafe'
+    const paste = view.paste('line\n')
+    if (when === 'before') remount()
+    await paste
+    expect(confirmations).toBe(when === 'before' ? 0 : 1)
+    expect(source.pastes).toEqual([{ text: 'line\n', allowUnsafe: false }])
+  })
 })
 
 describe('the commands a host is told of', () => {

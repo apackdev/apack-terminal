@@ -112,8 +112,9 @@ export class TerminalView {
       optionIsAlt: options.optionIsAlt,
       intercept: (event) => this.shortcut(event) || (options.onKey?.(event) ?? false),
       paste: (text) => {
+        const gen = this.listenGen
         void this.paste(text).catch((error: unknown) => {
-          if (!this.disposed) this.options.onPasteError?.(error)
+          if (this.sameGeneration(gen)) this.options.onPasteError?.(error)
         })
       },
       copy: () => { void this.copy() },
@@ -365,20 +366,22 @@ export class TerminalView {
   focus(): void { this.input.field.focus({ preventScroll: true }) }
   async copyCommand(command: CommandRecord): Promise<boolean> { return this.selectOutput(command) ? this.copy() : false }
   typeText(text: string): void {
-    if (this.disposed) return
+    if (this.disposed || this.disposing) return
+    const gen = this.listenGen
     this.source.sendText(text)
-    this.typed()
+    if (this.sameGeneration(gen)) this.typed()
   }
 
   async paste(text: string): Promise<void> {
-    if (this.disposed) return
+    if (this.disposed || this.disposing) return
+    const gen = this.listenGen
     let outcome = await this.source.paste(text, false)
-    if (this.disposed) return
+    if (!this.sameGeneration(gen)) return
     if (outcome === 'unsafe' && (await this.options.confirmPaste?.(text))) {
-      if (this.disposed) return
+      if (!this.sameGeneration(gen)) return
       outcome = await this.source.paste(text, true)
     }
-    if (!this.disposed && outcome === 'pasted') this.typed()
+    if (this.sameGeneration(gen) && outcome === 'pasted') this.typed()
   }
 
   /** Copies selected text (0 ms when cached in `RowStore`, async broker RPC fallback otherwise). */
@@ -456,7 +459,10 @@ export class TerminalView {
     }
   }
 
-  private isCurrent(gen: number): boolean { return !this.disposed && !this.disposing && this.listening && gen === this.listenGen }
+  // Host input may start while detached. Its effects belong to the generation that sent it.
+  private sameGeneration(gen: number): boolean { return !this.disposed && !this.disposing && gen === this.listenGen }
+
+  private isCurrent(gen: number): boolean { return this.listening && this.sameGeneration(gen) }
 
   private emitIfCurrent(gen: number, fn: () => void): boolean {
     if (!this.isCurrent(gen)) return false

@@ -206,6 +206,9 @@ export interface TerminalSource {
    */
   setSearch(query: string, caseSensitive: boolean): Promise<SearchSnapshot>
 
+  /** Last result of this exact watch after the stream ends, including pushes missed while detached. */
+  finalSearchFor?(reply: SearchSnapshot): SearchSnapshot | undefined
+
   /** Fetches the bounded command history ring and recorded output for a command. */
   commands(): Promise<readonly CommandRecord[]>
   commandOutput?(commandId: number): Promise<string | null>

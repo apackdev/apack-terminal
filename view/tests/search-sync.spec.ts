@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import {
   CONTROL_STREAM_ID, FrameDecoder, PROTOCOL_VERSION, PUSH_REQ_ID, SubFlags, TerminalClient, TerminalView,
   decodeClientMsg, encodeBrokerFrame, packRow, type BrokerMsg, type ByteStream, type CellSpan, type ClientMsg,
-  type FrameUpdate,
+  type FrameUpdate, type ViewOptions,
 } from '../src/index.ts'
 import { installFrames } from './_frames.ts'
 import { FakeSource } from './_source.ts'
@@ -29,7 +29,11 @@ function brokerFrame(seq: number): FrameUpdate {
  * A real `TerminalClient` + `BrokerSessionSource` + `TerminalView` over a broker that answers `SetSearch`
  * with what `answer` returns: the frames it writes, each one socket read.
  */
-async function viewOverBroker(answer: (streamId: number, reqId: number, query: string) => Uint8Array[]) {
+async function viewOverBroker(
+  answer: (streamId: number, reqId: number, query: string) => Uint8Array[],
+  options: Partial<ViewOptions> = {},
+  mount = true,
+) {
   const decoder = new FrameDecoder()
   const handlers = new Set<(chunk: Uint8Array) => void>()
   const push = (bytes: Uint8Array) => { for (const cb of [...handlers]) cb(bytes) }
@@ -43,6 +47,10 @@ async function viewOverBroker(answer: (streamId: number, reqId: number, query: s
       send(streamId, reqId, { kind: 'commandsReply', commands: [] })
     } else if (msg.kind === 'images') {
       send(streamId, reqId, { kind: 'imagesReply', imagesGen: 0, placements: [] })
+    } else if (msg.kind === 'key' || msg.kind === 'text' || msg.kind === 'paste') {
+      // A synchronous transport can deliver an event before the input call returns.
+      send(streamId, PUSH_REQ_ID, { kind: 'title', title: msg.kind })
+      if (msg.kind === 'paste') send(streamId, reqId, { kind: 'pasted', outcome: 'pasted' })
     } else if (msg.kind === 'setSearch') {
       for (const read of answer(streamId, reqId, msg.query)) push(read)
     }
@@ -63,12 +71,13 @@ async function viewOverBroker(answer: (streamId: number, reqId: number, query: s
   const view = new TerminalView(source, {
     font: { family: 'monospace', size: 14 }, theme, painter: () => new RecordingPainter(), mac: true,
     onFound: (found) => totals.push(found.total),
+    ...options,
   })
   const host = document.createElement('div')
   document.body.appendChild(host)
-  view.mount(host)
+  if (mount) view.mount(host)
   send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: brokerFrame(1) })
-  return { view, totals }
+  return { view, totals, host, source, send }
 }
 
 const concat = (...parts: Uint8Array[]) => {
@@ -225,6 +234,26 @@ describe('search: resync when pushes may have been missed', () => {
     await settled()
     expect(totals).toEqual([1])
     expect(view.viewport.following).toBe(true)
+  })
+
+  it('lets a new detached search supersede a reply waiting for remount', async () => {
+    const totals: number[] = []
+    const { view, source, host } = mountedView({ onFound: (found) => totals.push(found.total) })
+    source.send(frame({ rows: [row(0, 'needle needle')] }))
+    source.setSearch = async (query) => ({
+      epoch: 1, truncated: false,
+      matches: query === 'needle' ? [span(0, 0, 6), span(0, 7, 6)] : [span(0, 0, 13)],
+    })
+    const pending = view.find('needle')
+    source.pushEvent({ kind: 'exited', exitCode: 0, signal: null })
+    view.unmount()
+    await pending
+    expect(totals).toEqual([])
+    expect(await view.find('needle needle')).toBe(1)
+    expect(totals).toEqual([1])
+    view.mount(host)
+    expect(view.found.total).toBe(1)
+    expect(totals).toEqual([1])
   })
 
   it('does not reveal a fallback snapshot after its onFound callback disposes the view', async () => {
@@ -600,4 +629,321 @@ describe('search: resync when pushes may have been missed', () => {
       [514, 0],
     ])
   })
+})
+
+describe('search when the session ends with a request outstanding', () => {
+  for (const end of ['exited', 'streamClosed'] as const) {
+    for (const result of ['empty', 'rejected']) {
+      it.each(['attached', 'remount-first', 'settle-first', 'remount in onEnded'])(
+        `clears the previous matches once on ${end} when the search is ${result} (%s)`,
+        async (order) => {
+          let pending = 0
+          const { view, totals, host, source, send } = await viewOverBroker((id, req, query) => {
+            if (query === 'needle') {
+              return [encodeBrokerFrame(id, req, {
+                kind: 'searchMatches', epoch: 1, matches: [span(0, 0, 6)], truncated: false,
+              })]
+            }
+            pending = req
+            return []
+          }, {
+            onEnded: () => {
+              if (order !== 'remount in onEnded') return
+              view.unmount()
+              view.mount(host)
+            },
+          })
+          try {
+            await view.find('needle')
+            const search = view.find('absent')
+            const detached = order === 'remount-first' || order === 'settle-first'
+            if (detached) view.unmount()
+            if (result === 'empty') {
+              send(source.streamId, pending, { kind: 'searchMatches', epoch: 1, matches: [], truncated: false })
+            }
+            // Ending the stream rejects any unanswered request. Its continuation can run after mount().
+            send(source.streamId, PUSH_REQ_ID, end === 'exited'
+              ? { kind: 'exited', exitCode: 0, signal: null, survivors: [] }
+              : { kind: 'streamClosed', reason: 'closed' })
+            if (order === 'settle-first') await search
+            if (detached) {
+              expect(totals).toEqual([1])
+              view.mount(host)
+            }
+            expect(await search).toBe(0)
+            expect(view.found.total).toBe(0)
+            expect(totals).toEqual([1, 0])
+            view.unmount()
+            view.mount(host)
+            expect(totals).toEqual([1, 0])
+          } finally {
+            view.dispose()
+          }
+        },
+      )
+    }
+  }
+
+  it.each(['remount-first', 'settle-first'])('keeps the final matches without scrolling (%s)', async (order) => {
+    let pending = 0
+    const { view, totals, host, source, send } = await viewOverBroker((_id, req) => {
+      pending = req
+      return []
+    })
+    try {
+      send(source.streamId, PUSH_REQ_ID, {
+        kind: 'frame', frame: { ...brokerFrame(2), firstActiveLine: 10, scrollbackLines: 10, rows: [row(10, 'live')] },
+      })
+      const search = view.find('needle')
+      view.unmount()
+      send(source.streamId, pending, {
+        kind: 'searchMatches', epoch: 1, matches: [span(0, 0, 6)], truncated: false,
+      })
+      send(source.streamId, PUSH_REQ_ID, { kind: 'streamClosed', reason: 'closed' })
+      if (order === 'settle-first') await search
+      expect(totals).toEqual([])
+      view.mount(host)
+      expect(await search).toBe(1)
+      expect(view.found.total).toBe(1)
+      expect(totals).toEqual([1])
+      expect(view.viewport.following).toBe(true)
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it.each([
+    [1, 'before', 'settle-first'], [2, 'before', 'settle-first'],
+    [2, 'after', 'settle-first'], [2, 'after', 'remount-first'],
+  ] as const)('checks epoch %i for a request started %s unmount (%s)', async (epoch, start, order) => {
+    let pending = 0
+    const { view, totals, host, source, send } = await viewOverBroker((_id, req) => {
+      pending = req
+      return []
+    })
+    try {
+      if (start === 'after') view.unmount()
+      const search = view.find('needle')
+      if (start === 'before') view.unmount()
+      send(source.streamId, pending, { kind: 'searchMatches', epoch, matches: [span(0, 0, 6)], truncated: false })
+      send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: { ...brokerFrame(2), epoch: 2 } })
+      send(source.streamId, PUSH_REQ_ID, { kind: 'streamClosed', reason: 'closed' })
+      if (order === 'settle-first') await search
+      view.mount(host)
+      await search
+      await settled()
+      expect(view.store.epoch).toBe(2)
+      expect(view.found.total).toBe(epoch === 2 ? 1 : 0)
+      expect(totals).toEqual(epoch === 2 ? [1] : [])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it('keeps the new search started by the pending clear notification on remount', async () => {
+    const queries: string[] = []
+    const { view, host, source } = mountedView({
+      onFound: ({ total }) => { if (!total) void view.find('new') },
+    })
+    source.send(frame({ rows: [row(0, 'needle new')] }))
+    source.setSearch = async (query) => {
+      queries.push(query)
+      if (query === 'bad') throw new Error('rejected')
+      return { epoch: 1, matches: [span(0, 0, 3)], truncated: false }
+    }
+    await view.find('needle')
+    const rejected = view.find('bad')
+    view.unmount()
+    await rejected
+    view.mount(host)
+    await settled()
+    expect(queries).toEqual(['needle', 'bad', '', 'new'])
+    expect(view.found.total).toBe(1)
+  })
+
+  it('retains only the current watch and bounds the detached result across patches', async () => {
+    const { view, source, send } = await viewOverBroker((id, req) => [
+      encodeBrokerFrame(id, req, { kind: 'searchMatches', epoch: 1, matches: [span(0, 0, 1)], truncated: false }),
+    ])
+    try {
+      view.unmount()
+      const first = await source.setSearch('old', false)
+      const current = await source.setSearch('new', false)
+      const added = Array.from({ length: 2_000 }, (_, i) => span(i + 1, 0, 1))
+      send(source.streamId, PUSH_REQ_ID, {
+        kind: 'searchDelta', epoch: 1, fromLine: 1, toLine: 2_001, added, truncated: false,
+      })
+      send(source.streamId, PUSH_REQ_ID, {
+        kind: 'searchDelta', epoch: 1, fromLine: 0, toLine: 0, added: [], truncated: false,
+      })
+      expect(source.finalSearchFor(current)).toBeUndefined()
+      send(source.streamId, PUSH_REQ_ID, { kind: 'streamClosed', reason: 'closed' })
+      expect(source.finalSearchFor(first)).toBeUndefined()
+      const final = source.finalSearchFor(current)
+      expect(final?.matches).toHaveLength(2_000)
+      expect(final?.matches[0]).toEqual(span(2_000, 0, 1))
+      expect(final?.truncated).toBe(true)
+      expect(current.matches).toEqual([span(0, 0, 1)])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it('reports the cleared count when a new empty search supersedes a paused rejection', async () => {
+    let pending = 0
+    const { view, totals, host, source, send } = await viewOverBroker((id, req, query) => {
+      if (query === 'rejected') {
+        pending = req
+        return []
+      }
+      return [encodeBrokerFrame(id, req, {
+        kind: 'searchMatches', epoch: 1, matches: query === 'needle' ? [span(0, 0, 6)] : [], truncated: false,
+      })]
+    })
+    try {
+      await view.find('needle')
+      const rejected = view.find('rejected')
+      view.unmount()
+      send(source.streamId, pending, { kind: 'error', code: 'resourceLimit', message: 'too many' })
+      await rejected
+      await view.find('absent')
+      view.mount(host)
+      await settled()
+      expect(view.found.total).toBe(0)
+      expect(totals).toEqual([1, 0])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it.each(['before', 'while', 'after'])('keeps a final delta when the reply settles %s detaching', async (when) => {
+    let pending = 0
+    const { view, totals, host, source, send } = await viewOverBroker((_id, req) => {
+      pending = req
+      return []
+    })
+    try {
+      const search = view.find('needle')
+      if (when !== 'before') view.unmount()
+      send(source.streamId, pending, {
+        kind: 'searchMatches', epoch: 1, matches: [span(0, 0, 6)], truncated: false,
+      })
+      if (when !== 'after') await search
+      if (when === 'before') view.unmount()
+      send(source.streamId, PUSH_REQ_ID, {
+        kind: 'searchDelta', epoch: 1, fromLine: 0, toLine: 1, added: [], truncated: false,
+      })
+      send(source.streamId, PUSH_REQ_ID, { kind: 'streamClosed', reason: 'closed' })
+      view.mount(host)
+      await search
+      expect(view.found.total).toBe(0)
+      expect(totals).toEqual(when === 'before' ? [1, 0] : [])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it.each(['mount-first', 'settle-first'])('recovers a watch installed before the first mount (%s)', async (order) => {
+    const { view, totals, host, source, send } = await viewOverBroker((id, req) => [
+      encodeBrokerFrame(id, req, {
+        kind: 'searchMatches', epoch: 1, matches: [span(0, 0, 6)], truncated: false,
+      }),
+    ], {}, false)
+    try {
+      const search = view.find('needle')
+      send(source.streamId, PUSH_REQ_ID, { kind: 'streamClosed', reason: 'closed' })
+      if (order === 'settle-first') await search
+      view.mount(host)
+      await search
+      await settled()
+      expect(view.found.total).toBe(1)
+      expect(totals).toEqual([1])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it('recovers a removal between ordered delivery and promise settlement across a remount', async () => {
+    const { view, totals, host, source, send } = await viewOverBroker((id, req) => [
+      encodeBrokerFrame(id, req, {
+        kind: 'searchMatches', epoch: 1, matches: [span(0, 0, 6)], truncated: false,
+      }),
+    ])
+    try {
+      const search = view.find('needle')
+      view.unmount()
+      send(source.streamId, PUSH_REQ_ID, {
+        kind: 'searchDelta', epoch: 1, fromLine: 0, toLine: 1, added: [], truncated: false,
+      })
+      send(source.streamId, PUSH_REQ_ID, { kind: 'streamClosed', reason: 'closed' })
+      view.mount(host)
+      expect(await search).toBe(0)
+      expect(view.found.total).toBe(0)
+      expect(totals).toEqual([1, 0])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it('preserves a delta applied before unmount when the reply promise settles later', async () => {
+    const { view, totals, host, source, send } = await viewOverBroker((id, req) => [concat(
+      encodeBrokerFrame(id, req, { kind: 'searchMatches', epoch: 1, matches: [], truncated: false }),
+      encodeBrokerFrame(id, PUSH_REQ_ID, {
+        kind: 'searchDelta', epoch: 1, fromLine: 0, toLine: 1, added: [span(0, 0, 6)], truncated: false,
+      }),
+    )])
+    try {
+      const search = view.find('needle')
+      view.unmount()
+      send(source.streamId, PUSH_REQ_ID, { kind: 'streamClosed', reason: 'closed' })
+      expect(await search).toBe(1)
+      view.mount(host)
+      expect(view.found.total).toBe(1)
+      expect(totals).toEqual([1])
+    } finally {
+      view.dispose()
+    }
+  })
+})
+
+describe('input on a synchronous transport', () => {
+  for (const input of ['key', 'composition', 'typeText', 'paste']) {
+    it.each(['dispose', 'unmount', 'remount'])(`does not follow output after %s during ${input}`, async (end) => {
+      const changes: boolean[] = []
+      const received: string[] = []
+      const { view, host, source, send } = await viewOverBroker(() => [], {
+        onEvent: (event) => {
+          if (event.kind !== 'title') return
+          received.push(event.title)
+          if (end === 'dispose') view.dispose()
+          else view.unmount()
+          if (end === 'remount') view.mount(host)
+        },
+        onFollowingChange: (following) => changes.push(following),
+      })
+      try {
+        send(source.streamId, PUSH_REQ_ID, {
+          kind: 'frame', frame: { ...brokerFrame(2), firstActiveLine: 25, scrollbackLines: 25, rows: [row(25, 'live')] },
+        })
+        view.scrollBy(-10)
+        const field = view.element.querySelector('textarea')!
+        if (input === 'key') {
+          field.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, code: 'KeyA', key: 'a' }))
+        } else if (input === 'composition') {
+          field.dispatchEvent(new Event('compositionstart'))
+          field.value = 'あ'
+          field.dispatchEvent(new Event('compositionend'))
+        } else if (input === 'typeText') {
+          view.typeText('a')
+        } else {
+          await view.paste('a')
+        }
+        expect(received).toEqual([input === 'key' || input === 'paste' ? input : 'text'])
+        expect(view.viewport.following).toBe(false)
+        expect(changes).toEqual([false])
+      } finally {
+        view.dispose()
+      }
+    })
+  }
 })

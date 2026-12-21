@@ -1,5 +1,6 @@
 import { type CellSpan, type SearchPatch, type SearchSnapshot, type TerminalSource } from './source.ts'
-import { MATCH_HIGHLIGHTS, sortMatchesNewestFirst } from './view-types.ts'
+import { MATCH_HIGHLIGHTS } from './view-types.ts'
+import { mergeSearchMatches, sortMatchesNewestFirst } from './search-results.ts'
 
 export interface SearchHost {
   readonly source: TerminalSource
@@ -25,8 +26,10 @@ export class SearchController {
   private clientTruncated = false
   private currentMatch = -1
   private finding = 0
+  /** A request that crossed an unmount must never reveal, even if it settles after remount. */
   private pausedAt = -1
-  private notifyOnResume = false
+  private deferred: { pending?: boolean; cleared?: boolean } | null = {}
+  private lastReply: SearchSnapshot | null = null
   private matchVersion = 0
   /** Wire-ordered reply snapshot delivered via `onSearchMatches(..., true)` during `'syncing'`. */
   private syncReplySnapshot: SearchSnapshot | null = null
@@ -52,15 +55,22 @@ export class SearchController {
   /** The old mount's request can still install or reject a watch, but must no longer update the view. */
   pause(): void {
     this.pausedAt = this.finding
+    this.deferred ??= {}
   }
 
-  /** Report a rejected search even if the session exited while detached. Only live sessions have a watch to renew. */
+  /** Live sessions renew the watch. An ended session has only the last reply to restore. */
   resume(ended: boolean): void {
-    if (this.notifyOnResume) {
-      this.notifyOnResume = false
+    const deferred = this.deferred
+    this.deferred = null
+    if (deferred?.cleared) {
+      const asked = this.finding
       this.host.onFound(this.found)
-    } else if (!ended) {
-      this.resync()
+      if (this.host.isDisposed() || this.deferred || asked !== this.finding) return
+    }
+    if (!ended) this.resync()
+    else if (this.lastReply) {
+      const final = this.host.source.finalSearchFor?.(this.lastReply)
+      if (final || deferred?.pending) this.finishReply(final ?? this.lastReply)
     }
   }
 
@@ -70,7 +80,8 @@ export class SearchController {
    * Leaves the viewport where it is.
    */
   resync(): void {
-    if (this.state === 'idle' || this.needle === '' || this.host.isDisposed()) return
+    // A remount can replay buffered frames before the terminal event. Let resume() decide once.
+    if (this.deferred || this.state === 'idle' || this.needle === '' || this.host.isDisposed()) return
     void this.install(this.needle, this.matchCase, false)
   }
 
@@ -82,7 +93,10 @@ export class SearchController {
   private async install(needle: string, matchCase: boolean, reveal: boolean): Promise<number> {
     if (this.host.isDisposed()) return 0
     const asked = (this.finding += 1)
-    this.notifyOnResume = false
+    // A new query supersedes the paused reply, but a buffered frame may
+    // still change the epoch and a cleared count may still need reporting.
+    this.lastReply = null
+    if (this.deferred) this.deferred.pending = false
     if (needle === '') {
       this.needle = ''
       this.matchCase = matchCase
@@ -107,21 +121,14 @@ export class SearchController {
       this.syncReplySnapshot = null
       this.brokerWatchActive = true
       this.state = 'active'
-      if (asked === this.pausedAt) return this.matches.length
-      if (!alreadyCommitted) {
-        this.commitSnapshot(snapshot)
-        // A fallback reply can synchronously unmount the view or start another search via onFound.
-        if (this.host.isDisposed() || asked !== this.finding || asked === this.pausedAt) return this.matches.length
+      this.lastReply = snapshot
+      const final = this.host.source.finalSearchFor?.(snapshot)
+      const count = this.finishReply(final ?? snapshot, alreadyCommitted && !final)
+      // A fallback reply can synchronously unmount the view or start another search via onFound.
+      if (reveal && !this.deferred && count > 0 && !this.host.isDisposed() && asked === this.finding && asked !== this.pausedAt) {
+        this.reveal()
       }
-      const epoch = this.host.epoch()
-      if (epoch >= 0 && snapshot.epoch !== epoch) {
-        // The broker's epoch is ahead of the frames shown: what is held belongs to the needle before this
-        // one. The frame for that epoch resets the matches and resyncs.
-        this.clear()
-        return 0
-      }
-      if (reveal) this.reveal()
-      return this.matches.length
+      return count
     } catch {
       if (!this.host.isDisposed() && asked === this.finding) {
         this.needle = ''
@@ -139,12 +146,33 @@ export class SearchController {
     }
   }
 
+  private finishReply(snapshot: SearchSnapshot, alreadyCommitted = false): number {
+    const epoch = this.host.epoch()
+    const matchesEpoch = epoch < 0 || snapshot.epoch === epoch
+    // A delta may have followed an ordered reply before its promise settled.
+    if (alreadyCommitted && matchesEpoch) return this.matches.length
+    if (this.deferred && (this.finding === this.pausedAt || epoch < 0 || !matchesEpoch)) {
+      // The final frame may still be buffered. Check its epoch again after subscribing.
+      this.deferred.pending = true
+      return matchesEpoch ? Math.min(snapshot.matches.length, MATCH_HIGHLIGHTS) : 0
+    }
+    if (!matchesEpoch) {
+      // The old matches belong to the previous needle. A live epoch change renews the watch.
+      this.clear()
+      return 0
+    }
+    this.commitSnapshot(snapshot)
+    return this.matches.length
+  }
+
   private clear(): void {
     const hadMatches = this.resetForEpochSilent()
-    if (this.finding === this.pausedAt) {
-      this.notifyOnResume = hadMatches
+    if (this.deferred && this.finding === this.pausedAt) {
+      this.deferred.cleared ||= hadMatches
       return
     }
+    if (this.finding === this.pausedAt && !hadMatches) return
+    if (this.deferred) this.deferred.cleared = false
     this.host.onFound(this.found)
     this.host.schedule()
   }
@@ -193,12 +221,9 @@ export class SearchController {
       if (more !== this.moreMatches) this.replace(this.matches, more)
       return
     }
-    const kept = patch.fromLine >= patch.toLine
-      ? this.matches
-      : this.matches.filter((m) => m.end.line < patch.fromLine || m.start.line >= patch.toLine)
-    const merged = sortMatchesNewestFirst([...kept, ...patch.added])
-    this.clientTruncated = merged.length > MATCH_HIGHLIGHTS
-    this.replace(merged.slice(0, MATCH_HIGHLIGHTS), patch.truncated || this.clientTruncated)
+    const merged = mergeSearchMatches(this.matches, patch)
+    this.clientTruncated = merged.clipped
+    this.replace(sortMatchesNewestFirst(merged.matches), patch.truncated || merged.clipped)
   }
 
   /** Replaces the held matches, keeping the current one current when it is still there. */
@@ -219,7 +244,8 @@ export class SearchController {
     this.currentMatch = current
     this.matchVersion += 1
     const after = this.found
-    if (after.current !== before.current || after.total !== before.total || after.more !== before.more) {
+    if (this.deferred?.cleared || after.current !== before.current || after.total !== before.total || after.more !== before.more) {
+      if (this.deferred) this.deferred.cleared = false
       this.host.onFound(after)
     }
     this.host.schedule()

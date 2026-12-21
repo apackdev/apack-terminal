@@ -120,6 +120,8 @@ export class PointerController {
   private reported: { col: number; row: number; button: number } | null = null
   private dragScroll: { point: Point; frame: number; at: number | null } | null = null
   private wheelOwed = 0
+  /** Focus and input sends can synchronously unmount and remount this view. */
+  private generation = 0
 
   constructor(private readonly host: PointerHost) {
     const { element, thumb } = host
@@ -167,6 +169,8 @@ export class PointerController {
   }
 
   releaseOnUnmount(): void {
+    this.generation += 1
+    this.wheelOwed = 0
     this.cachedBox = null
     this.painted = null
     for (const cancel of this.dwelling.values()) cancel()
@@ -251,6 +255,7 @@ export class PointerController {
     this.wheelOwed += lines
     const notches = Math.trunc(this.wheelOwed)
     this.wheelOwed -= notches
+    const generation = this.generation
     for (let sent = 0; sent < Math.min(Math.abs(notches), 20); sent += 1) {
       if (toProgram) {
         this.host.source.sendPointer(this.pointerInput(event, notches < 0 ? 'wheelUp' : 'wheelDown', 255))
@@ -264,6 +269,7 @@ export class PointerController {
           composed: false,
         })
       }
+      if (this.generation !== generation) return
     }
   }
 
@@ -362,8 +368,10 @@ export class PointerController {
       return
     }
     this.refreshBox()
+    const generation = this.generation
     this.host.focus()
     event.preventDefault()
+    if (this.generation !== generation) return
     const downHover = this.paintedHoverAt(event)
     this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
     if (downHover !== null && downHover.key !== (this.hovered?.key ?? null)) {

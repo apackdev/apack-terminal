@@ -6,7 +6,6 @@ import { type Font, type Painter } from './painter.ts'
 import {
   RunFlag,
   packRow,
-  type CellSpan,
   type CommandRecord,
   type CursorShape,
   type PackedRow,
@@ -167,10 +166,6 @@ export function cellAtColumn(
     return null
   }
   return null
-}
-
-export function sortMatchesNewestFirst(spans: readonly CellSpan[]): CellSpan[] {
-  return [...spans].sort((a, b) => b.start.line - a.start.line || b.start.col - a.start.col)
 }
 
 export function hex(color: number): string {

@@ -10,6 +10,7 @@
  *   `maxFrames = 0` when hidden)
  * - Pipelined `64 KiB` `GetImageBlob` chunk assembly (`window = 8` chunks in flight)
  */
+import { mergeSearchMatches } from '../search-results.ts'
 import { BULK_CHUNK_BYTES, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, WireError } from '../wire/codec.ts'
 import { MAX_HELLO_FRAME_PAYLOAD } from '../wire/constants.ts'
 import { computeClientProof, ctEq32, randomNonce32, sha256, verifyServerProof } from '../wire/auth.ts'
@@ -921,6 +922,9 @@ export class BrokerSessionSource implements TerminalSource {
    * replaced and are dropped: subscribers see exactly the reply of the latest request and the pushes after it.
    */
   private searchesInFlight = 0
+  // A closed stream cannot reinstall a watch. Keep one bounded result, never
+  // a backlog of pushes or a reference to an unsubscribed view.
+  private watch: { reply: SearchSnapshot; latest: SearchSnapshot; clipped: boolean } | null = null
   /**
    * `Commands` requests sent and not yet answered. Because the broker enqueues `CommandsReply` on
    * the same FIFO `Event` lane as `CommandStarted` / `CommandFinished`, delivering only the latest
@@ -1246,11 +1250,31 @@ export class BrokerSessionSource implements TerminalSource {
     }
   }
 
-  /** Queues a wire-ordered search or commands snapshot for subscribers; with none, nothing is kept. */
+  finalSearchFor(reply: SearchSnapshot): SearchSnapshot | undefined {
+    if (this.endedEvent && this.watch?.reply === reply) return this.watch.latest
+    return undefined
+  }
+
+  /** Keep the active watch current even if nobody is listening for its pushes. */
   private deliverSearch(
     item: Extract<QueuedDelivery, { kind: 'searchMatches' | 'searchDelta' | 'commandsSnapshot' }>,
   ): void {
-    if (this.disposed || (this.subs.size === 0 && !this.draining)) return
+    if (this.disposed) return
+    const watch = this.watch
+    if (watch && item.kind === 'searchMatches') {
+      watch.latest = item.snapshot
+      watch.clipped = false
+    } else if (watch && item.kind === 'searchDelta' && item.patch.epoch === watch.latest.epoch) {
+      const patch = item.patch
+      let matches = watch.latest.matches
+      if (patch.fromLine < patch.toLine || patch.added.length > 0) {
+        const merged = mergeSearchMatches(matches, patch)
+        matches = merged.matches
+        watch.clipped = merged.clipped
+      }
+      watch.latest = { epoch: patch.epoch, matches, truncated: patch.truncated || watch.clipped }
+    }
+    if (this.subs.size === 0 && !this.draining) return
     this.liveQueue.push(item)
     if (!this.draining) this.drainBuffered()
   }
@@ -1458,6 +1482,7 @@ export class BrokerSessionSource implements TerminalSource {
           if (msg.kind !== 'searchMatches') return
           installed = { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated }
           if (this.searchesInFlight === 0) {
+            this.watch = query ? { reply: installed, latest: installed, clipped: false } : null
             this.deliverSearch({ kind: 'searchMatches', snapshot: installed, isReply: true })
           }
         },

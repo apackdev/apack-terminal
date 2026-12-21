@@ -97,15 +97,21 @@ to force Canvas 2D).
 - **Incremental Search (`view/src/broker/client.ts`, `view/src/view-search.ts`):** Subscribes to broker-side
   `SearchMatches` / `SearchDelta` updates (coalesced at `150 ms` on the shard) while preserving the active needle
   across screen epoch changes. The `SetSearch` reply reaches the view through the same ordered path as the
-  pushes, so a view applies exactly the reply of its latest request and the pushes after it; pushes that arrive
-  while a request is unanswered belong to the watch it replaces and are dropped. Whenever pushes may have been
-  missed — an epoch reset (the new epoch's pushes can outrun its frame) or a remount (nothing was subscribed) —
-  the view installs its needle again. An old request cannot scroll a detached view. If a rejected
-  request cleared the previous matches while detached, remount reports that change once, including
-  when the session has since exited. Both painters draw the active match last so it stays visible
+  pushes, so a view applies the reply of its latest request and the pushes after it. It drops pushes that
+  belong to the watch being replaced. A live view renews the watch after an epoch reset or remount to
+  recover missed pushes. A closed session cannot renew a watch. The broker source retains its latest
+  result (at most 2,000 matches) and folds in deltas even without subscribers. On remount, the view
+  asks for that result by the identity of the original reply, so it cannot pick up another query.
+  Sources without the optional `finalSearchFor` use the last delivered reply. The final frame's epoch
+  determines whether the result applies. A rejection or an incompatible result clears old matches. The view
+  reports changed totals once, whether the request settles before or after remount, and never scrolls
+  for a request from the previous mount. Both painters draw the active match last so it stays visible
   where matches overlap.
 - **`Input` (`view/src/input.ts`):** Encodes keyboard, IME composition, Option-as-Alt, bracketed paste
-  confirmation, and SGR mouse events (ignoring unsupported extra buttons safely).
+  confirmation, and SGR mouse events (ignoring unsupported extra buttons safely). If a source callback
+  unmounts the view during input, the old operation cannot scroll the new mount, continue a paste
+  confirmation, send more wheel notches or start a mouse press after focus changed. Hosts can still
+  initiate text and paste operations while detached.
 - **Links (`view/src/links.ts`, `view/src/view-pointer.ts`):** Hover and Cmd/Ctrl-click resolve against the
   rows of the last paint, never rows committed but not yet drawn, so a click opens what the person saw. A link
   that output (or a scroll or fold) puts under a pointer that did not move onto it *dwells*: it cannot be opened
