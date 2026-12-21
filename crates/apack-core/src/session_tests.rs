@@ -2391,7 +2391,7 @@ fn review_mutants_rows_budget_clamp_rect_and_logical_line_expansion() {
     s.peek_pty_write(64, &mut reply_buf);
     assert_eq!(reply_buf, b"\x1b_Gi=1;OK\x1b\\");
 
-    // 6. L2: WaitCondition::Text falls back to direct bounded text scan when search_lines truncates!
+    // 6. WaitCondition::Text scans formatted text in bounded chunks.
     let mut vt_trunc = StubVt::new(40, 200);
     vt_trunc.use_row_text_of = true;
     vt_trunc.rows = (0..200).map(|i| format!("line-{i}")).collect();
@@ -2400,7 +2400,7 @@ fn review_mutants_rows_budget_clamp_rect_and_logical_line_expansion() {
     vt_trunc.rows[128] = String::from("HALF2");
     let mut s_trunc =
         SessionMachine::new(sid(99), vt_trunc, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
-    // Immediate wait on multi-line needle spanning chunk boundary meets via fallback!
+    // The multi-line needle spanning the chunk boundary matches immediately.
     fx.clear();
     s_trunc.register_wait(
         conn(1),
@@ -2415,7 +2415,7 @@ fn review_mutants_rows_budget_clamp_rect_and_logical_line_expansion() {
         SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
             if *req_id == RequestId::from_raw(1)
     )));
-    // Absent truncated needle stays pending, then wakes reactively when it arrives on a dirty line!
+    // An absent needle stays pending and wakes when it arrives on a dirty line.
     fx.clear();
     s_trunc.register_wait(
         conn(1),
@@ -3368,7 +3368,7 @@ fn text_matches_in_range_chunked_halves_on_max_string_truncation() {
             _limit: usize,
             _out: &mut Vec<CellSpan>,
         ) -> bool {
-            true // force fallback into `text_matches_in_range_chunked`
+            panic!("text waits scan formatted text directly")
         }
         fn images(&self) -> Vec<ImagePlacement> {
             vec![]
@@ -4019,11 +4019,11 @@ fn audit_m6_text_waits_are_checked_over_the_changed_lines_once() {
     s.register_wait(conn(1), RequestId::from_raw(7), WaitCondition::Text("row-two".into()), 60_000, ts(2), &mut fx);
     assert!(!fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { .. }, .. })));
 
-    let searches = s.vt().search_calls.get();
+    assert_eq!(s.vt().search_calls.get(), 0, "registration reads formatted text directly");
     s.vt().text_of_spans.borrow_mut().clear();
     fx.clear();
     s.on_pty_output(b"DIRTY_ROW2", ts(3), wall(3), &mut fx);
-    assert_eq!(s.vt().search_calls.get(), searches, "no terminal-wide search for a one-row change");
+    assert_eq!(s.vt().search_calls.get(), 0, "no terminal-wide search for a one-row change");
     assert_eq!(*s.vt().text_of_spans.borrow(), vec![(2, 2)], "the changed row's text is read once");
     let met: Vec<RequestId> = fx
         .iter()
@@ -4052,8 +4052,6 @@ fn text_wait_rescans_only_when_omitted_rows_can_affect_whitespace() {
     ] {
         let mut vt = StubVt::new(40, rows);
         vt.wrapped_logical = wrap;
-        // Exercise the formatted fallback even for a lone single-line waiter.
-        vt.search_override = Some((Vec::new(), true));
         vt.use_row_text_of = true;
         vt.dirty.full_dirty = false;
         let mut session =

@@ -4892,7 +4892,7 @@ fn check_text_wait(first: &str, last: &str, needle: &str, expected: bool) {
     use apack_proto::types::{WaitCondition, WaitOutcome};
 
     // Leave space for both the original 24-row cases and the multi-batch runs.
-    let rows = 24.max(u16::try_from(first.len() / 16).unwrap() + 4);
+    let rows = 24.max(u16::try_from((first.len() + last.len()) / 16).unwrap() + 4);
     let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(16, rows))).unwrap();
     vt.feed(first.as_bytes(), &mut Vec::new());
     vt.take_dirty_viewport();
@@ -4944,6 +4944,75 @@ fn check_text_wait(first: &str, last: &str, needle: &str, expected: bool) {
         assert_eq!(answers, [outcome], "request {id}, {needle:?} in {text:?}");
     }
     assert_eq!(session.next_deadline(), None);
+}
+
+#[test]
+fn text_wait_matches_substrings_inside_space_runs_and_graphemes() {
+    for (text, needle) in [("A  B", " B"), ("A\tB", "  B"), ("A\u{301}", "A"), ("A\u{301}BC", "\u{301}B")] {
+        check_text_wait("", text, needle, true);
+        check_text_wait("", text, &needle.to_ascii_lowercase(), false);
+    }
+}
+
+#[test]
+fn text_wait_counts_a_wide_glyph_once_across_formatter_batches() {
+    // 64 rows per batch at this width. The last cell of row 63 is padding for 日 on row 64.
+    let text = format!("{}日本語", "x".repeat(16 * 64 - 1));
+    check_text_wait("", &text, "日日", false);
+    check_text_wait("", &text, "x日本語", true);
+}
+
+#[test]
+fn text_wait_preserves_unwritten_blanks_before_a_wrap_spacer() {
+    let initial = format!("{}\x1b[2C", "x".repeat(16 * 64 - 3));
+    check_text_wait(&initial, "日本語", "x  日", true);
+    check_text_wait(&initial, "日本語", "x日", false);
+    check_text_wait("\x1b[15C", "日本語", "  日", true);
+    check_text_wait("\x1b[15C", "日本語", "\n日", false);
+    for prefix in ["ABCD\r\n", "ABCD\r\n\r\n", "ABCD\r\nABC\r\n"] {
+        let locate = format!("{prefix}\x1b[15C");
+        check_text_wait(&locate, "日本語", "               日", true);
+        check_text_wait(&locate, "日本語", "\n               日", true);
+        check_text_wait(&locate, "日本語", "                日", false);
+    }
+}
+
+#[test]
+fn text_wrap_spacer_never_imports_the_next_rows_glyph() {
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(8, 4))).unwrap();
+    vt.feed("1234567日本語".as_bytes(), &mut Vec::new());
+    let span = |start, line, col| CellSpan { start: CellPos { line: 0, col: start }, end: CellPos { line, col } };
+    assert_eq!(vt.text_of(span(0, 0, 7), 64), "1234567");
+    assert_eq!(vt.text_of(span(7, 0, 7), 64), "");
+    for batch in [1, 2, 64] {
+        assert_eq!(vt.text_of_batched(span(7, 1, 0), 64, batch), "日");
+        assert_eq!(vt.text_of_batched(span(6, 1, 7), 64, batch), "7日本語");
+        assert_eq!(vt.text_of_batched(span(6, 1, 7), 6, batch), "7日");
+    }
+    let mut partial = String::new();
+    vt.visit_text(0, 1, 1, &mut |_, _, body| {
+        partial.push_str(body);
+        true
+    });
+    assert_eq!(partial, "1234567");
+
+    // Preserve the cells just before the spacer, including a wide tail or real spaces.
+    for (prefix, suffix) in [("12345日", "本語"), ("12345  ", "日語")] {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(8, 4))).unwrap();
+        let text = format!("{prefix}{suffix}");
+        vt.feed(text.as_bytes(), &mut Vec::new());
+        assert_eq!(vt.text_of_batched(span(0, 1, 7), 64, 1), text);
+    }
+    // Cursor movement leaves unwritten cells. Preserve the gap even when the
+    // next row starts with a wide grapheme made up of multiple code points.
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(8, 4))).unwrap();
+    vt.feed("12345\x1b[2C日\u{301}本語".as_bytes(), &mut Vec::new());
+    assert_eq!(vt.text_of(span(0, 0, 7), 64), "12345  ");
+    for batch in [1, 2] {
+        assert_eq!(vt.text_of_batched(span(4, 1, 7), 64, batch), "5  日\u{301}本語");
+        assert_eq!(vt.text_of_batched(span(5, 1, 7), 64, batch), "  日\u{301}本語");
+    }
+    assert_eq!(vt.text_of(span(5, 0, 7), 64), "  ");
 }
 
 #[test]

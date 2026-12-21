@@ -140,7 +140,13 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
 
 - **Search and `Wait` cost:** `libghostty-vt` searches the whole terminal whatever rows are asked for, so
   the session normally checks `WaitCondition::Text` once over the changed rows with a bounded margin
-  for wraps and newlines. Ghostty preserves interior spaces and blank lines across batches. A partial
+  for wraps and newlines. Registration, incremental scans and deferred scans all test substrings
+  of the same formatted text. A case-sensitive cell search can expand a selection to a whole
+  space run or grapheme and reject a valid substring. Waiters stream bounded chunks instead.
+  Ghostty preserves interior spaces and blank lines across batches. When a batch ends on the
+  padding cell before a wrapped wide glyph, its formatter includes the next glyph. We strip the
+  formatter's exact contribution for that cell, keeping unwritten spaces and combining marks
+  intact. The next row owns the glyph. A partial
   scan withholds spaces at a soft wrap until later text confirms they are interior. Even a short needle
   can span many rows when Ghostty trims wrapped spaces before a hard break. The session counts hard
   breaks in each margin to see which pending needles could still match beyond it. A trailing newline

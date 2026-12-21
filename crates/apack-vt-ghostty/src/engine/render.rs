@@ -115,11 +115,47 @@ impl GhosttyEngine {
         applied_scroll
     }
 
+    pub(super) fn ends_in_wrap_spacer(&self, line: u64) -> bool {
+        self.screen_grid_ref(CellPos { line, col: self.size.cols.get() - 1 }).is_some_and(Self::is_spacer)
+    }
+
+    fn is_spacer(grid_ref: sys::GridRef) -> bool {
+        let mut cell: sys::Cell = 0;
+        let mut wide = sys::CellWide::NARROW;
+        // SAFETY: grid_ref is live for this read and WIDE writes a CellWide value.
+        unsafe {
+            if sys::ghostty_grid_ref_cell(&raw const grid_ref, &raw mut cell) == sys::Result::SUCCESS {
+                let _ = sys::ghostty_cell_get(cell, sys::CellData::WIDE, (&raw mut wide).cast());
+            }
+        }
+        wide == sys::CellWide::SPACER_HEAD
+    }
+
     pub(super) fn format_span_raw(&self, span: CellSpan, trim: bool) -> String {
         let (Some(start_ref), Some(end_ref)) = (self.screen_grid_ref(span.start), self.screen_grid_ref(span.end))
         else {
             return String::new();
         };
+        let mut text = self.format_selection(start_ref, end_ref, trim);
+        // At a mid-wrap cut Ghostty includes the next row's wide glyph for a wrap spacer.
+        // Moving the endpoint left loses unwritten spaces before it. Format the spacer
+        // alone to remove exactly the extra grapheme, including any combining marks.
+        if !trim && Self::is_spacer(end_ref) {
+            let extra = self.format_selection(end_ref, end_ref, trim);
+            if let Some(prefix) = text.strip_suffix(&extra) {
+                text.truncate(prefix.len());
+            }
+        }
+        // If the selection starts inside that unwritten gap Ghostty emits a newline
+        // for the blank first row. It is a soft wrap, so retain the selected spaces.
+        let last_col = self.size.cols.get() - 1;
+        if text.starts_with('\n') && self.ends_in_wrap_spacer(span.start.line) {
+            text.replace_range(..1, &" ".repeat(usize::from(last_col - span.start.col)));
+        }
+        text
+    }
+
+    fn format_selection(&self, start_ref: sys::GridRef, end_ref: sys::GridRef, trim: bool) -> String {
         let sel = sys::Selection { start: start_ref, end: end_ref, rectangle: false };
         let mut formatter: sys::Formatter = std::ptr::null_mut();
         // SAFETY: `formatter` is a valid out-pointer and `self.handle` outlives it.

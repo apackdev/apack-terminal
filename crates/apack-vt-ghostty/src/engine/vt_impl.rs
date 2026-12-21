@@ -641,27 +641,30 @@ impl GhosttyEngine {
         let mut cur_line = start_line;
         while cur_line <= end_line {
             let base_end = cur_line.saturating_add(step.saturating_sub(1)).min(end_line);
-            // Never mix earlier unwrapped lines with a mid-wrap cut in the same formatter batch,
-            // because `FormatterOption::TRIM = false` applies to every line in the batch.
-            let batch_end = if self.screen_row_is_wrapped(base_end) {
-                let mut logical_start = base_end;
-                while logical_start > cur_line && self.screen_row_is_wrapped(logical_start - 1) {
-                    logical_start -= 1;
+            // Ghostty can emit a hard break and lose blanks when a spacer row
+            // follows other logical lines. Cut at the spacer so format_span_raw
+            // can keep its gap. A mid-wrap cut disables trimming for the whole
+            // selection, so finish preceding hard lines in their own batch.
+            let mut batch_end = base_end;
+            let mut last_break = None;
+            let mut hard_lines = 0;
+            for row in cur_line..=base_end {
+                if self.screen_row_is_wrapped(row) {
+                    if row == base_end || self.ends_in_wrap_spacer(row) {
+                        batch_end = last_break.unwrap_or(row);
+                        break;
+                    }
+                } else {
+                    last_break = Some(row);
+                    hard_lines += 1;
                 }
-                if logical_start > cur_line { logical_start - 1 } else { base_end }
-            } else {
-                base_end
-            };
+            }
             let sub = CellSpan {
                 start: CellPos { line: cur_line, col: if cur_line == start_line { start_col } else { 0 } },
                 end: CellPos { line: batch_end, col: if batch_end == end_line { end_col } else { max_col } },
             };
-            let mut logical_lines: usize = 1;
-            for r in cur_line..batch_end {
-                if !self.screen_row_is_wrapped(r) {
-                    logical_lines += 1;
-                }
-            }
+            // Either complete hard lines or one fragment of a wrapped line.
+            let logical_lines = hard_lines.max(1);
             let wrapped = self.screen_row_is_wrapped(batch_end);
             let mid_wrap_cut = wrapped && sub.end.col == max_col;
             let defer_trailing_spaces = mid_wrap_cut && batch_end < text_end;

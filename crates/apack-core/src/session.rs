@@ -975,7 +975,7 @@ impl<V: VtEngine> SessionMachine<V> {
             }
             if self.waiters.iter().any(|w| matches!(w.condition, WaitCondition::Text(_))) {
                 let meta = self.vt.meta();
-                self.check_text_waiters(meta.oldest_line(), meta.total_lines(), true, effects);
+                self.check_text_waiters(meta.oldest_line(), meta.total_lines(), effects);
             }
         }
     }
@@ -1330,7 +1330,7 @@ impl<V: VtEngine> SessionMachine<V> {
             if epoch_changed {
                 if total_lines.saturating_sub(oldest_line) > TEXT_SCAN_CHUNK_LINES {
                     let active_from = after_meta.first_active_line.saturating_sub(total_margin).max(oldest_line);
-                    self.check_text_waiters(active_from, total_lines, false, effects);
+                    self.check_text_waiters(active_from, total_lines, effects);
                     if self.text_waiter_bounds().is_some() {
                         self.schedule_text_wait_flush(now);
                     }
@@ -1338,14 +1338,14 @@ impl<V: VtEngine> SessionMachine<V> {
                     if let Some(tid) = self.text_wait_flush_timer.take() {
                         self.timers.cancel(tid);
                     }
-                    self.check_text_waiters(oldest_line, total_lines, true, effects);
+                    self.check_text_waiters(oldest_line, total_lines, effects);
                 }
             } else if let Some((from, to)) = dirty_abs_range {
                 let single_line = max_needle_newlines == 0;
                 let (before, left_breaks) = self.text_wait_margin((oldest_line..from).rev(), total_margin, single_line);
                 let (after, right_breaks) =
                     self.text_wait_margin((to..total_lines).map(|r| r - 1), total_margin, single_line);
-                self.check_text_waiters(from - before, to + after, false, effects);
+                self.check_text_waiters(from - before, to + after, effects);
                 // A distant nonblank can reveal a trailing newline. Arbitrarily many wrapped
                 // spaces can disappear before a hard break, or become interior spaces when
                 // more text arrives. Only a needle spanning the intervening hard breaks can
@@ -1418,7 +1418,7 @@ impl<V: VtEngine> SessionMachine<V> {
             self.timers.cancel(tid);
             // Flush any deferred Text waiter scan before resolving waiters as Exited.
             let meta = self.vt.meta();
-            self.check_text_waiters(meta.oldest_line(), meta.total_lines(), true, effects);
+            self.check_text_waiters(meta.oldest_line(), meta.total_lines(), effects);
         }
         self.sync_hold_started = None;
 
@@ -1496,7 +1496,7 @@ impl<V: VtEngine> SessionMachine<V> {
                     if self.text_wait_flush_timer == Some(tid) {
                         self.text_wait_flush_timer = None;
                         let meta = self.vt.meta();
-                        self.check_text_waiters(meta.oldest_line(), meta.total_lines(), true, effects);
+                        self.check_text_waiters(meta.oldest_line(), meta.total_lines(), effects);
                     }
                 }
                 SessionTimer::WaitTimeout => {
@@ -1508,7 +1508,7 @@ impl<V: VtEngine> SessionMachine<V> {
                     {
                         self.timers.cancel(flush_tid);
                         let meta = self.vt.meta();
-                        self.check_text_waiters(meta.oldest_line(), meta.total_lines(), true, effects);
+                        self.check_text_waiters(meta.oldest_line(), meta.total_lines(), effects);
                     }
                     if let Some(pos) = self.waiters.iter().position(|w| w.timer == tid) {
                         let w = self.waiters.remove(pos);
@@ -2414,7 +2414,13 @@ impl<V: VtEngine> SessionMachine<V> {
             WaitCondition::Idle => self.marks.is_idle(),
             WaitCondition::Text(needle) => {
                 let meta = self.vt.meta();
-                text_matches_in_range(&self.vt, meta.oldest_line(), meta.total_lines(), needle)
+                text_matches_in_range_chunked(
+                    &self.vt,
+                    meta.oldest_line(),
+                    meta.total_lines(),
+                    needle,
+                    TEXT_SCAN_CHUNK_LINES,
+                )
             }
             WaitCondition::Status(states) => self.statuses.root_ready_for_wait().is_some_and(|s| states.contains(&s)),
             WaitCondition::Exit => !self.alive,
@@ -2461,10 +2467,8 @@ impl<V: VtEngine> SessionMachine<V> {
         any.then_some((max_bytes, max_newlines))
     }
 
-    /// Wakes the `Text` waiters whose text is in lines `[from_line, to_line)`. A `whole` terminal
-    /// with a single single-line waiter uses `vt.search_lines`; multiple waiters, multi-line
-    /// needles, or incremental dirty ranges read each line once for all waiters together.
-    fn check_text_waiters(&mut self, from_line: u64, to_line: u64, whole: bool, effects: &mut Vec<SessionEffect>) {
+    /// Checks all text waiters in one pass over the formatted lines `[from_line, to_line)`.
+    fn check_text_waiters(&mut self, from_line: u64, to_line: u64, effects: &mut Vec<SessionEffect>) {
         let needles: Vec<&str> = self
             .waiters
             .iter()
@@ -2476,11 +2480,7 @@ impl<V: VtEngine> SessionMachine<V> {
         if needles.is_empty() {
             return;
         }
-        let found: Vec<bool> = if whole && needles.len() == 1 {
-            vec![text_matches_in_range(&self.vt, from_line, to_line, needles[0])]
-        } else {
-            needles_in_lines(&self.vt, from_line, to_line, &needles, TEXT_SCAN_CHUNK_LINES)
-        };
+        let found = needles_in_lines(&self.vt, from_line, to_line, &needles, TEXT_SCAN_CHUNK_LINES);
         let mut found = found.into_iter();
         let mut kept = Vec::new();
         for w in self.waiters.drain(..) {
@@ -2600,10 +2600,8 @@ impl<V: VtEngine> SessionMachine<V> {
 /// Lines of text read per chunk when scanning lines for waited-for text.
 const TEXT_SCAN_CHUNK_LINES: u64 = 128;
 
-fn text_matches_in_range<V: VtEngine>(vt: &V, from_line: u64, to_line: u64, needle: &str) -> bool {
-    text_matches_in_range_chunked(vt, from_line, to_line, needle, TEXT_SCAN_CHUNK_LINES)
-}
-
+/// Registration uses the same substring test as subsequent dirty scans. A search
+/// selection can cover extra spaces or an entire grapheme at the edge of a match.
 pub(crate) fn text_matches_in_range_chunked<V: VtEngine>(
     vt: &V,
     from_line: u64,
@@ -2611,22 +2609,6 @@ pub(crate) fn text_matches_in_range_chunked<V: VtEngine>(
     needle: &str,
     chunk_lines: u64,
 ) -> bool {
-    if needle.is_empty() || from_line >= to_line {
-        return false;
-    }
-    if needle.contains('\n') {
-        return needles_in_lines(vt, from_line, to_line, &[needle], chunk_lines)[0];
-    }
-    let mut found = Vec::new();
-    let truncated = vt.search_lines(from_line, to_line, needle, true, 1, &mut found);
-    if !found.is_empty() {
-        return true;
-    }
-    if !truncated {
-        return false;
-    }
-    // When `search_lines` truncates (e.g. dense scrollback matches hit global candidate/alloc caps)
-    // before reaching `[from_line, to_line)`, scan the lines' text directly.
     needles_in_lines(vt, from_line, to_line, &[needle], chunk_lines)[0]
 }
 
