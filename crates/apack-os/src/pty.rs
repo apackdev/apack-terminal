@@ -453,6 +453,8 @@ mod tests {
         };
         assert!(command_for(&default_ok).is_ok(), "shell: None with empty args must succeed");
         let cfg = PtySpawnConfig { args: vec![String::from("-c"), String::from("echo hi")], ..default_ok };
+        // Unix builds its own command. Exercise the Windows command builder here on every platform.
+        assert!(matches!(command_for(&cfg), Err(OsError::InvalidTarget(_))));
         let err = match spawn_pty(&cfg) {
             Ok(_) => panic!("shell: None with non-empty args must return Err, not panic"),
             Err(err) => err,

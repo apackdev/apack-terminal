@@ -2336,6 +2336,44 @@ mod image_source_shard_tests {
         assert!(runner.mailbox.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn detaching_a_live_stream_retires_its_view_and_raw_subscriptions() {
+        use apack_proto::types::{NonZeroStreamId, SubFlags};
+
+        let (mut runner, _rx) = make_test_runner();
+        let sid = SessionId::new(1).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        let conn = ConnId::new(1).unwrap();
+        let stream_id = NonZeroStreamId::new(1).unwrap();
+        let attachment_id = StreamAttachmentId::new(5).unwrap();
+        runner.handle_cmd(
+            ShardCmd::Attach {
+                session_id: sid,
+                conn,
+                req_id: RequestId::from_raw(1),
+                stream_id,
+                attachment_id,
+                flags: SubFlags::from_bits(SubFlags::VIEW | SubFlags::RAW_OUTPUT).unwrap(),
+                initial_viewport: None,
+            },
+            None,
+        );
+        runner.handle_cmd(
+            ShardCmd::ViewSlotFree { session_id: sid, conn, stream_id, attachment_id, force_full_sync: false },
+            None,
+        );
+        let sess = &runner.sessions[&sid];
+        assert_eq!(sess.machine.attachment_of((conn, stream_id)), Some(attachment_id));
+        assert!(sess.view_slot_free.contains(&attachment_id));
+        assert!(sess.raw_output_subs.contains(&attachment_id));
+
+        runner.handle_cmd(ShardCmd::Detach { session_id: sid, conn, stream_id, attachment_id }, None);
+        let sess = &runner.sessions[&sid];
+        assert_eq!(sess.machine.attachment_of((conn, stream_id)), None);
+        assert!(!sess.view_slot_free.contains(&attachment_id));
+        assert!(!sess.raw_output_subs.contains(&attachment_id));
+    }
+
     /// Audit M1: a `Detach` (priority lane) that overtakes its own still-queued `Attach` (client
     /// lane) leaves the stream detached, and the `Attach` is still answered.
     #[test]
@@ -3261,6 +3299,44 @@ mod image_source_shard_tests {
         assert!(vt.at_ground());
     }
 
+    fn feed_recording(sess: &mut LiveSession, bytes: &[u8]) {
+        sess.feed_vt(bytes, |machine, _, input| {
+            machine.vt_mut().feed(input, &mut Vec::new());
+            (input.len(), ())
+        });
+    }
+
+    #[test]
+    fn output_fed_before_the_first_keyframe_is_not_staged_for_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut runner, _rx) = make_test_runner();
+        let sid = SessionId::new(1).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        let writer = apack_wal::WalWriter::open_or_create(
+            dir.path(),
+            [9; 16],
+            1_000,
+            WalConfig::default(),
+            runner.shared.wal_registry.clone(),
+        )
+        .unwrap();
+        let sess = runner.sessions.get_mut(&sid).unwrap();
+        sess.wal = Some(apack_wal::WalWorker::spawn(writer));
+        assert!(!sess.wal_has_segment);
+        feed_recording(sess, b"before");
+        assert!(!sess.wal_stage.has_chunks(), "replaying these bytes would duplicate keyframe text");
+
+        let kf = super::super::replay::capture_keyframe(&sess.machine, &runner.shared.engine_abi_hash);
+        assert!(sess.wal.as_ref().unwrap().start_segment(1_000, kf));
+        sess.wal_has_segment = true;
+        feed_recording(sess, b"after");
+        sess.flush_wal_output(1_001);
+        let wal = sess.wal.take().unwrap();
+        assert!(wal.seal());
+        wal.shutdown().unwrap();
+        assert_eq!(recorded_output(&runner, dir.path()), b"after");
+    }
+
     /// Audit finding 28: a batch recorded whole holds at most the WAL's backlog cap while it is
     /// fed, then is recorded as a gap of its whole size, not cut part way.
     #[test]
@@ -3272,22 +3348,16 @@ mod image_source_shard_tests {
         insert_image_session(&mut runner, sid, false);
         record_session(&mut runner, sid, &rec, WalConfig { max_backlog_bytes: 128, ..WalConfig::default() });
         let sess = runner.sessions.get_mut(&sid).unwrap();
-        let feed = |sess: &mut LiveSession, bytes: &[u8]| {
-            sess.feed_vt(bytes, |machine, _, input| {
-                machine.vt_mut().feed(input, &mut Vec::new());
-                (input.len(), ())
-            });
-        };
         sess.wal.as_ref().unwrap().flush_barrier().unwrap();
         sess.begin_whole_wal_batch();
-        feed(sess, &[b'a'; 100]);
+        feed_recording(sess, &[b'a'; 100]);
         assert_eq!(sess.wal_stage.chunks.len(), 1);
-        feed(sess, &[b'b'; 100]);
+        feed_recording(sess, &[b'b'; 100]);
         assert!(sess.wal_stage.chunks.is_empty(), "past the cap nothing is held");
         assert!(!sess.flush_wal_output_whole(10), "not recorded");
         sess.wal.as_ref().unwrap().flush_barrier().unwrap();
         sess.begin_whole_wal_batch();
-        feed(sess, &[b'c'; 50]);
+        feed_recording(sess, &[b'c'; 50]);
         assert!(sess.flush_wal_output_whole(11), "within the cap it is recorded");
         let wal = sess.wal.take().unwrap();
         let _ = wal.seal();
