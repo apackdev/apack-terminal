@@ -120,6 +120,15 @@ means a requested line with no row does not exist, so a view never marks lines a
      See the [raw feed example](../../view/README.md).
 3. **Outbound & Stdin Caps:**
    - Non-conflatable outbound bytes per connection are capped at `MAX_CONTROL_QUEUE_BYTES = 16 MiB`.
+   - Exit snapshots use ordered event delivery. The first frame resets the view. Later frames
+     are deltas, each within 8 MiB and the aggregate link limit. The broker sequences them
+     before exit and never waits for an acknowledgment from a hidden view.
+   - For a multipart screen the queue charges each encoded header and holds row references
+     into one immutable session viewport, shared across attachments. The grid and per-row
+     limits bound that separate storage. Each pull materializes one wire frame. The last pull
+     or detach releases the reference. A connection can pin one such multipart viewport at a
+     time. A second distinct one before the first drains trips the slow-reader limit. Ordinary
+     single-frame snapshots are charged in full against the existing queue.
    - Per-session PTY stdin write backlog is capped at `MAX_PTY_WRITE_BYTES = 16 MiB`.
 
 ## Error Codes (`crates/apack-proto/src/types.rs::ErrorCode`)

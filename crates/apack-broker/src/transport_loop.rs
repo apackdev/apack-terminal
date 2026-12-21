@@ -1638,12 +1638,12 @@ impl ReactorState {
         self.execute_actions(actions, now);
     }
 
-    fn publish_final_frame(
+    fn publish_final_view(
         &mut self,
         conn: ConnId,
         stream_id: NonZeroStreamId,
         attachment_id: StreamAttachmentId,
-        mut frame: Box<FrameUpdate>,
+        view: &apack_core::session::FinalView,
         now: TimestampMs,
     ) {
         let Some(next_seq) = self.core.peek_next_frame_seq(conn, stream_id, attachment_id) else {
@@ -1653,14 +1653,10 @@ impl ReactorState {
         if let Some(c) = self.conns.get_mut(&conn) {
             c.queued_frame_streams.remove(&attachment_id);
         }
-        frame.full_sync = true;
-        frame.scroll_delta = 0;
-        frame.seq = next_seq;
-        let needed =
-            apack_core::broker::estimate_frame_encoded_bytes(&frame).min(apack_core::broker::MAX_WIRE_FRAME_BYTES);
+        let needed = view.queued_bytes(next_seq);
         let evicted = self.evict_buffered_stalled_frames(conn, needed);
         let mut actions = Vec::new();
-        self.core.publish_final_frame(conn, stream_id, attachment_id, frame, now, &mut actions);
+        self.core.publish_final_view(conn, stream_id, attachment_id, view, now, &mut actions);
         self.finish_evicted_stalled_frames(conn, &evicted);
         self.execute_actions(actions, now);
     }
@@ -1823,12 +1819,11 @@ impl ReactorState {
                 drop(permit);
                 self.maybe_finish_pending_fin(conn, now);
             }
-            ReactorEvent::PublishFrame { conn, stream_id, attachment_id, session, frame, final_frame } => {
-                if final_frame {
-                    self.publish_final_frame(conn, stream_id, attachment_id, frame, now);
-                } else {
-                    self.try_publish_or_stall_frame(conn, stream_id, attachment_id, session, frame, now);
-                }
+            ReactorEvent::PublishFrame { conn, stream_id, attachment_id, session, frame } => {
+                self.try_publish_or_stall_frame(conn, stream_id, attachment_id, session, frame, now);
+            }
+            ReactorEvent::FinalView { conn, stream_id, attachment_id, view } => {
+                self.publish_final_view(conn, stream_id, attachment_id, &view, now);
             }
             ReactorEvent::PublishRawOutput { session, bytes, credit } => {
                 let len = bytes.len();
@@ -3247,7 +3242,13 @@ mod reactor_unit_tests {
                 reason: FrameStallReason::Pacer,
             },
         );
-        state.publish_final_frame(conn_thrash, st_active, att_active, big_final, now);
+        state.publish_final_view(
+            conn_thrash,
+            st_active,
+            att_active,
+            &apack_core::session::FinalView::new(*big_final),
+            now,
+        );
         assert!(state.conns.contains_key(&conn_thrash), "publish_final_frame must not SlowReader-disconnect");
         match state.conns[&conn_thrash].stalled_frames.get(&att_thrash) {
             Some(StalledFrame::DeferredResync { needed_bytes, stalled_remaining, .. }) => {

@@ -104,9 +104,14 @@ to force Canvas 2D).
   default PNG decoder reads the declared size from IHDR and refuses one that could not fit before decoding.
 - **`RowStore` & `Viewport` (`view/src/row-store.ts`, `view/src/viewport.ts`):** Bounded line cache with
   demand-paged scrollback (`fetchRows`) and atomic epoch reset.
+- **Final screen** — On exit, the shard extracts the viewport once, including rows that a paused
+  view never received. The first part replaces the screen. Each later part adds its rows without
+  clearing earlier parts. All parts precede exit, even when frame credit is exhausted. The same
+  byte and hyperlink limits apply as during live updates. See [queue accounting](protocol.md).
 - **Incremental Search (`view/src/broker/client.ts`, `view/src/view-search.ts`):** Subscribes to broker-side
   `SearchMatches` / `SearchDelta` updates (coalesced at `150 ms` on the shard) while preserving the active needle
-  across screen epoch changes. The `SetSearch` reply reaches the view through the same ordered path as the
+  across screen epoch changes. Queries spanning hard breaks refresh the whole match set.
+  Exit flushes any pending changes to the watch. The `SetSearch` reply reaches the view through the same ordered path as the
   pushes, so a view applies the reply of its latest request and the pushes after it. It drops pushes that
   belong to the watch being replaced. A live view renews the watch after an epoch reset or remount to
   recover missed pushes. A closed session cannot renew a watch. The broker source retains its latest

@@ -935,6 +935,75 @@ mod image_source_shard_tests {
     }
 
     #[test]
+    fn exit_drains_every_dense_row_before_exited_even_without_a_free_slot() {
+        use apack_proto::types::{NonZeroStreamId, SubFlags};
+
+        let (mut runner, rrx) = make_test_runner();
+        let sid = SessionId::new(100).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        runner.handle_cmd(
+            ShardCmd::Attach {
+                session_id: sid,
+                conn: ConnId::new(1).unwrap(),
+                req_id: RequestId::from_raw(1),
+                stream_id: NonZeroStreamId::new(1).unwrap(),
+                attachment_id: StreamAttachmentId::new(77).unwrap(),
+                flags: SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap(),
+                initial_viewport: None,
+            },
+            None,
+        );
+        while rrx.try_recv().is_ok() {}
+
+        // One run per character pushes this legal grid past the frame cap. Keep the initial
+        // frame outstanding and change the grid behind it so no old rows can fill in the gaps.
+        let vt = runner.sessions.get_mut(&sid).unwrap().machine.vt_mut();
+        let mut events = Vec::new();
+        vt.resize(GridSize::new(1000, 1000).unwrap(), CellPx::default(), &mut events);
+        let line = "\x1b[31mX\x1b[32mX".repeat(499) + "\r\n";
+        for _ in 0..999 {
+            vt.feed(line.as_bytes(), &mut events);
+        }
+        vt.feed(b"FINAL", &mut events);
+        runner.finish_and_remove_session(sid, Some(0), None);
+
+        let mut lines = 0;
+        let mut exited = false;
+        for event in rrx.try_iter() {
+            match event {
+                ReactorEvent::FinalView { view, .. } => {
+                    assert!(!exited);
+                    assert_eq!(view.frames().len(), 2);
+                    for frame in view.frames() {
+                        assert_eq!(frame.full_sync, lines == 0);
+                        assert_eq!(frame.palette.is_some(), lines == 0);
+                        assert_eq!(frame.scroll_delta, 0);
+                        assert!(
+                            apack_core::broker::estimate_frame_encoded_bytes(frame)
+                                <= apack_core::broker::MAX_WIRE_FRAME_BYTES
+                        );
+                        for row in &frame.rows {
+                            assert_eq!(row.line, lines);
+                            if lines == 999 {
+                                assert_eq!(row.text, "FINAL");
+                            } else {
+                                assert_eq!(row.runs.len(), 998);
+                            }
+                            lines += 1;
+                        }
+                    }
+                }
+                ReactorEvent::PushEvent { msg: BrokerMsg::Exited { .. }, .. } => {
+                    assert_eq!(lines, 1000);
+                    exited = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(exited);
+    }
+
+    #[test]
     fn exit_flush_forces_full_sync_when_view_slot_inflight_while_live_respects_slot() {
         use apack_proto::types::{NonZeroStreamId, SubFlags};
 
@@ -959,8 +1028,8 @@ mod image_source_shard_tests {
         // Drain initial Attached + Frame(seq=1); `view_slot_free` is now EMPTY (simulating in-flight token).
         let mut init_frames = 0usize;
         while let Ok(ev) = rrx.try_recv() {
-            if let ReactorEvent::PublishFrame { final_frame, .. } = ev {
-                assert!(!final_frame, "initial attach frame must not be marked final_frame");
+            assert!(!matches!(ev, ReactorEvent::FinalView { .. }));
+            if let ReactorEvent::PublishFrame { .. } = ev {
                 init_frames += 1;
             }
         }
@@ -981,13 +1050,13 @@ mod image_source_shard_tests {
         );
         let forced_frames: Vec<_> = std::iter::from_fn(|| rrx.try_recv().ok())
             .filter_map(|e| match e {
-                ReactorEvent::PublishFrame { frame, final_frame, .. } => Some((frame, final_frame)),
+                ReactorEvent::PublishFrame { frame, .. } => Some(frame),
+                ReactorEvent::FinalView { .. } => panic!("live full_sync sent as final"),
                 _ => None,
             })
             .collect();
         assert_eq!(forced_frames.len(), 1);
-        assert!(forced_frames[0].0.full_sync, "force_full_sync ViewSlotFree must emit full_sync=true");
-        assert!(!forced_frames[0].1, "live forced full_sync must not be marked final_frame");
+        assert!(forced_frames[0].full_sync, "force_full_sync ViewSlotFree must emit full_sync=true");
 
         // On exit, final dirty view MUST flush strictly BEFORE Exited as a self-contained full_sync=true final_frame!
         runner.ingest_pty_bytes(sid, b"\x1b[?2026hEXIT_FINAL\r\n");
@@ -996,8 +1065,8 @@ mod image_source_shard_tests {
         let frame_pos = events.iter().position(|e| {
             matches!(
                 e,
-                ReactorEvent::PublishFrame { frame, final_frame: true, .. }
-                    if frame.full_sync && frame.rows.iter().any(|r| r.text.contains("EXIT_FINAL"))
+                ReactorEvent::FinalView { view, .. }
+                    if view.frames()[0].full_sync && view.frames()[0].rows.iter().any(|r| r.text.contains("EXIT_FINAL"))
             )
         });
         let exit_pos =
@@ -1034,8 +1103,8 @@ mod image_source_shard_tests {
         assert!(
             events2.iter().any(|e| matches!(
                 e,
-                ReactorEvent::PublishFrame { frame, final_frame: true, .. }
-                    if frame.full_sync && frame.rows.iter().any(|r| r.text.contains("FREE_SLOT_FINAL"))
+                ReactorEvent::FinalView { view, .. }
+                    if view.frames()[0].full_sync && view.frames()[0].rows.iter().any(|r| r.text.contains("FREE_SLOT_FINAL"))
             )),
             "final exit frame must force full_sync=true even when view_slot_free was free"
         );

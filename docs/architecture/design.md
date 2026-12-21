@@ -155,7 +155,10 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
   and runs it before timeout or process exit.
   A session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION = 4` search
   watches (one per stream); a `SetSearch` from another stream past that is refused with `ResourceLimit`.
-  A watch's counts are kept per line from deltas over the lines output changed. `libghostty-vt` reports
+  When output changes or history is evicted, a query containing a newline gets a full refresh
+  on the same timer. A fresh span can start on either side of a dirty range across a hard break.
+  Process exit flushes pending searches before broadcasting `Exited`, so a closed view can keep
+  the final matches without another request. Single-line watches keep counts per line from deltas. `libghostty-vt` reports
   overlapping matches (`aa` three times in `aaaa`), so a line's matches never depend on where its logical
   line starts; for an engine whose matches do not overlap (`VtEngine::search_matches_overlap` is `false`,
   the default) the session also searches again the first logical line left after scrollback eviction and

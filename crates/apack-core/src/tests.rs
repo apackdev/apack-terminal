@@ -2378,6 +2378,130 @@ fn pr2_unauth_conn_does_not_pin_attached_unpin_survives_and_backpressure_flushes
 }
 
 #[test]
+fn final_view_larger_than_connection_queue_drains_in_order() {
+    use crate::broker::SessionLifetime;
+    let mut actions = Vec::new();
+    // Two views of a final screen larger than the entire connection queue.
+    let mut large = BrokerCore::new(AuthConfig::None);
+    handshake_ready(&mut large, conn(1), ts(10));
+    large.register_session(sid(1), SessionLifetime::LeaseBound, false, &mut actions);
+    let mut frame = sample_frame();
+    frame.size = GridSize::new(1000, 1000).unwrap();
+    frame.rows = (0..400)
+        .map(|line| apack_proto::types::PackedRow {
+            line,
+            flags: 0,
+            text: "x".repeat(50_000),
+            runs: Vec::new(),
+            styles: Vec::new(),
+            links: Vec::new(),
+            pieces: Vec::new(),
+        })
+        .collect();
+    let snapshot = crate::session::FinalView::new(*frame);
+    assert_eq!(snapshot.frames().len(), 3);
+    assert_eq!(snapshot.frames().iter().map(|part| part.rows.len()).sum::<usize>(), 400);
+    for stream in 1..=2 {
+        let stream_id = nz_stream(stream);
+        large.feed_bytes(
+            conn(1),
+            &encode_client(
+                StreamId::CONTROL,
+                stream,
+                &ClientMsg::Attach {
+                    session: sid(1),
+                    stream_id,
+                    flags: SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap(),
+                    initial_viewport: None,
+                    initial_output_credit: 0,
+                    initial_frame_credit: FrameCredit { max_frames: 0, max_bytes: 65_536 },
+                },
+            ),
+            ts(11),
+            &mut actions,
+        );
+        confirm_attach_stream(&mut large, conn(1), stream_id);
+        let att = large.stream_attachment(conn(1), stream_id).unwrap();
+        let before = large.connection_budget_used(conn(1)).unwrap();
+        let stale = crate::session::StreamAttachmentId::new(1000).unwrap();
+        large.publish_final_view(conn(1), stream_id, stale, &snapshot, ts(13), &mut actions);
+        assert_eq!(large.connection_budget_used(conn(1)), Some(before));
+        large.publish_final_view(conn(1), stream_id, att, &snapshot, ts(13), &mut actions);
+        assert_eq!(large.connection_budget_used(conn(1)), Some(before + snapshot.queued_bytes(1)));
+    }
+    large.unregister_session(sid(1), "ended", ts(15), &mut actions);
+    for s in 1..=2 {
+        for (i, part) in snapshot.frames().iter().enumerate() {
+            let got = large.pop_outbound(conn(1)).unwrap();
+            assert_eq!(got.stream_id, nz_stream(s).as_stream_id());
+            assert_eq!(got.encoded_bytes, crate::broker::estimate_encoded_bytes(&got.msg));
+            let BrokerMsg::Frame(frame) = got.msg else { panic!("premature close") };
+            assert_eq!(frame.seq, i as u64 + 1);
+            assert_eq!(frame.full_sync, i == 0);
+            assert!(frame.rows == part.rows);
+        }
+    }
+    for _ in 0..2 {
+        assert!(matches!(large.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::StreamClosed { .. }));
+    }
+    assert_eq!(large.connection_budget_used(conn(1)), Some(0));
+}
+
+#[test]
+fn final_view_headers_are_charged_through_detach_and_reuse() {
+    use crate::session::FinalView;
+    let mut frame = sample_frame();
+    frame.rows = (0..66)
+        .map(|line| apack_proto::types::PackedRow {
+            line,
+            flags: 0,
+            text: "tail".into(),
+            runs: Vec::new(),
+            styles: Vec::new(),
+            links: core::iter::once(String::new()).chain(core::iter::repeat_n(String::from("x"), 1023)).collect(),
+            pieces: Vec::new(),
+        })
+        .collect();
+    let other = FinalView::new((*frame).clone());
+    let view = FinalView::new(*frame);
+    assert_eq!(view.frames()[0].rows.len(), 64);
+    assert_eq!(view.frames()[1].rows.len(), 2);
+    let stream = nz_stream(1).as_stream_id();
+    let mut q = OutboundQueue::new();
+    let mut budget = MemoryBudget::new(64_000);
+    let expected = view.queued_bytes(127);
+    for i in 0..2 {
+        q.push_view_part(stream, &view, i, 127 + i as u64, &mut budget).unwrap();
+    }
+    assert_eq!(budget.used_bytes(), expected);
+    assert_eq!(q.ordered_bytes(), expected);
+    assert!(expected < 256);
+    assert!(q.push_view_part(stream, &other, 0, 129, &mut budget).is_err());
+    let first = q.pop_next(&mut budget).unwrap();
+    assert_eq!(first.encoded_bytes, crate::broker::estimate_encoded_bytes(&first.msg));
+    assert!(matches!(first.msg, BrokerMsg::Frame(f) if f.seq == 127 && f.full_sync));
+    q.remove_stream(stream, &mut budget);
+    assert_eq!(budget.used_bytes(), 0);
+    q.push_view_part(stream, &other, 1, 128, &mut budget).unwrap();
+    let last = q.pop_next(&mut budget).unwrap();
+    assert_eq!(last.encoded_bytes, crate::broker::estimate_encoded_bytes(&last.msg));
+    assert!(matches!(last.msg, BrokerMsg::Frame(f) if f.seq == 128 && !f.full_sync && f.rows.len() == 2));
+    assert_eq!(budget.used_bytes(), 0);
+    assert_eq!(q.ordered_bytes(), 0);
+    q.push_view_part(stream, &view, 0, 129, &mut budget).unwrap();
+    q.remove_stream(stream, &mut budget);
+    assert_eq!(budget.used_bytes(), 0);
+
+    // The peer already closed the view. FIN drains ordered replies without
+    // expanding a final screen just to drop the resulting frames.
+    q.push_view_part(stream, &view, 0, 130, &mut budget).unwrap();
+    q.discard_retiring_rows();
+    assert_eq!(alloc::sync::Arc::strong_count(&view.frames), 1);
+    assert!(matches!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::Frame(f) if f.rows.is_empty()));
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
 fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
     use crate::broker::{FrameStallReason, INSPECT_CLIENT_NAME, SessionLifetime, estimate_frame_approx_bytes};
 

@@ -4789,6 +4789,90 @@ fn audit_16_text_of_batched_chunk_invariance_and_ris_resets_title() {
     assert!(reset_pos < fresh_pos, "Reset must precede subsequent Title(\"fresh\"); got {ev:?}");
 }
 
+// Rebuild what a view sees from the initial reply and every patch before the stream ends.
+#[track_caller]
+fn check_search_watch(initial: &[u8], query: &str, edit: &[u8], exit: bool, before: usize, after: usize) {
+    use apack_core::lease::ConnId;
+    use apack_core::session::{SessionEffect, StreamAttachmentId};
+    use apack_core::time::WallMs;
+    use apack_proto::messages::ClientMsg;
+
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(16, 24))).unwrap();
+    vt.feed(initial, &mut Vec::new());
+    vt.take_dirty_viewport();
+    let mut session = SessionMachine::new(
+        SessionId::new(1).unwrap(),
+        vt,
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let key = (ConnId::new(1).unwrap(), NonZeroStreamId::new(1).unwrap());
+    let att = StreamAttachmentId::new(1).unwrap();
+    let mut effects = Vec::new();
+    let flags = SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap();
+    session.attach_stream(key, att, flags, None, &mut effects);
+    session.handle_stream_msg(
+        key,
+        att,
+        RequestId::from_raw(1),
+        ClientMsg::SetSearch { query: query.into(), case_sensitive: true },
+        &mut effects,
+    );
+    let Some(SessionEffect::Send { msg: BrokerMsg::SearchMatches { matches: mut shown, .. }, .. }) = effects.pop()
+    else {
+        panic!("missing initial search reply");
+    };
+    assert_eq!(shown.len(), before);
+    effects.clear();
+    let ts = TimestampMs::from_millis;
+    session.on_pty_output(edit, ts(1), WallMs::from_millis(1), &mut effects);
+    let deadline = ts(1 + apack_core::SEARCH_COALESCE_MS);
+    assert_eq!(session.next_deadline(), Some(deadline));
+    if exit {
+        session.on_process_exit(Some(0), None, Vec::new(), WallMs::from_millis(2), &mut effects);
+    } else {
+        session.poll_timers(deadline, &mut effects);
+    }
+    let mut ended = false;
+    for effect in effects {
+        if let SessionEffect::Send { msg, .. } = effect {
+            assert!(!ended, "message after exit: {msg:?}");
+            match msg {
+                BrokerMsg::SearchMatches { matches, .. } => shown = matches,
+                BrokerMsg::SearchDelta { from_line, to_line, added, .. } => {
+                    shown.retain(|m| m.end.line < from_line || m.start.line >= to_line);
+                    shown.extend(added);
+                }
+                BrokerMsg::Exited { .. } => ended = true,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(ended, exit);
+    let mut fresh = Vec::new();
+    let meta = session.vt().meta();
+    assert!(!session.vt().search_lines(meta.oldest_line(), meta.total_lines(), query, true, 100, &mut fresh));
+    assert_eq!(fresh.len(), after);
+    shown.sort_by_key(|m| (m.start.line, m.start.col));
+    assert_eq!(shown, fresh, "watch for {query:?} after {edit:?}");
+    assert_eq!(session.next_deadline(), None);
+}
+
+#[test]
+fn search_watch_includes_edits_just_before_exit() {
+    check_search_watch(b"", "FINAL", b"FINAL", true, 0, 1);
+    check_search_watch(b"FINAL", "FINAL", b"\rX", true, 1, 0);
+}
+
+#[test]
+fn search_watch_tracks_edits_on_either_side_of_a_hard_break() {
+    check_search_watch(b"A\r\n", "A\nB", b"B", false, 0, 1);
+    check_search_watch(b"X\r\nB\x1b[H", "A\nB", b"A", false, 0, 1);
+    check_search_watch(b"A\r\nB\r\nA\r\nB", "A\nB", b"\x1b[HX", false, 2, 1);
+    check_search_watch(b"A\r\n\r\n", "A\n\nB", b"B", true, 0, 1);
+}
+
 #[test]
 fn text_waits_match_the_formatted_screen_across_blank_rows_at_scan_boundaries() {
     use apack_core::lease::ConnId;

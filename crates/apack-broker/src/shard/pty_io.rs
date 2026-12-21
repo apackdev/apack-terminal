@@ -294,20 +294,22 @@ impl ShardRunner {
             }
             None => return,
         };
+        if force_final {
+            if !targets.is_empty() {
+                let view = self.sessions[&session_id].machine.final_view();
+                for ((conn, stream_id), attachment_id) in targets {
+                    self.emit(ReactorEvent::FinalView { conn, stream_id, attachment_id, view: view.clone() });
+                }
+            }
+            return;
+        }
         for (key, attachment_id) in targets {
             let mut emitted_frame: Option<Box<FrameUpdate>> = None;
             let published = match self.sessions.get_mut(&session_id) {
-                Some(sess) => {
-                    if force_final {
-                        // Force a self-contained `full_sync` when publishing a final exit frame so
-                        // replacing any unsent/stalled P1 frame never leaves an orphaned delta.
-                        sess.machine.mark_view_full_sync(key);
-                    }
-                    sess.machine.try_publish_view(key, |frame| {
-                        emitted_frame = Some(frame);
-                        true
-                    })
-                }
+                Some(sess) => sess.machine.try_publish_view(key, |frame| {
+                    emitted_frame = Some(frame);
+                    true
+                }),
                 None => return,
             };
             if published && let Some(frame) = emitted_frame {
@@ -320,7 +322,6 @@ impl ShardRunner {
                     attachment_id,
                     session: session_id,
                     frame,
-                    final_frame: force_final,
                 });
             }
         }

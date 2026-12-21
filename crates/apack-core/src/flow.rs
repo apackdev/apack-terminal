@@ -18,7 +18,7 @@ use apack_proto::BULK_CHUNK_BYTES;
 use apack_proto::messages::{BrokerMsg, FrameUpdate};
 use apack_proto::types::{FrameCredit, RequestId, StreamId};
 
-use crate::session::StreamAttachmentId;
+use crate::session::{FinalView, StreamAttachmentId};
 use crate::time::TimestampMs;
 use crate::{MAX_BDP_FRAME_BYTES, MAX_RAW_OUTPUT_CREDIT, MIN_BDP_FRAME_BYTES};
 
@@ -667,6 +667,15 @@ impl IndexedFifo {
     }
 }
 
+/// A retiring viewport is session data, shared by all viewers. Keep at most one
+/// multipart viewport pinned per connection. P2 holds just the charged frame headers
+/// until the transport pulls each part. Index by FIFO ticket, never a reusable stream ID.
+#[derive(Debug)]
+struct RetiringView {
+    view: FinalView,
+    parts: BTreeMap<u64, usize>,
+}
+
 /// Class C: 5-tier strict-priority + WFQ outbound queue enforcing a shared per-connection [`MemoryBudget`].
 ///
 /// Every per-stream question and removal costs time proportional to that stream's own entries (or to
@@ -680,6 +689,7 @@ pub struct OutboundQueue {
     p1_frame_order: VecDeque<StreamId>,
     p1_frames: BTreeMap<StreamId, QueuedMessage>,
     p2_events: IndexedFifo,
+    retiring: Option<RetiringView>,
     p3_bulk: WfqQueues,
     p4_raw: WfqQueues,
     /// Messages queued per stream across all tiers (a stream with none has no entry).
@@ -794,6 +804,36 @@ impl OutboundQueue {
         Ok(())
     }
 
+    /// Keep only the per-stream header in the ordered queue. On pull the rows come
+    /// from the shared immutable snapshot, even after the session has been removed.
+    pub(crate) fn push_view_part(
+        &mut self,
+        stream_id: StreamId,
+        view: &FinalView,
+        part: usize,
+        seq: u64,
+        budget: &mut MemoryBudget,
+    ) -> Result<(), QueueOverflow> {
+        let retiring = self.retiring.get_or_insert_with(|| RetiringView { view: view.clone(), parts: BTreeMap::new() });
+        if !alloc::sync::Arc::ptr_eq(&retiring.view.frames, &view.frames) {
+            return Err(QueueOverflow);
+        }
+        let header = Box::new(view.header(part, seq));
+        let bytes = crate::broker::estimate_frame_encoded_bytes(&header);
+        budget.reserve(bytes)?;
+        retiring.parts.insert(self.p2_events.next_seq, part);
+        self.p2_events.push(QueuedMessage {
+            stream_id,
+            attachment_id: None,
+            req_id: RequestId::PUSH,
+            msg: BrokerMsg::Frame(header),
+            encoded_bytes: bytes,
+        });
+        self.ordered_bytes += bytes;
+        self.count_added(stream_id);
+        Ok(())
+    }
+
     /// Enqueues a non-conflatable ordered message, returning [`QueueOverflow`] if `budget` would be exceeded.
     pub fn push_ordered(
         &mut self,
@@ -817,6 +857,11 @@ impl OutboundQueue {
         Ok(())
     }
 
+    /// Only for graceful close, where the caller drops every frame during drain.
+    pub(crate) fn discard_retiring_rows(&mut self) {
+        self.retiring = None;
+    }
+
     /// Pops the next message in strict priority order: `Control > Frame > Event > Bulk (WFQ) > RawOutput (WFQ)`.
     pub fn pop_next(&mut self, budget: &mut MemoryBudget) -> Option<QueuedMessage> {
         let item = self.pop_next_inner(budget)?;
@@ -837,9 +882,20 @@ impl OutboundQueue {
                 return Some(item);
             }
         }
-        if let Some(item) = self.p2_events.pop() {
+        if let Some((&ticket, _)) = self.p2_events.items.first_key_value() {
+            let mut item = self.p2_events.pop()?;
             self.ordered_bytes -= item.encoded_bytes;
             budget.release(item.encoded_bytes);
+            if let Some(retiring) = &mut self.retiring
+                && let Some(part) = retiring.parts.remove(&ticket)
+                && let BrokerMsg::Frame(frame) = &mut item.msg
+            {
+                frame.rows.clone_from(&retiring.view.frames()[part].rows);
+                item.encoded_bytes = retiring.view.wire_bytes(part, frame.seq);
+                if retiring.parts.is_empty() {
+                    self.retiring = None;
+                }
+            }
             return Some(item);
         }
         if let Some(item) = self.p3_bulk.pop() {
@@ -871,6 +927,16 @@ impl OutboundQueue {
     /// reach a stream later attached under the same id.
     pub fn remove_stream(&mut self, stream_id: StreamId, budget: &mut MemoryBudget) {
         self.remove_stream_frames(stream_id, budget);
+        if let Some(retiring) = &mut self.retiring
+            && let Some(tickets) = self.p2_events.by_stream.get(&stream_id)
+        {
+            for ticket in tickets {
+                retiring.parts.remove(ticket);
+            }
+            if retiring.parts.is_empty() {
+                self.retiring = None;
+            }
+        }
         let mut removed = 0usize;
         let mut freed = 0usize;
         for (n, bytes) in [

@@ -810,7 +810,8 @@ impl BrokerCore {
         let mut drained = Vec::new();
         if reason == CloseReason::ClientFin {
             // Preserve already-queued ordered replies (e.g. pipelined RPC + FIN_FRAME in one read),
-            // dropping conflatable view frames since the peer is closing.
+            // dropping all view frames since the peer is closing.
+            state.outbound.discard_retiring_rows();
             while let Some(msg) = state.outbound.pop_next(&mut state.budget) {
                 if !matches!(msg.msg, BrokerMsg::Frame(_)) {
                     drained.push(msg);
@@ -1073,6 +1074,43 @@ impl BrokerCore {
         Ok(())
     }
 
+    /// Publish the complete exit snapshot before Exited. A small snapshot fits the
+    /// ordinary event queue. For a multipart snapshot, only materialize rows on pull.
+    pub fn publish_final_view(
+        &mut self,
+        conn: ConnId,
+        stream_id: NonZeroStreamId,
+        attachment_id: StreamAttachmentId,
+        view: &crate::session::FinalView,
+        now: TimestampMs,
+        actions: &mut Vec<BrokerAction>,
+    ) {
+        if let [frame] = view.frames() {
+            self.publish_final_frame(conn, stream_id, attachment_id, Box::new(frame.clone()), now, actions);
+            return;
+        }
+        let Some(state) = self.conns.get_mut(&conn) else { return };
+        let Some(pacer) = state
+            .streams
+            .get_mut(&stream_id)
+            .filter(|stream| stream.attachment_id == attachment_id)
+            .and_then(|stream| stream.frame_pacer.as_mut())
+        else {
+            return;
+        };
+        state.outbound.remove_stream_frames(stream_id.as_stream_id(), &mut state.budget);
+        for part in 0..view.frames().len() {
+            let seq = pacer.peek_next_seq();
+            if state.outbound.push_view_part(stream_id.as_stream_id(), view, part, seq, &mut state.budget).is_err() {
+                self.close_connection(conn, CloseReason::SlowReader, now, actions);
+                return;
+            }
+            let bytes = view.wire_bytes(part, seq);
+            pacer.on_send(bytes as u32, now);
+        }
+        actions.push(BrokerAction::OutboundReady(conn));
+    }
+
     /// Publishes a non-droppable final exit `FrameUpdate` on the ordered `Event` (P2) lane so it
     /// is never discarded by pacer backpressure, `SessionEnded` P1 cleanup, or `Exited` ordering,
     /// draining strictly ahead of `Exited` and `StreamClosed`.
@@ -1085,6 +1123,7 @@ impl BrokerCore {
         now: TimestampMs,
         actions: &mut Vec<BrokerAction>,
     ) {
+        frame.full_sync = true;
         let overflowed = {
             let Some(state) = self.conns.get_mut(&conn) else {
                 return;
@@ -1100,7 +1139,6 @@ impl BrokerCore {
             };
             // Drop any stale conflatable P1 frame for this stream before enqueueing the ordered final snapshot.
             state.outbound.remove_stream_frames(stream_id.as_stream_id(), &mut state.budget);
-            frame.full_sync = true;
             frame.scroll_delta = 0;
             frame.seq = pacer.peek_next_seq();
             let encoded_bytes = degrade_frame_to_wire_cap(&mut frame);
@@ -2063,9 +2101,9 @@ pub fn estimate_frame_approx_bytes(frame: &FrameUpdate) -> usize {
     total
 }
 
-fn varint_extra_bytes(len: usize) -> usize {
+pub(crate) fn varint_extra_bytes(len: u64) -> usize {
     let mut w = Writer::new();
-    w.var_u64(len as u64);
+    w.var_u64(len);
     w.as_slice().len() - 1
 }
 
@@ -2094,7 +2132,7 @@ fn degrade_frame_to_wire_cap(frame: &mut FrameUpdate) -> usize {
         row.encode(&mut scratch);
         let row_len = scratch.as_slice().len();
         let next_total = base_bytes
-            .saturating_add(varint_extra_bytes(frame.rows.len() + 1))
+            .saturating_add(varint_extra_bytes(frame.rows.len() as u64 + 1))
             .saturating_add(used)
             .saturating_add(row_len);
         let next_links = used_links.saturating_add(row.links.len());

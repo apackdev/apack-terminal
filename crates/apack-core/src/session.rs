@@ -7,6 +7,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
@@ -30,6 +31,65 @@ use crate::{
     MAX_IMAGE_PLACEMENTS, MAX_PTY_WRITE_BYTES, MAX_SEARCH_WATCHES_PER_SESSION, MAX_WAITERS_PER_SESSION,
     SEARCH_COALESCE_MS, SYNC_HOLD_MAX_MS, truncate_utf8,
 };
+
+/// One immutable viewport shared across the retiring session's attachments. Each part
+/// fits a wire message and only the first part resets the active screen.
+#[derive(Clone, Debug)]
+pub struct FinalView {
+    pub(crate) frames: Arc<[FrameUpdate]>,
+    sizes: Arc<[usize]>,
+}
+
+impl FinalView {
+    /// Partition one viewport in row order using the same byte and hyperlink limits as live frames.
+    pub fn new(mut frame: FrameUpdate) -> Self {
+        frame.seq = 0;
+        frame.full_sync = true;
+        frame.scroll_delta = 0;
+        let mut rows = core::mem::take(&mut frame.rows).into_iter();
+        let mut frames = Vec::new();
+        // Even an empty final viewport needs one reset to erase the previous screen.
+        loop {
+            let n = frame_prefix_len(rows.as_mut_slice(), FRAME_ROWS_BYTES);
+            if n == rows.len() {
+                frame.rows = rows.collect();
+                frames.push(frame);
+                // All sequences are zero here, so each size includes a one-byte sequence.
+                let sizes = frames.iter().map(crate::broker::estimate_frame_encoded_bytes).collect();
+                return Self { frames: frames.into(), sizes };
+            }
+            assert_ne!(n, 0, "the first row must fit");
+            frames.push(FrameUpdate { rows: rows.by_ref().take(n).collect(), palette: frame.palette.take(), ..frame });
+            frame.full_sync = false;
+        }
+    }
+
+    pub(crate) fn header(&self, part: usize, seq: u64) -> FrameUpdate {
+        let src = &self.frames[part];
+        FrameUpdate { seq, rows: Vec::new(), palette: src.palette.clone(), ..*src }
+    }
+
+    /// Exact space for this attachment in the ordered queue, including assigned sequences.
+    pub fn queued_bytes(&self, seq: u64) -> usize {
+        if self.frames.len() == 1 {
+            return self.wire_bytes(0, seq);
+        }
+        self.frames
+            .iter()
+            .enumerate()
+            .map(|(i, _)| crate::broker::estimate_frame_encoded_bytes(&self.header(i, seq + i as u64)))
+            .sum()
+    }
+
+    pub(crate) fn wire_bytes(&self, part: usize, seq: u64) -> usize {
+        self.sizes[part] + crate::broker::varint_extra_bytes(seq)
+    }
+
+    /// Ordered parts of this snapshot.
+    pub fn frames(&self) -> &[FrameUpdate] {
+        &self.frames
+    }
+}
 
 /// Identifies one attached multiplexed stream across connections.
 pub type StreamKey = (ConnId, NonZeroStreamId);
@@ -1294,24 +1354,18 @@ impl<V: VtEngine> SessionMachine<V> {
                     watch.needs_full_refresh = true;
                     watch.dirty_range = None;
                     need_timer = true;
-                } else {
-                    if oldest_line > watch.last_oldest_line {
-                        if watch.was_truncated {
-                            watch.needs_full_refresh = true;
-                        }
-                        need_timer = true;
+                } else if oldest_line > watch.last_oldest_line || dirty_abs_range.is_some() {
+                    // A new match can cross a hard break in either direction. Expanding the
+                    // edited logical line and previously known matches would miss it.
+                    if watch.was_truncated || watch.query.contains('\n') {
+                        watch.needs_full_refresh = true;
+                    } else if let Some((from, to)) = dirty_abs_range {
+                        watch.dirty_range = Some(match watch.dirty_range {
+                            None => (from, to),
+                            Some((a, b)) => (a.min(from), b.max(to)),
+                        });
                     }
-                    if let Some((from, to)) = dirty_abs_range {
-                        if watch.was_truncated {
-                            watch.needs_full_refresh = true;
-                        } else {
-                            watch.dirty_range = Some(match watch.dirty_range {
-                                None => (from, to),
-                                Some((a, b)) => (a.min(from), b.max(to)),
-                            });
-                        }
-                        need_timer = true;
-                    }
+                    need_timer = true;
                 }
             }
             if need_timer && self.search_flush_timer.is_none() {
@@ -1419,6 +1473,11 @@ impl<V: VtEngine> SessionMachine<V> {
             // Flush any deferred Text waiter scan before resolving waiters as Exited.
             let meta = self.vt.meta();
             self.check_text_waiters(meta.oldest_line(), meta.total_lines(), effects);
+        }
+        if let Some(tid) = self.search_flush_timer.take() {
+            self.timers.cancel(tid);
+            // After Exited the view can no longer request the final matches.
+            self.flush_searches(effects);
         }
         self.sync_hold_started = None;
 
@@ -1945,23 +2004,11 @@ impl<V: VtEngine> SessionMachine<V> {
             if full_sync { (0..meta.size.rows.get()).collect() } else { sub.dirty_rows.iter().copied().collect() };
         let mut rows: Vec<PackedRow> = Vec::new();
         self.vt.extract_viewport_rows(&row_indices, &mut rows);
-        let deferred_rows =
-            budget_frame_rows(&mut rows, meta.first_active_line, apack_proto::MAX_FRAME_PAYLOAD.saturating_sub(16_384));
-        let palette = if palette_changed { Some(self.vt.palette_overrides()) } else { None };
-        let frame = Box::new(FrameUpdate {
-            seq: 0,
-            epoch: meta.epoch,
-            size: meta.size,
-            first_active_line: meta.first_active_line,
-            scrollback_lines: meta.scrollback_lines,
-            scroll_delta: if full_sync { 0 } else { sub.scroll_delta },
-            cursor: meta.cursor,
-            modes: meta.modes,
-            palette,
-            rows,
-            images_gen: meta.images_gen,
-            full_sync,
-        });
+        let deferred_rows = budget_frame_rows(&mut rows, meta.first_active_line, FRAME_ROWS_BYTES);
+        let mut frame = view_frame(meta, full_sync, sub.scroll_delta, rows);
+        if palette_changed {
+            frame.palette = Some(self.vt.palette_overrides());
+        }
 
         if !publish(frame) {
             return false;
@@ -1986,6 +2033,17 @@ impl<V: VtEngine> SessionMachine<V> {
         // A view actually flushed outside a sync hold -> reset anti-starvation clock for future holds.
         self.sync_hold_started = None;
         true
+    }
+
+    /// Extract the final screen once. No live credit or dirty-row retry survives session removal,
+    /// so the caller must deliver every part in order before exit. Only the first resets the view.
+    pub fn final_view(&self) -> FinalView {
+        let meta = self.vt.meta();
+        let mut rows = Vec::new();
+        self.vt.extract_viewport_rows(&(0..meta.size.rows.get()).collect::<Vec<_>>(), &mut rows);
+        let mut frame = view_frame(meta, true, 0, rows);
+        frame.palette = Some(self.vt.palette_overrides());
+        FinalView::new(*frame)
     }
 
     /// Returns all currently attached `SUB_VIEW` `(StreamKey, StreamAttachmentId)` pairs.
@@ -2705,7 +2763,27 @@ pub(crate) fn degrade_packed_row_to_budget(row: &mut PackedRow, max_row_bytes: u
     row.text.truncate(row.text.floor_char_boundary(keep));
 }
 
-pub(crate) fn budget_frame_rows(rows: &mut Vec<PackedRow>, first_active_line: u64, max_rows_bytes: usize) -> Vec<u16> {
+// Reserve room for the palette, frame metadata, and the sequence number assigned at send time.
+const FRAME_ROWS_BYTES: usize = apack_proto::MAX_FRAME_PAYLOAD.saturating_sub(16_384);
+
+fn view_frame(meta: VtSnapshotMeta, full_sync: bool, scroll_delta: i32, rows: Vec<PackedRow>) -> Box<FrameUpdate> {
+    Box::new(FrameUpdate {
+        seq: 0,
+        epoch: meta.epoch,
+        size: meta.size,
+        first_active_line: meta.first_active_line,
+        scrollback_lines: meta.scrollback_lines,
+        scroll_delta: if full_sync { 0 } else { scroll_delta },
+        cursor: meta.cursor,
+        modes: meta.modes,
+        palette: None,
+        rows,
+        images_gen: meta.images_gen,
+        full_sync,
+    })
+}
+
+fn frame_prefix_len(rows: &mut [PackedRow], max_rows_bytes: usize) -> usize {
     if let Some(first) = rows.first_mut() {
         degrade_packed_row_to_budget(first, max_rows_bytes.saturating_sub(32));
     }
@@ -2725,6 +2803,11 @@ pub(crate) fn budget_frame_rows(rows: &mut Vec<PackedRow>, first_active_line: u6
         used_links = used_links.saturating_add(row_links);
         keep_count += 1;
     }
+    keep_count
+}
+
+pub(crate) fn budget_frame_rows(rows: &mut Vec<PackedRow>, first_active_line: u64, max_rows_bytes: usize) -> Vec<u16> {
+    let keep_count = frame_prefix_len(rows, max_rows_bytes);
     let deferred: Vec<u16> = rows[keep_count..]
         .iter()
         .filter_map(|r| r.line.checked_sub(first_active_line).and_then(|d| u16::try_from(d).ok()))

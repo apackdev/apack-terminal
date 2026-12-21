@@ -202,9 +202,17 @@ pub enum ReactorEvent {
         session: SessionId,
         /// Frame payload.
         frame: Box<FrameUpdate>,
-        /// `true` for the final exit `full_sync` frame, which is delivered as a non-droppable
-        /// ordered `Event` strictly ahead of `Exited`/`StreamClosed`.
-        final_frame: bool,
+    },
+    /// Ordered exit snapshot. Its rows are shared across all attachment events.
+    FinalView {
+        /// Destination connection.
+        conn: ConnId,
+        /// Bound view stream.
+        stream_id: NonZeroStreamId,
+        /// Only the original attachment may receive the snapshot.
+        attachment_id: StreamAttachmentId,
+        /// One full sync followed by zero or more continuation frames.
+        view: apack_core::session::FinalView,
     },
     /// Publish raw PTY output bytes to all `SUB_RAW_OUTPUT` subscribers of `session`.
     PublishRawOutput {
