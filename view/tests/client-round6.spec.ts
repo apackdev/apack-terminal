@@ -32,7 +32,9 @@ describe('a subscriber that throws', () => {
   it('on an ended event it is replayed late does not throw out of subscribe()', async () => {
     const { pipe, client, errors } = await connected()
     // With raw output, `exited` is not the stream's last frame: the source keeps it for a late subscriber
-    const s = await client.attachSession(1, { flags: SubFlags.VIEW | SubFlags.EVENTS | SubFlags.RAW_OUTPUT })
+    const s = await client.attachSession(1, {
+      flags: SubFlags.VIEW | SubFlags.EVENTS | SubFlags.RAW_OUTPUT, onRawOutput: () => {},
+    })
     pipe.push(s.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 3, signal: null, survivors: [] })
     const later: string[] = []
     expect(() => s.subscribe(sink([], { onEvent: () => { throw new Error('late subscriber') } }))).not.toThrow()

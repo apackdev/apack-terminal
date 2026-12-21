@@ -113,6 +113,11 @@ means a requested line with no row does not exist, so a view never marks lines a
    - Clients grant byte credits via `OutputCredit { bytes }` (capped at `MAX_RAW_OUTPUT_CREDIT = 4 MiB`).
    - Overload is explicitly surfaced via `Throttled` / `OutputDropped` rather than silently discarding bytes
      or unbounded buffering.
+   - The TypeScript client requires an `onRawOutput` consumer at attach time, before a read can
+     deliver both the reply and output. It grants 64 KiB by default and returns the actual UTF-8 byte
+     length after each synchronous callback, including a throwing callback. Drop and throttle reports
+     consume no credit. The callback can still receive the last bytes after exit, until stream close.
+     See the [raw feed example](../../view/README.md).
 3. **Outbound & Stdin Caps:**
    - Non-conflatable outbound bytes per connection are capped at `MAX_CONTROL_QUEUE_BYTES = 16 MiB`.
    - Per-session PTY stdin write backlog is capped at `MAX_PTY_WRITE_BYTES = 16 MiB`.

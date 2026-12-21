@@ -467,7 +467,9 @@ describe('TerminalClient & BrokerSessionSource', () => {
 
     const client = await TerminalClient.connect(pipe.stream, { clientName: 'a'.repeat(256) })
     const viewOnly = await client.attachSession(1, { flags: SubFlags.VIEW | SubFlags.EVENTS })
-    const rawAlso = await client.attachSession(2, { flags: SubFlags.VIEW | SubFlags.EVENTS | SubFlags.RAW_OUTPUT })
+    const rawAlso = await client.attachSession(2, {
+      flags: SubFlags.VIEW | SubFlags.EVENTS | SubFlags.RAW_OUTPUT, onRawOutput: () => {},
+    })
     expect(viewOnly.initialStatuses).toHaveLength(1)
     expect(viewOnly.initialStatuses[0]?.app).toBe('codex')
     expect(rawAlso.initialStatuses).toHaveLength(0)
@@ -709,6 +711,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
     // 5. hasRawOutput: true with exited BEFORE subscribe() replays exited once and stays open for trailing streamClosed
     const rawLate = await client.attachSession(105, {
       flags: SubFlags.VIEW | SubFlags.EVENTS | SubFlags.RAW_OUTPUT,
+      onRawOutput: () => {},
     })
     pipe.pushBroker(rawLate.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     const rawLateEvents: string[] = []
@@ -1197,7 +1200,9 @@ describe('TerminalClient & BrokerSessionSource', () => {
     // H3: Re-entrant unsub1() + subscribe(sameSink) on unique subscription tokens:
     //     (a) calling stale unsub1() a second time does NOT kill u2,
     //     (b) with RAW_OUTPUT + buffered [F1, F2] + exited, endedEvent is delivered ONCE to u2 AFTER F2!
-    const h3 = await client.attachSession(303, { flags: SubFlags.VIEW | SubFlags.EVENTS | SubFlags.RAW_OUTPUT })
+    const h3 = await client.attachSession(303, {
+      flags: SubFlags.VIEW | SubFlags.EVENTS | SubFlags.RAW_OUTPUT, onRawOutput: () => {},
+    })
     pipe.pushBroker(h3.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'r1') })
     pipe.pushBroker(h3.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'r2') })
     pipe.pushBroker(h3.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 9, signal: null, survivors: [] })

@@ -3,6 +3,16 @@
 `@apackdev/terminal-view` (`view/`) is a zero-VT TypeScript terminal renderer driven exclusively by
 coalesced differential `FrameUpdate` messages from the broker's `libghostty-vt` core.
 
+## Attaching a view
+
+Initialize program status from `source.initialStatuses`, then subscribe. A transport read can
+contain both the attach reply and an event that already supersedes that status. Until the first
+subscriber arrives the source keeps at most 256 events totaling at most 8 MiB, interleaving them
+with retained frames by sequence. Overflow detaches that stream and reports `streamClosed`.
+The first subscription drains this buffer even if the process already exited. Callback exceptions
+go to `onCallbackError`. A nested subscriber joins the remaining delivery. Once the last reader
+unsubscribes, a remount can receive the terminal outcome without repeating old side effects.
+
 ## Single Authority & Unidirectional Data Flow
 
 ```text

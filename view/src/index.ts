@@ -50,6 +50,7 @@ export {
   type AttachOptions,
   type ByteStream,
   type ConnectOptions,
+  type RawOutputEvent,
 } from './broker/client.ts'
 export {
   BULK_CHUNK_BYTES,

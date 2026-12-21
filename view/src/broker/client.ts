@@ -11,7 +11,7 @@
  * - Pipelined `64 KiB` `GetImageBlob` chunk assembly (`window = 8` chunks in flight)
  */
 import { mergeSearchMatches } from '../search-results.ts'
-import { BULK_CHUNK_BYTES, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, WireError } from '../wire/codec.ts'
+import { BULK_CHUNK_BYTES, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, WireError, WireReader } from '../wire/codec.ts'
 import { MAX_HELLO_FRAME_PAYLOAD } from '../wire/constants.ts'
 import { computeClientProof, ctEq32, randomNonce32, sha256, verifyServerProof } from '../wire/auth.ts'
 import { FrameDecoder, encodeFin, type FrameHeader } from '../wire/frame.ts'
@@ -101,9 +101,19 @@ export interface ConnectOptions {
   readonly onCallbackError?: (error: unknown) => void
 }
 
+/** Ordered raw output and flow-control reports from one broker stream. */
+export type RawOutputEvent = Extract<BrokerMsg, { kind: 'output' | 'outputDropped' | 'throttled' }>
+
 export interface AttachOptions {
   readonly flags?: number
   readonly initialViewport?: ViewportHint | null
+  /**
+   * Required with RAW_OUTPUT. Runs synchronously, possibly before attachSession resolves and through
+   * the final output after exit. Copy or consume the text here. The client returns byte credit when
+   * this callback returns or throws, without waiting for asynchronous work.
+   */
+  readonly onRawOutput?: (event: RawOutputEvent) => void
+  /** Positive UTF-8 byte window for RAW_OUTPUT. Defaults to 64 KiB. The broker caps credit at 4 MiB. */
   readonly initialOutputCredit?: number
   readonly initialFrameCredit?: FrameCredit
   /**
@@ -127,14 +137,14 @@ interface PendingRpc {
 
 interface AttachedStream {
   readonly hasRawOutput: boolean
-  onMessage(msg: BrokerMsg): void
-  onClosed(reason: string): void
+  onMessage(msg: BrokerMsg, payloadBytes: number): void
+  onClosed(reason: string, drain: boolean): void
 }
 
 /** One broker frame waiting in a client's dispatch queue: decoded, or framed but undecodable. */
 type InboxItem =
   | { readonly kind: 'fin' }
-  | { readonly kind: 'msg'; readonly streamId: number; readonly reqId: number; readonly msg: BrokerMsg }
+  | { readonly kind: 'msg'; readonly streamId: number; readonly reqId: number; readonly msg: BrokerMsg; readonly payloadBytes: number }
   | { readonly kind: 'undecodable'; readonly streamId: number; readonly reqId: number; readonly error: Error }
 
 /** Dispatched entries a client's queue may hold before the consumed prefix is dropped. */
@@ -519,7 +529,10 @@ export class TerminalClient {
           decoded.push({ kind: 'undecodable', streamId, reqId, error: err instanceof Error ? err : new Error(String(err)) })
           continue
         }
-        decoded.push({ kind: 'msg', streamId, reqId, msg })
+        // Output is one length-prefixed string. Reuse its validated UTF-8 length for credit,
+        // avoiding another encode and allocation per PTY chunk.
+        const payloadBytes = msg.kind === 'output' ? new WireReader(f.payload).varU32() : f.payload.byteLength
+        decoded.push({ kind: 'msg', streamId, reqId, msg, payloadBytes })
       }
     } catch (err) {
       this.handleClosed(err instanceof Error ? err.message : String(err))
@@ -555,7 +568,7 @@ export class TerminalClient {
         }
         try {
           if (item.kind === 'undecodable') this.dispatchUndecodable(item.streamId, item.reqId, item.error)
-          else this.dispatchFrame(item.streamId, item.reqId, item.msg)
+          else this.dispatchFrame(item.streamId, item.reqId, item.msg, item.payloadBytes)
         } catch (err) {
           this.onCallbackError(err)
         }
@@ -569,7 +582,7 @@ export class TerminalClient {
     }
   }
 
-  private dispatchFrame(streamId: number, reqId: number, msg: BrokerMsg): void {
+  private dispatchFrame(streamId: number, reqId: number, msg: BrokerMsg, payloadBytes: number): void {
     if (reqId !== PUSH_REQ_ID) {
       const entry = this.pending.get(reqId)
       if (entry) {
@@ -604,7 +617,7 @@ export class TerminalClient {
           const reason = msg.signal ?? (msg.exitCode !== null ? `exited (${msg.exitCode})` : 'session ended')
           this.rejectPendingForStream(streamId, new DisconnectedError(reason))
         }
-        st.onMessage(msg)
+        st.onMessage(msg, payloadBytes)
       }
       return
     }
@@ -655,7 +668,7 @@ export class TerminalClient {
     if (!this.closed) {
       void this.request(CONTROL_STREAM_ID, { kind: 'detach', streamId }).catch(() => {})
     }
-    st.onMessage({ kind: 'streamClosed', reason })
+    st.onMessage({ kind: 'streamClosed', reason }, 0)
   }
 
   private rejectPendingForStream(streamId: number, err: Error): void {
@@ -671,7 +684,7 @@ export class TerminalClient {
    * Commits the close before anything that can throw, then always rejects every pending RPC and tells
    * every stream, whatever the transport's unsubscribe functions or a stream's callbacks do.
    */
-  private handleClosed(reason: string): void {
+  private handleClosed(reason: string, drain = true): void {
     if (this.closed) return
     this.closed = true
     this.inbox.length = 0
@@ -691,7 +704,7 @@ export class TerminalClient {
     for (const entry of pending) entry.reject(err)
     for (const st of streams) {
       try {
-        st.onClosed(reason)
+        st.onClosed(reason, drain)
       } catch (callbackErr) {
         this.onCallbackError(callbackErr)
       }
@@ -706,7 +719,8 @@ export class TerminalClient {
     } catch {
       // Transport may already be closed
     }
-    this.handleClosed('client closed')
+    // Explicit local cancellation stops delivery immediately. A remote close follows decoded events.
+    this.handleClosed('client closed', false)
     this.safeCloseStream()
   }
 
@@ -782,8 +796,20 @@ export class TerminalClient {
 
   /** Attaches a multiplexed stream to `session` and returns a v2 `BrokerSessionSource`. */
   async attachSession(session: number, options: AttachOptions = {}): Promise<BrokerSessionSource> {
-    const streamId = this.allocStreamId()
     const flags = options.flags ?? (SubFlags.VIEW | SubFlags.EVENTS)
+    const raw = (flags & SubFlags.RAW_OUTPUT) !== 0
+    const onRawOutput = options.onRawOutput
+    if (raw && typeof onRawOutput !== 'function') {
+      throw new WireError('InvalidValue', 'RAW_OUTPUT requires an onRawOutput callback')
+    }
+    if (!raw && onRawOutput !== undefined) {
+      throw new WireError('InvalidValue', 'onRawOutput requires RAW_OUTPUT')
+    }
+    const initialOutputCredit = options.initialOutputCredit ?? (raw ? BULK_CHUNK_BYTES : 0)
+    if (raw && initialOutputCredit === 0) {
+      throw new WireError('InvalidValue', 'RAW_OUTPUT requires positive initialOutputCredit')
+    }
+    const streamId = this.allocStreamId()
     const configuredFrames = options.maxInFlightFrames ?? options.initialFrameCredit?.maxFrames
     const rawMaxFrames = configuredFrames ?? DEFAULT_MAX_FRAMES
     const maxFrames = Number.isFinite(rawMaxFrames)
@@ -805,7 +831,7 @@ export class TerminalClient {
       this.onCallbackError,
       configuredFrames === undefined,
     )
-    this.streams.set(streamId, source.handler((flags & SubFlags.RAW_OUTPUT) !== 0))
+    this.streams.set(streamId, source.handler(onRawOutput))
 
     try {
       const reply = await this.request(CONTROL_STREAM_ID, {
@@ -814,7 +840,7 @@ export class TerminalClient {
         streamId,
         flags,
         initialViewport: options.initialViewport ?? null,
-        initialOutputCredit: options.initialOutputCredit ?? 0,
+        initialOutputCredit,
         initialFrameCredit,
       })
       if (reply.kind !== 'attached') throw new WireError('InvalidTag', `expected attached, got ${reply.kind}`)
@@ -837,6 +863,7 @@ export class TerminalClient {
 }
 
 const MAX_BUFFERED_FRAMES = 8
+const MAX_INITIAL_EVENTS = 256
 
 /**
  * Losslessly coalesces two `FrameUpdate`s into one bounded active-screen frame so unsubscribed
@@ -892,8 +919,15 @@ interface Subscription {
   pendingEnded: SessionEvent | null
 }
 
+interface InitialHandoff {
+  readonly events: Array<{ readonly afterSeq: number; readonly event: SessionEvent }>
+  payloadBytes: number
+  closeAfterExit: SessionEvent | null
+}
+
 type QueuedDelivery =
   | { readonly kind: 'frame'; readonly frame: FrameUpdate }
+  | { readonly kind: 'raw'; readonly event: RawOutputEvent; readonly bytes: number; readonly consume: (event: RawOutputEvent) => void }
   | { readonly kind: 'searchMatches'; readonly snapshot: SearchSnapshot; readonly isReply: boolean }
   | { readonly kind: 'searchDelta'; readonly patch: SearchPatch }
   | { readonly kind: 'commandsSnapshot'; readonly commands: readonly CommandRecord[] }
@@ -908,6 +942,10 @@ type QueuedDelivery =
 export class BrokerSessionSource implements TerminalSource {
   private readonly subs = new Set<Subscription>()
   private readonly bufferedFrames: FrameUpdate[] = []
+  private replayReaders?: Set<{ sink: SourceSink }>
+  // Attach and the first pushes can share a read. Hold side effects only until the first subscriber.
+  // Frame sequence numbers keep them in order even when newer frames supersede buffered frames.
+  private handoff: InitialHandoff | null = { events: [], payloadBytes: 0, closeAfterExit: null }
   private readonly liveQueue: QueuedDelivery[] = []
   private draining = false
   private lastSeq = 0
@@ -1025,15 +1063,46 @@ export class BrokerSessionSource implements TerminalSource {
     }
     const event: SessionEvent = { kind: 'streamClosed', reason }
     if (this.endedEvent === null) this.endedEvent = event
+    else if (this.handoff && this.endedEvent.kind === 'exited') this.handoff.closeAfterExit = event
     this.fanOutTerminalEvent(event)
   }
 
-  handler(hasRawOutput: boolean): AttachedStream {
+  handler(onRawOutput?: AttachOptions['onRawOutput']): AttachedStream {
     return {
-      hasRawOutput,
-      onMessage: (msg) => this.handleStreamMessage(msg, hasRawOutput),
-      onClosed: (reason) => this.markClosed(reason),
+      hasRawOutput: onRawOutput !== undefined,
+      onMessage: (msg, bytes) => this.handleStreamMessage(msg, bytes, onRawOutput),
+      onClosed: (reason, drain) => this.markClosed(reason, drain),
     }
+  }
+
+  private deliverRaw(event: RawOutputEvent, bytes: number, consume: (event: RawOutputEvent) => void): void {
+    // Credit is measured in UTF-8 bytes, including a scalar that crossed the previous credit boundary.
+    try {
+      consume(event)
+    } catch (err) {
+      this.onCallbackError(err)
+    } finally {
+      // The broker flushes any remaining text without charging credit once the session has exited.
+      if (bytes > 0 && !this.disposed && this.endedEvent === null) {
+        this.client.sendPush(this.streamId, { kind: 'outputCredit', bytes })
+      }
+    }
+  }
+
+  private nextBuffered(): Extract<QueuedDelivery, { kind: 'frame' | 'event' }> | undefined {
+    const events = this.handoff?.events
+    const first = events?.[0]
+    const frame = this.bufferedFrames[0]
+    if (first && (!frame || first.afterSeq < frame.seq)) {
+      events.shift()
+      return { kind: 'event', event: first.event }
+    }
+    if (frame) {
+      this.bufferedFrames.shift()
+      return { kind: 'frame', frame }
+    }
+    this.handoff = null
+    return undefined
   }
 
   private pushBufferedFrame(frame: FrameUpdate): void {
@@ -1064,12 +1133,15 @@ export class BrokerSessionSource implements TerminalSource {
     this.draining = true
     try {
       while (!this.disposed) {
-        if (this.subs.size > 0 && this.bufferedFrames.length > 0) {
-          const frame = this.bufferedFrames.shift()!
-          this.forEachActiveSub((sub) => this.deliverFrame(sub, frame))
-          continue
-        }
         if (this.subs.size > 0) {
+          const buffered = this.nextBuffered()
+          if (buffered) {
+            this.forEachActiveSub((sub) => {
+              if (buffered.kind === 'frame') this.deliverFrame(sub, buffered.frame)
+              else sub.sink.onEvent?.(buffered.event)
+            })
+            continue
+          }
           let deliveredPendingEnded = false
           for (const sub of [...this.subs]) {
             if (this.disposed || !sub.active || sub.pendingEnded === null) continue
@@ -1088,6 +1160,9 @@ export class BrokerSessionSource implements TerminalSource {
         if (this.liveQueue.length === 0) break
         const item = this.liveQueue.shift()!
         switch (item.kind) {
+          case 'raw':
+            this.deliverRaw(item.event, item.bytes, item.consume)
+            break
           case 'frame':
             if (this.subs.size > 0) {
               this.forEachActiveSub((sub) => this.deliverFrame(sub, item.frame))
@@ -1163,9 +1238,18 @@ export class BrokerSessionSource implements TerminalSource {
     this.ackFrame(this.lastSeq)
   }
 
-  private handleStreamMessage(msg: BrokerMsg, hasRawOutput: boolean): void {
+  private handleStreamMessage(msg: BrokerMsg, payloadBytes: number, onRawOutput?: AttachOptions['onRawOutput']): void {
     if (this.disposed) return
     switch (msg.kind) {
+      case 'output':
+      case 'outputDropped':
+      case 'throttled':
+        if (onRawOutput) {
+          const bytes = msg.kind === 'output' ? payloadBytes : 0
+          if (this.draining) this.liveQueue.push({ kind: 'raw', event: msg, bytes, consume: onRawOutput })
+          else this.deliverRaw(msg, bytes, onRawOutput)
+        }
+        break
       case 'frame': {
         const now = this.nowMs()
         if (this.lastFrameAtMs !== null) {
@@ -1216,8 +1300,17 @@ export class BrokerSessionSource implements TerminalSource {
       case 'commandFinished':
       case 'cwdChanged':
         if (this.subs.size > 0 || this.draining) {
-          this.liveQueue.push({ kind: 'event', event: msg as SessionEvent })
+          this.liveQueue.push({ kind: 'event', event: msg })
           if (!this.draining) this.drainBuffered()
+        } else if (this.handoff) {
+          const handoff = this.handoff
+          if (handoff.events.length >= MAX_INITIAL_EVENTS || handoff.payloadBytes + payloadBytes > MAX_FRAME_PAYLOAD) {
+            this.markClosed('initial event buffer limit exceeded')
+            this.client.detachStream(this.streamId)
+          } else {
+            handoff.payloadBytes += payloadBytes
+            handoff.events.push({ afterSeq: this.lastSeq, event: msg })
+          }
         }
         break
       case 'exited': {
@@ -1225,7 +1318,7 @@ export class BrokerSessionSource implements TerminalSource {
         // `streamClosed` follows): dispose locally while retaining any unconsumed final frame
         // and `endedEvent` for late `subscribe()` callers, without emitting a synthetic `streamClosed`.
         const event = msg as SessionEvent
-        const terminal = !hasRawOutput
+        const terminal = onRawOutput === undefined
         if (this.draining) {
           this.liveQueue.push({ kind: 'exited', event, terminal })
         } else if (this.subs.size === 0) {
@@ -1279,23 +1372,59 @@ export class BrokerSessionSource implements TerminalSource {
     if (!this.draining) this.drainBuffered()
   }
 
+  // A callback may subscribe another reader before the current delivery has finished. Let
+  // that reader join this drain without taking the remaining frames away from its siblings.
+  private replayClosed(sink: SourceSink, onSubscribed?: (unsubscribe: () => void) => void): () => void {
+    const readers = this.replayReaders ?? new Set<{ sink: SourceSink }>()
+    const reader = { sink }
+    const unsubscribe = () => {
+      if (readers.delete(reader) && readers.size === 0) this.handoff = null
+    }
+    readers.add(reader)
+    const nested = this.replayReaders !== undefined
+    this.replayReaders = readers
+    const deliver = (fn: (s: SourceSink) => void) => {
+      for (const item of [...readers]) {
+        if (!readers.has(item)) continue
+        try {
+          fn(item.sink)
+        } catch (err) {
+          this.onCallbackError(err)
+        }
+      }
+    }
+    try {
+      onSubscribed?.(unsubscribe)
+      if (nested) return unsubscribe
+      const close = this.handoff?.closeAfterExit
+      while (readers.size > 0) {
+        const item = this.nextBuffered()
+        if (!item) break
+        deliver((s) => item.kind === 'frame' ? s.onFrame(item.frame) : s.onEvent?.(item.event))
+      }
+      // Subscriptions from an end callback get their own terminal notification.
+      this.replayReaders = undefined
+      const ended = this.endedEvent
+      if (ended) deliver((s) => s.onEvent?.(ended))
+      if (close) deliver((s) => s.onEvent?.(close))
+      return unsubscribe
+    } catch (err) {
+      unsubscribe()
+      throw err
+    } finally {
+      if (!nested) {
+        readers.clear()
+        this.replayReaders = undefined
+      }
+    }
+  }
+
   subscribe(
     sink: SourceSink,
     options?: { readonly manualAck?: boolean; readonly onSubscribed?: (unsubscribe: () => void) => void },
   ): () => void {
     const pendingEnded = this.endedEvent
-    if (this.disposed) {
-      let active = true
-      const unsubDisposed = () => {
-        active = false
-      }
-      options?.onSubscribed?.(unsubDisposed)
-      while (active && this.bufferedFrames.length > 0) {
-        sink.onFrame(this.bufferedFrames.shift()!)
-      }
-      if (pendingEnded !== null && active) sink.onEvent?.(pendingEnded)
-      return unsubDisposed
-    }
+    if (this.disposed) return this.replayClosed(sink, options?.onSubscribed)
     const sub: Subscription = {
       sink,
       manualAck: Boolean(options?.manualAck),
@@ -1308,6 +1437,7 @@ export class BrokerSessionSource implements TerminalSource {
       sub.active = false
       sub.pendingEnded = null
       this.subs.delete(sub)
+      if (this.subs.size === 0) this.handoff = null
       this.reconcileFrameCredit()
     }
     this.subs.add(sub)
@@ -1658,6 +1788,7 @@ export class BrokerSessionSource implements TerminalSource {
   }
 
   dispose(): void {
+    this.handoff = null
     this.bufferedFrames.length = 0
     this.liveQueue.length = 0
     if (this.endedEvent === null) {

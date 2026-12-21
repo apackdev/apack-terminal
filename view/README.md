@@ -20,6 +20,33 @@ const view = new TerminalView(source, {
 view.mount(element)
 ```
 
+For an event consumer, seed program status from `source.initialStatuses` and then call
+`source.subscribe(sink)`. The first subscriber receives events that arrived with the attach reply
+in order with buffered frames, including updates that clear an initial status. The client holds up
+to 256 events and 8 MiB of event payloads before the first subscription. Exceeding either limit
+detaches that stream and reports `streamClosed`. Unsubscribing ends this initial delivery. A later
+subscription can still receive the terminal outcome, but earlier side effects will not repeat.
+
+For a raw feed, supply a synchronous callback when attaching. It may run before the promise resolves.
+
+```ts
+import { SubFlags } from '@apackdev/terminal-view'
+
+const raw = await client.attachSession(sessionId, {
+  flags: SubFlags.RAW_OUTPUT | SubFlags.BACKPRESSURE_PTY,
+  onRawOutput(event) {
+    if (event.kind === 'output') consume(event.text)
+    else if (event.kind === 'outputDropped') reportDropped(event.bytes)
+    else reportThrottle(event.waitedUs)
+  },
+})
+```
+
+`initialOutputCredit` defaults to 64 KiB and must be positive for raw output. The client returns the
+UTF-8 byte count of each live output chunk when the callback returns or throws. It reports synchronous
+exceptions through `onCallbackError` and does not await promises. A raw stream can deliver final text
+after `exited` until `streamClosed`. Call `raw.dispose()` to detach early.
+
 From this directory, on Node 24.12 or later:
 
 ```sh
