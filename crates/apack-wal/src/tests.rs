@@ -870,10 +870,15 @@ fn worker_flush_reports_an_unwritten_gap_until_rollover() {
     assert_eq!(hint, RolloverHint::NeedKeyframe);
     writer.seal_active_capped(full).unwrap();
 
-    let handle = WalWorker::spawn(writer);
+    let (wake, wakes) = std::sync::mpsc::channel();
+    let handle = WalWorker::spawn_with_rollover_wake(writer, move || wake.send(()).unwrap());
     assert!(handle.flush_barrier().is_err());
+    assert!(handle.flush_barrier().is_err());
+    assert_eq!(wakes.try_iter().count(), 1, "one wake for one outstanding request");
     assert!(!handle.is_failed());
     assert!(handle.take_rollover_needed());
+    assert!(handle.flush_barrier().is_err());
+    assert_eq!(wakes.try_iter().count(), 1, "a consumed request can wake the owner again");
     assert!(handle.start_segment(120, keyframe));
     handle.shutdown().unwrap();
     let latest = WalReader::open(&dir, &registry).unwrap().latest_segment_records().unwrap().unwrap();
