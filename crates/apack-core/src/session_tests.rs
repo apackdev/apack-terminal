@@ -4036,11 +4036,24 @@ fn audit_m6_text_waits_are_checked_over_the_changed_lines_once() {
 }
 
 #[test]
-fn only_partial_scans_with_an_unresolved_trailing_newline_need_a_second_pass() {
-    for (rows, needle, rescan) in
-        [(24, "absent", false), (24, "absent\nsecond", false), (24, "absent\n", true), (4, "absent\n", false)]
-    {
+fn text_wait_rescans_only_when_omitted_rows_can_affect_whitespace() {
+    for (rows, wrap, needle, rescan) in [
+        (24, None, "absent", false),
+        (24, None, "absent ", false),
+        (24, None, "absent\nsecond", false),
+        (24, None, "absent\n", true),
+        (4, None, "absent\n", false),
+        (24, Some((2, 18)), "absent", false),
+        (24, Some((2, 18)), "absent ", true),
+        (24, Some((2, 18)), "absent\nsecond", true),
+        // A short wrap followed by two hard breaks cannot hide a one-break needle.
+        (24, Some((2, 4)), "absent\nsecond", false),
+        (24, Some((2, 5)), "absent\nsecond", true),
+    ] {
         let mut vt = StubVt::new(40, rows);
+        vt.wrapped_logical = wrap;
+        // Exercise the formatted fallback even for a lone single-line waiter.
+        vt.search_override = Some((Vec::new(), true));
         vt.use_row_text_of = true;
         vt.dirty.full_dirty = false;
         let mut session =
@@ -4059,7 +4072,7 @@ fn only_partial_scans_with_an_unresolved_trailing_newline_need_a_second_pass() {
         session.poll_timers(ts(1 + SEARCH_COALESCE_MS), &mut effects);
         let spans = session.vt().text_of_spans.borrow();
         let expected = if rescan { vec![(0, u64::from(rows) - 1)] } else { vec![] };
-        assert_eq!(*spans, expected, "{rows} rows, {needle:?}");
+        assert_eq!(*spans, expected, "{rows} rows, {wrap:?}, {needle:?}");
         assert_eq!(session.next_deadline(), Some(ts(1000)));
     }
 }

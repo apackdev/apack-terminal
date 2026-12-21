@@ -209,37 +209,42 @@ fn text_wait_rescan_is_shared_and_new_output_does_not_postpone_it() {
     use apack_core::SEARCH_COALESCE_MS;
     use apack_core::time::WallMs;
 
-    let mut vt = MockVt::new(GridSize::new(40, 24).unwrap(), 64);
-    vt.take_dirty_viewport();
-    let mut session = SessionMachine::new(
-        SessionId::new(1).unwrap(),
-        vt,
-        ResizePolicy::LatestActive,
-        MarksMode::Claimed,
-        CellPx::default(),
-    );
-    let mut effects = Vec::new();
-    let ts = TimestampMs::from_millis;
-    for (id, text) in [(1, "plain"), (2, "first\n"), (3, "second\n")] {
-        session.register_wait(
-            ConnId::new(u64::from(id)).unwrap(),
-            RequestId::from_raw(id),
-            WaitCondition::Text(text.into()),
-            1_000,
-            ts(0),
-            &mut effects,
+    for (prefix, first, second) in
+        [(b"".as_slice(), "first\n", "second\n"), ([b'x'; 400].as_slice(), "first ", "second\nline")]
+    {
+        let mut vt = MockVt::new(GridSize::new(40, 24).unwrap(), 64);
+        vt.feed(prefix, &mut Vec::new());
+        vt.take_dirty_viewport();
+        let mut session = SessionMachine::new(
+            SessionId::new(1).unwrap(),
+            vt,
+            ResizePolicy::LatestActive,
+            MarksMode::Claimed,
+            CellPx::default(),
         );
+        let mut effects = Vec::new();
+        let ts = TimestampMs::from_millis;
+        for (id, text) in [(1, "plain"), (2, first), (3, second)] {
+            session.register_wait(
+                ConnId::new(u64::from(id)).unwrap(),
+                RequestId::from_raw(id),
+                WaitCondition::Text(text.into()),
+                1_000,
+                ts(0),
+                &mut effects,
+            );
+        }
+        for now in [1, 10, 20] {
+            session.on_pty_output(b"x", ts(now), WallMs::from_millis(now), &mut effects);
+            assert_eq!(session.next_deadline(), Some(ts(1 + SEARCH_COALESCE_MS)));
+        }
+        session.poll_timers(ts(1 + SEARCH_COALESCE_MS), &mut effects);
+        assert_eq!(session.next_deadline(), Some(ts(1_000)));
+        session.cancel_waiters_for_conn(ConnId::new(2).unwrap());
+        session.cancel_waiters_for_conn(ConnId::new(3).unwrap());
+        session.on_pty_output(b"z", ts(201), WallMs::from_millis(201), &mut effects);
+        assert_eq!(session.next_deadline(), Some(ts(1_000)));
     }
-    for now in [1, 10, 20] {
-        session.on_pty_output(b"x", ts(now), WallMs::from_millis(now), &mut effects);
-        assert_eq!(session.next_deadline(), Some(ts(1 + SEARCH_COALESCE_MS)));
-    }
-    session.poll_timers(ts(1 + SEARCH_COALESCE_MS), &mut effects);
-    assert_eq!(session.next_deadline(), Some(ts(1_000)));
-    session.cancel_waiters_for_conn(ConnId::new(2).unwrap());
-    session.cancel_waiters_for_conn(ConnId::new(3).unwrap());
-    session.on_pty_output(b"z", ts(201), WallMs::from_millis(201), &mut effects);
-    assert_eq!(session.next_deadline(), Some(ts(1_000)));
 }
 
 #[test]

@@ -1341,22 +1341,23 @@ impl<V: VtEngine> SessionMachine<V> {
                     self.check_text_waiters(oldest_line, total_lines, true, effects);
                 }
             } else if let Some((from, to)) = dirty_abs_range {
-                let (scan_from, scan_to) = if max_needle_newlines > 0 {
-                    // A multi-line needle can span soft-wrapped rows on BOTH sides of its hard
-                    // newlines, so expand directly by `wrap_margin + max_needle_newlines` rows.
-                    (
-                        from.saturating_sub(total_margin).max(oldest_line),
-                        to.saturating_add(total_margin).min(total_lines),
-                    )
-                } else {
-                    let (exp_from, exp_to) = self.expand_to_logical_lines(from, to, oldest_line, total_lines);
-                    (exp_from.max(from.saturating_sub(wrap_margin)), exp_to.min(to.saturating_add(wrap_margin)))
-                };
-                self.check_text_waiters(scan_from, scan_to, false, effects);
-                // A formatted selection trims trailing blank lines. A distant nonblank
-                // row can make a newline visible, even if only that distant row changed.
-                if (scan_from, scan_to) != (oldest_line, total_lines)
-                    && self.waiters.iter().any(|w| matches!(&w.condition, WaitCondition::Text(n) if n.ends_with('\n')))
+                let single_line = max_needle_newlines == 0;
+                let (before, left_breaks) = self.text_wait_margin((oldest_line..from).rev(), total_margin, single_line);
+                let (after, right_breaks) =
+                    self.text_wait_margin((to..total_lines).map(|r| r - 1), total_margin, single_line);
+                self.check_text_waiters(from - before, to + after, false, effects);
+                // A distant nonblank can reveal a trailing newline. Arbitrarily many wrapped
+                // spaces can disappear before a hard break, or become interior spaces when
+                // more text arrives. Only a needle spanning the intervening hard breaks can
+                // be affected by those spaces, even if the wraps are wholly inside a margin.
+                if let Some(breaks) = left_breaks.into_iter().chain(right_breaks).min()
+                    && self.waiters.iter().any(|w| match &w.condition {
+                        WaitCondition::Text(n) => {
+                            let newlines = if single_line { 0 } else { n.bytes().filter(|&b| b == b'\n').count() };
+                            n.ends_with('\n') || (newlines >= breaks && (newlines > 0 || n.ends_with(' ')))
+                        }
+                        _ => false,
+                    })
                 {
                     self.schedule_text_wait_flush(now);
                 }
@@ -2420,6 +2421,31 @@ impl<V: VtEngine> SessionMachine<V> {
         }
     }
 
+    /// Walk row boundaries outwards from a dirty range. Return the number of rows to
+    /// include and, if clipped, the hard breaks crossed to the first excluded row.
+    fn text_wait_margin(
+        &self,
+        boundaries: impl Iterator<Item = u64>,
+        limit: u64,
+        single_line: bool,
+    ) -> (u64, Option<usize>) {
+        let mut rows = 0;
+        let mut breaks = 0;
+        for line in boundaries {
+            if !self.vt.row_wraps(line) {
+                breaks += 1;
+                if single_line {
+                    return (rows, Some(breaks));
+                }
+            }
+            if rows == limit {
+                return (rows, Some(breaks));
+            }
+            rows += 1;
+        }
+        (rows, None)
+    }
+
     fn text_waiter_bounds(&self) -> Option<(usize, u64)> {
         let mut any = false;
         let mut max_bytes = 0usize;
@@ -2474,11 +2500,7 @@ impl<V: VtEngine> SessionMachine<V> {
             }
         }
         self.waiters = kept;
-        if self.text_waiter_bounds().is_none()
-            && let Some(tid) = self.text_wait_flush_timer.take()
-        {
-            self.timers.cancel(tid);
-        }
+        self.cancel_orphaned_text_wait_flush();
     }
 
     fn wake_waiters(&mut self, predicate: impl Fn(&WaitCondition) -> bool, effects: &mut Vec<SessionEffect>) {

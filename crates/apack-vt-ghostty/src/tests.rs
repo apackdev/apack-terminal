@@ -1745,6 +1745,9 @@ fn vt_ghostty_seams_placement_geometry_bounded_batch_ffi_guard_poison_and_sealed
     // batching must split before the wrapped line so `TRIM = false` never leaks onto `"FIRST   "`.
     let input = format!("FIRST   \r\n{wrapped_line}\r\nSECOND   ");
     w_vt.feed(input.as_bytes(), &mut ev);
+    assert!(!w_vt.row_wraps(0));
+    assert!(w_vt.row_wraps(4));
+    assert!(!w_vt.row_wraps(5));
     let meta = w_vt.meta();
     let full_span = CellSpan {
         start: CellPos { line: 0, col: 0 },
@@ -4876,5 +4879,99 @@ fn text_wait_ending_in_newline_checks_for_distant_content_after_a_dirty_row() {
             "first {first:?}, second {second:?}: {events:?}"
         );
         assert_eq!(session.next_deadline(), None);
+    }
+}
+
+// Compare a waiter observing the last write with one registered against the finished
+// screen. Its short deadline must flush any deferred scan before reporting a timeout.
+#[track_caller]
+fn check_text_wait(first: &str, last: &str, needle: &str, expected: bool) {
+    use apack_core::lease::ConnId;
+    use apack_core::session::SessionEffect;
+    use apack_core::time::WallMs;
+    use apack_proto::types::{WaitCondition, WaitOutcome};
+
+    // Leave space for both the original 24-row cases and the multi-batch runs.
+    let rows = 24.max(u16::try_from(first.len() / 16).unwrap() + 4);
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(16, rows))).unwrap();
+    vt.feed(first.as_bytes(), &mut Vec::new());
+    vt.take_dirty_viewport();
+    let mut session = SessionMachine::new(
+        SessionId::new(1).unwrap(),
+        vt,
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let mut events = Vec::new();
+    let ts = TimestampMs::from_millis;
+    let register = |session: &mut SessionMachine<_>, id, now, events: &mut Vec<_>| {
+        session.register_wait(
+            ConnId::new(1).unwrap(),
+            RequestId::from_raw(id),
+            WaitCondition::Text(needle.into()),
+            10,
+            ts(now),
+            events,
+        );
+    };
+    register(&mut session, 1, 0, &mut events);
+    assert!(events.is_empty(), "already matched {needle:?} before the final write");
+    session.on_pty_output(last.as_bytes(), ts(1), WallMs::from_millis(1), &mut events);
+    let span = CellSpan { start: CellPos { line: 0, col: 0 }, end: CellPos { line: u64::from(rows - 1), col: 15 } };
+    let text = session.vt().text_of(span, 4096);
+    assert_eq!(text.contains(needle), expected, "needle {needle:?} in {text:?}");
+    session.poll_timers(ts(10), &mut events);
+    assert_eq!(session.next_deadline(), None);
+    let mut control = Vec::new();
+    register(&mut session, 2, 10, &mut control);
+    assert_eq!(!control.is_empty(), expected, "registration for {needle:?} in {text:?}");
+    session.poll_timers(ts(20), &mut control);
+    events.extend(control);
+    let outcome = if expected { WaitOutcome::Met } else { WaitOutcome::Timeout };
+    for id in [1, 2] {
+        let answers: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome }, .. }
+                    if *req_id == RequestId::from_raw(id) =>
+                {
+                    Some(*outcome)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, [outcome], "request {id}, {needle:?} in {text:?}");
+    }
+    assert_eq!(session.next_deadline(), None);
+}
+
+#[test]
+fn text_wait_spans_trimmed_soft_wraps_on_either_side_of_a_dirty_row() {
+    // The short needle has a three-row margin. Include the exact cut, both sides of it,
+    // and a run longer than the 128-row scan batch.
+    for count in [0, 8, 32, 47, 48, 49, 64, 128, 256, 2080] {
+        let spaces = " ".repeat(count);
+        check_text_wait(&format!("A{spaces}\r\n"), "B", "A\nB", true);
+        check_text_wait(&format!("X{spaces}\r\nB\x1b[H"), "A", "A\nB", true);
+    }
+    // Neither edge is wrapped, but the middle blank line occupies the entire margin.
+    let spaces = " ".repeat(64);
+    check_text_wait(&format!("A\r\n{spaces}\r\n"), "B", "A\n\nB", true);
+    check_text_wait(&format!("X\r\n{spaces}\r\nB\x1b[H"), "A", "A\n\nB", true);
+}
+
+#[test]
+fn text_wait_only_matches_wrapped_spaces_with_following_content() {
+    for count in [32, 64, 128, 256, 2080] {
+        let spaces = " ".repeat(count);
+        let first = format!("X\r\nZ{spaces}\r\n\x1b[2;1H");
+        check_text_wait(&first, "A", "X\nA", true);
+        check_text_wait(&format!("Z\r\n{spaces}\r\n\x1b[H"), "X", "X\n", false);
+        for needle in ["A ", "X\nA "] {
+            check_text_wait(&first, "A", needle, false);
+            check_text_wait(&format!("X\r\nZ{spaces}B\x1b[2;1H"), "A", needle, true);
+            check_text_wait(&format!("X\r\nA{spaces}"), "B", needle, true);
+        }
     }
 }

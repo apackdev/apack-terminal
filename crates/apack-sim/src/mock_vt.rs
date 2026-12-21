@@ -440,6 +440,10 @@ impl VtEngine for MockVt {
         Some(CellSpan { start: CellPos { line: start, col: 0 }, end: CellPos { line: end, col: end_col } })
     }
 
+    fn row_wraps(&self, line: u64) -> bool {
+        self.line_wrapped(line)
+    }
+
     fn text_of(&self, span: CellSpan, max_bytes: usize) -> String {
         let meta = self.meta();
         let oldest = meta.oldest_line();

@@ -212,12 +212,19 @@ pub trait VtEngine {
     /// Resolves wrapped logical line boundaries containing `line`.
     fn line_at(&self, line: u64) -> Option<CellSpan>;
 
+    /// Whether this row soft-wraps onto the next. Engines with per-row flags should read
+    /// one flag so a bounded scan never walks an entire wrapped logical line.
+    fn row_wraps(&self, line: u64) -> bool {
+        self.line_at(line).is_some_and(|span| span.end.line > line)
+    }
+
     /// Extracts plain UTF-8 text across an inclusive cell span, stopping at `max_bytes`.
     fn text_of(&self, span: CellSpan, max_bytes: usize) -> String;
 
     /// Streams formatted rows in the half-open range from_line..to_line. Each chunk consists of a run of
     /// newlines, a run of spaces and the supplied text. Return false to stop. Engines that
     /// trim trailing blanks must carry those runs across batches until more text arrives.
+    /// A partial scan must withhold spaces whose visibility depends on later rows.
     /// The default is for engines whose selections preserve every hard line break.
     fn visit_text(
         &self,
@@ -231,7 +238,7 @@ pub trait VtEngine {
         let mut cur = from_line;
         let mut previous = None;
         while cur < to_line {
-            let newlines = usize::from(previous.is_some_and(|end| self.line_at(end).is_none_or(|l| l.end.line <= end)));
+            let newlines = usize::from(previous.is_some_and(|end| !self.row_wraps(end)));
             let mut count = chunk_lines.max(1).min(to_line - cur);
             loop {
                 let end = cur + (count - 1);

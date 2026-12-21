@@ -222,6 +222,10 @@ impl VtEngine for GhosttyEngine {
         (res == sys::Result::SUCCESS).then(|| self.selection_to_span(&sel)).flatten()
     }
 
+    fn row_wraps(&self, line: u64) -> bool {
+        self.screen_row_is_wrapped(line)
+    }
+
     fn text_of(&self, span: CellSpan, max_bytes: usize) -> String {
         self.text_of_batched(span, max_bytes, MAX_FORMAT_BATCH_ROWS)
     }
@@ -238,7 +242,7 @@ impl VtEngine for GhosttyEngine {
                 start: CellPos { line: from_line, col: 0 },
                 end: CellPos { line: last, col: self.size.cols.get().saturating_sub(1) },
             };
-            self.visit_formatted(span, chunk_lines, visit);
+            self.visit_formatted(span, chunk_lines, true, visit);
         }
     }
 
@@ -597,7 +601,7 @@ impl GhosttyEngine {
         if max_bytes == 0 {
             return out;
         }
-        self.visit_formatted(span, batch_lines, &mut |newlines, spaces, body| {
+        self.visit_formatted(span, batch_lines, false, &mut |newlines, spaces, body| {
             out.extend(std::iter::repeat_n('\n', newlines.min(max_bytes.saturating_sub(out.len()))));
             out.extend(std::iter::repeat_n(' ', spaces.min(max_bytes.saturating_sub(out.len()))));
             let take = body.floor_char_boundary(max_bytes.saturating_sub(out.len()));
@@ -607,9 +611,15 @@ impl GhosttyEngine {
         out
     }
 
-    // Selection and text waits share one formatter. A batch end is never a selection end:
-    // whitespace trimmed there would be lost if a later batch had visible text.
-    fn visit_formatted(&self, span: CellSpan, batch_lines: u64, visit: &mut dyn FnMut(usize, usize, &str) -> bool) {
+    // A selection ending mid-wrap keeps its last spaces. For a partial wait scan the
+    // same spaces may vanish at the next hard break, so wait for more visible text.
+    fn visit_formatted(
+        &self,
+        span: CellSpan,
+        batch_lines: u64,
+        wait_scan: bool,
+        visit: &mut dyn FnMut(usize, usize, &str) -> bool,
+    ) {
         let oldest = self.first_active_line.saturating_sub(self.scrollback_lines);
         let Some(last_valid) = self.first_active_line.saturating_add(u64::from(self.size.rows.get())).checked_sub(1)
         else {
@@ -622,6 +632,7 @@ impl GhosttyEngine {
         let end_line = clamped.end.line;
         let start_col = clamped.start.col;
         let end_col = clamped.end.col;
+        let text_end = if wait_scan { last_valid } else { end_line };
         let step = cols_aware_batch_rows(self.size.cols.get(), batch_lines);
         let max_col = self.size.cols.get().saturating_sub(1);
         let mut pending_newlines: usize = 0;
@@ -653,7 +664,7 @@ impl GhosttyEngine {
             }
             let wrapped = self.screen_row_is_wrapped(batch_end);
             let mid_wrap_cut = wrapped && sub.end.col == max_col;
-            let defer_trailing_spaces = mid_wrap_cut && batch_end < end_line;
+            let defer_trailing_spaces = mid_wrap_cut && batch_end < text_end;
             // Preserve interior trailing spaces when a batch cuts mid-way through a soft-wrapped logical line.
             let trim = !mid_wrap_cut;
             let chunk = self.format_span_raw(sub, trim);

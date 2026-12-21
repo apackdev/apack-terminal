@@ -140,11 +140,13 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
 
 - **Search and `Wait` cost:** `libghostty-vt` searches the whole terminal whatever rows are asked for, so
   the session normally checks `WaitCondition::Text` once over the changed rows with a bounded margin
-  for wraps and newlines. Ghostty streams the same formatted text used for selections. A batch boundary
-  preserves interior spaces and blank lines, while the end of the selection trims trailing blanks.
-  An epoch change or a pending needle ending in a newline can require a full scan. A distant nonblank
-  row can turn that trailing newline into an interior one. The session shares one deferred scan across
-  waiters, coalesces it for up to 150 ms and runs it before timeout or process exit.
+  for wraps and newlines. Ghostty preserves interior spaces and blank lines across batches. A partial
+  scan withholds spaces at a soft wrap until later text confirms they are interior. Even a short needle
+  can span many rows when Ghostty trims wrapped spaces before a hard break. The session counts hard
+  breaks in each margin to see which pending needles could still match beyond it. A trailing newline
+  can also become visible when a distant row gains text. These cases and epoch changes can require
+  a full scan. The session shares one deferred scan across waiters, coalesces it for up to 150 ms
+  and runs it before timeout or process exit.
   A session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION = 4` search
   watches (one per stream); a `SetSearch` from another stream past that is refused with `ResourceLimit`.
   A watch's counts are kept per line from deltas over the lines output changed. `libghostty-vt` reports
