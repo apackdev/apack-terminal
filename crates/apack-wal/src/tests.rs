@@ -781,6 +781,128 @@ fn non_ground_run_cap_emits_explicit_gap_marker_and_no_active_does_not_advance_c
 }
 
 #[test]
+fn seek_keeps_each_output_timestamp_even_when_the_worker_is_backlogged() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("queued-output");
+    let registry = RecordingRegistry::new();
+    let writer = WalWriter::open_or_create(&dir, [6; 16], 100, WalConfig::default(), registry.clone()).unwrap();
+    let handle = WalWorker::spawn(writer);
+    assert!(handle.start_segment(100, sample_keyframe(None, None, None)));
+    for byte in 1..=64u8 {
+        assert!(handle.write_output(100 + u64::from(byte), vec![byte], true));
+    }
+    assert!(handle.seal());
+    handle.shutdown().unwrap();
+
+    let reader = WalReader::open(&dir, &registry).unwrap();
+    let slice = reader.records_for_moment(132).unwrap().unwrap();
+    assert_eq!(slice.tail_records.len(), 32);
+    for (byte, timed) in (1..=32u8).zip(slice.tail_records) {
+        assert_eq!(timed.at_ms, 100 + u64::from(byte));
+        assert_eq!(timed.record, WalRecord::Output(vec![byte]));
+    }
+}
+
+#[test]
+fn seek_keeps_non_ground_gaps_before_later_controls_and_output() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("gap-order");
+    let registry = RecordingRegistry::new();
+    let config = WalConfig { max_non_ground_bytes: 2, ..WalConfig::default() };
+    let mut writer = WalWriter::open_or_create(&dir, [6; 16], 100, config, registry.clone()).unwrap();
+    writer.start_segment_with_keyframe(100, &sample_keyframe(None, None, None)).unwrap();
+    writer.record_output(110, b"abc", false).unwrap();
+    writer.record_marks(120, None, 1).unwrap();
+    writer.record_output(130, b"d", false).unwrap();
+    writer.record_gap(140, 5, GapReason::BacklogOverflow).unwrap();
+    writer.record_output(150, b"ef", false).unwrap();
+    writer.record_output(160, b"ground", true).unwrap();
+    writer.seal_active().unwrap();
+
+    let reader = WalReader::open(&dir, &registry).unwrap();
+    let slice = reader.records_for_moment(150).unwrap().unwrap();
+    let gap = |dropped_bytes| WalRecord::Gap { dropped_bytes, reason: GapReason::NonGroundCap };
+    assert_eq!(
+        slice.tail_records.into_iter().map(|r| (r.at_ms, r.record)).collect::<Vec<_>>(),
+        vec![
+            (110, gap(3)),
+            (120, WalRecord::Marks { key: None, last_seq: 1 }),
+            (130, gap(1)),
+            (140, WalRecord::Gap { dropped_bytes: 5, reason: GapReason::BacklogOverflow }),
+            (150, gap(2)),
+        ]
+    );
+}
+
+#[test]
+fn worker_flush_and_shutdown_persist_pending_loss_without_resetting_the_run() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("flush-gap");
+    let registry = RecordingRegistry::new();
+    let config = WalConfig { max_non_ground_bytes: 2, ..WalConfig::default() };
+    let writer = WalWriter::open_or_create(&dir, [6; 16], 100, config, registry.clone()).unwrap();
+    let handle = WalWorker::spawn(writer);
+    assert!(handle.start_segment(100, sample_keyframe(None, None, None)));
+    assert!(handle.write_output(110, b"abc".to_vec(), false));
+    handle.flush_barrier().unwrap();
+
+    let read = || WalReader::open(&dir, &registry).unwrap().latest_segment_records().unwrap().unwrap().tail_records;
+    let gap = |at_ms, dropped_bytes| crate::TimedRecord {
+        at_ms,
+        record: WalRecord::Gap { dropped_bytes, reason: GapReason::NonGroundCap },
+    };
+    assert_eq!(read(), [gap(110, 3)]);
+    assert!(handle.write_output(120, b"d".to_vec(), false));
+    handle.shutdown().unwrap();
+    assert_eq!(read(), [gap(110, 3), gap(120, 1)]);
+}
+
+#[test]
+fn worker_flush_reports_an_unwritten_gap_until_rollover() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("full-gap");
+    let registry = RecordingRegistry::new();
+    let mut writer = WalWriter::open_or_create(&dir, [6; 16], 100, WalConfig::default(), registry.clone()).unwrap();
+    let keyframe = sample_keyframe(None, None, None);
+    writer.start_segment_with_keyframe(100, &keyframe).unwrap();
+    let full = writer.total_segment_bytes() + SEGMENT_FOOTER_LEN as u64;
+    let hint = writer.record_gap_capped(110, 5, GapReason::BacklogOverflow, full).unwrap();
+    assert_eq!(hint, RolloverHint::NeedKeyframe);
+    writer.seal_active_capped(full).unwrap();
+
+    let handle = WalWorker::spawn(writer);
+    assert!(handle.flush_barrier().is_err());
+    assert!(!handle.is_failed());
+    assert!(handle.take_rollover_needed());
+    assert!(handle.start_segment(120, keyframe));
+    handle.shutdown().unwrap();
+    let latest = WalReader::open(&dir, &registry).unwrap().latest_segment_records().unwrap().unwrap();
+    assert_eq!(latest.tail_records.len(), 1);
+    assert_eq!(latest.tail_records[0].record, WalRecord::Gap { dropped_bytes: 5, reason: GapReason::BacklogOverflow });
+}
+
+#[test]
+fn a_gap_flushed_by_empty_output_still_counts_towards_the_budget() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("gap-budget");
+    let registry = RecordingRegistry::new();
+    let keyframe = sample_keyframe(None, None, None);
+    let mut writer = WalWriter::open_or_create(&dir, [6; 16], 100, WalConfig::default(), registry.clone()).unwrap();
+    writer.start_segment_with_keyframe(100, &keyframe).unwrap();
+    writer.start_segment_with_keyframe(110, &keyframe).unwrap();
+    let config =
+        WalConfig { max_non_ground_bytes: 2, budget_bytes: writer.total_segment_bytes(), ..WalConfig::default() };
+    drop(writer);
+
+    let mut writer = WalWriter::open_or_create(&dir, [6; 16], 100, config, registry).unwrap();
+    writer.record_output(120, b"abc", false).unwrap();
+    assert_eq!(writer.segment_count(), 2);
+    writer.record_output(130, b"", true).unwrap();
+    assert_eq!(writer.segment_count(), 1);
+    assert!(writer.total_segment_bytes() <= config.budget_bytes);
+}
+
+#[test]
 fn async_worker_preserves_gap_order_reports_rollover_and_sheds_backlog() {
     let tmp = tempdir().unwrap();
     let rec_dir = tmp.path().join("worker-rec");
@@ -1410,11 +1532,12 @@ fn review_mutants_wal_hard_cap_coalesce_control_slot_and_fifo_rejection() {
 
     // 2. try_coalesce_output exact boundaries (ground mismatch & max_payload boundary)
     let mut prev = b"ab".to_vec();
-    assert!(!try_coalesce_output(&mut prev, true, b"cd", false, 10));
+    assert!(!try_coalesce_output(&mut prev, (1, true), b"cd", (1, false), 10));
+    assert!(!try_coalesce_output(&mut prev, (1, true), b"cd", (2, true), 10));
     assert_eq!(prev, b"ab");
-    assert!(try_coalesce_output(&mut prev, true, b"cd", true, 4), "exact max_payload must coalesce");
+    assert!(try_coalesce_output(&mut prev, (1, true), b"cd", (1, true), 4), "exact max_payload must coalesce");
     assert_eq!(prev, b"abcd");
-    assert!(!try_coalesce_output(&mut prev, true, b"e", true, 4), "max_payload + 1 must not coalesce");
+    assert!(!try_coalesce_output(&mut prev, (1, true), b"e", (1, true), 4), "max_payload + 1 must not coalesce");
     assert_eq!(prev, b"abcd");
 
     // 3. record_output_capped exact hard cap boundary + Gap emission + tight gap-room check

@@ -721,6 +721,20 @@ impl WalWriter {
         Ok(true)
     }
 
+    /// Publish the loss so far without ending a non-ground run. A barrier or empty ground
+    /// notification may leave this gap as the last write, so charge it to the budget here.
+    fn flush_active_gaps(&mut self, at_ms: u64, max_file_bytes: u64) -> Result<bool, WalError> {
+        if self.non_ground_dropped == 0 && self.overflow_dropped == 0 {
+            return Ok(true);
+        }
+        if self.active.is_none() {
+            return Ok(false);
+        }
+        let complete = self.flush_pending_gaps(at_ms, max_file_bytes)?;
+        self.evict_to_budget()?;
+        Ok(complete)
+    }
+
     /// Appends raw PTY output bytes to the active segment, enforcing the non-ground escape run cap.
     ///
     /// Returns [`RolloverHint::NeedKeyframe`] when the active segment has reached
@@ -739,11 +753,13 @@ impl WalWriter {
         if self.active.is_none() {
             return Err(WalError::CorruptSegment("no active segment"));
         }
+        let previous_ms = self.last_at_ms;
         let at_ms = self.monotonic_ms(at_ms);
 
         if vt_at_ground {
             self.non_ground_run = 0;
-            if !self.flush_pending_gaps(at_ms, max_file_bytes)? {
+            // Date a pending gap at the last omitted chunk, before the return to ground.
+            if !self.flush_active_gaps(previous_ms, max_file_bytes)? {
                 self.overflow_dropped = self.overflow_dropped.saturating_add(bytes.len() as u64);
                 return Ok(RolloverHint::NeedKeyframe);
             }
@@ -837,7 +853,13 @@ impl WalWriter {
         if self.active.is_none() {
             return Err(WalError::CorruptSegment("no active segment"));
         }
+        let previous_ms = self.last_at_ms;
         let at_ms = self.monotonic_ms(at_ms);
+        // A resize, marks update or explicit backlog gap can arrive during a non-ground run.
+        // Keep the loss before that control without resetting the run's byte count.
+        if !self.flush_active_gaps(previous_ms, max_file_bytes)? {
+            return Ok(RolloverHint::NeedKeyframe);
+        }
         let written = self.append_record_capped(at_ms, record, max_file_bytes)?;
         if !written {
             return Ok(RolloverHint::NeedKeyframe);
@@ -1066,14 +1088,16 @@ pub(crate) fn try_reserve_control_slot(closed: bool, control_queued: &mut usize)
     true
 }
 
+/// Each record has a single timestamp and ends at one parser state. Merging across
+/// either boundary would change seek results or non-ground accounting.
 pub(crate) fn try_coalesce_output(
     prev_bytes: &mut Vec<u8>,
-    prev_ground: bool,
+    prev_stamp: (u64, bool),
     next_bytes: &[u8],
-    next_ground: bool,
+    next_stamp: (u64, bool),
     max_payload: usize,
 ) -> bool {
-    if prev_ground != next_ground || prev_bytes.len().saturating_add(next_bytes.len()) > max_payload {
+    if prev_stamp != next_stamp || prev_bytes.len().saturating_add(next_bytes.len()) > max_payload {
         return false;
     }
     prev_bytes.extend_from_slice(next_bytes);
@@ -1157,7 +1181,19 @@ fn run_worker_loop(
             WorkerCmd::FlushBarrier(reply) => {
                 let result = match &sticky_error {
                     Some(err) => Err(err.clone()),
-                    None => Ok(()),
+                    None => match writer.flush_active_gaps(writer.last_at_ms, MAX_SEGMENT_FILE_BYTES) {
+                        Ok(true) => Ok(()),
+                        Ok(false) => {
+                            rollover_needed.store(true, Ordering::Release);
+                            Err("pending WAL gap requires a new segment".to_owned())
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            sticky_error = Some(msg.clone());
+                            failed.store(true, Ordering::Release);
+                            Err(msg)
+                        }
+                    },
                 };
                 let _ = reply.send(result);
             }
@@ -1554,14 +1590,13 @@ impl WalHandle {
             cv.notify_one();
             return false;
         }
-        // Coalesce adjacent output chunks with matching ground state up to `MAX_RECORD_PAYLOAD`.
+        // A seek between two writes must see the earlier bytes even if both were queued together.
         if let Some((prev_cost, WorkerCmd::Output { at_ms: prev_ms, bytes: prev_bytes, vt_at_ground: prev_g })) =
             state.queue.back_mut()
-            && try_coalesce_output(prev_bytes, *prev_g, &bytes, vt_at_ground, MAX_RECORD_PAYLOAD)
+            && try_coalesce_output(prev_bytes, (*prev_ms, *prev_g), &bytes, (at_ms, vt_at_ground), MAX_RECORD_PAYLOAD)
         {
             let was_cost = *prev_cost;
             *prev_cost = prev_cost.saturating_add(cost);
-            *prev_ms = (*prev_ms).max(at_ms);
             release_empty_output_control_slot(was_cost, &mut state.control_queued);
             cv.notify_one();
             return true;
@@ -1709,6 +1744,8 @@ impl WalHandle {
     }
 
     /// Blocks until every previously enqueued command has been applied and flushed to OS buffers.
+    /// If a pending gap needs a new segment, returns an error and sets [`Self::rollover_needed`]
+    /// so the caller can submit a keyframe and retry the barrier.
     pub fn flush_barrier(&self) -> Result<(), WalError> {
         self.flush_barrier_timeout(Duration::from_secs(30))
     }
