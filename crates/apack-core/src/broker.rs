@@ -2107,3 +2107,16 @@ fn degrade_frame_to_wire_cap(frame: &mut FrameUpdate) -> usize {
     }
     estimate_frame_encoded_bytes(frame)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::varint_extra_bytes;
+
+    #[test]
+    fn row_count_budget_charges_only_bytes_beyond_the_empty_frame_count() {
+        // The empty frame already paid for the first byte of the row count.
+        for (rows, extra) in [(0, 0), (1, 0), (127, 0), (128, 1), (16_383, 1), (16_384, 2)] {
+            assert_eq!(varint_extra_bytes(rows), extra, "{rows} rows");
+        }
+    }
+}

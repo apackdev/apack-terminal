@@ -1913,6 +1913,10 @@ fn audit12_packed_row_link_caps_and_sanitize_structural() {
         ],
     };
     assert!(exact_bytes_row.validate().is_ok());
+    // All defined flags may coexist on the wire, including at the table limits.
+    let mut encoded = Writer::new();
+    exact_bytes_row.encode(&mut encoded);
+    assert_eq!(PackedRow::decode(&mut Reader::new(encoded.as_slice())).unwrap(), exact_bytes_row);
     assert_eq!(
         PackedRow { flags: PackedRow::ALL_FLAGS_MASK + 1, ..exact_bytes_row.clone() }.validate(),
         Err(WireError::InvalidValue("unknown PackedRow flag bits"))
