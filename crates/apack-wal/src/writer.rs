@@ -13,7 +13,7 @@
 //! - Fast crash recovery on resume: sealed closed segments read only record 0 + footer; only an
 //!   unsealed active tail segment is scanned and truncated via `File::set_len(valid_records_end)`.
 //! - Non-blocking async [`WalWorker`] emitting chronologically ordered [`GapReason::BacklogOverflow`]
-//!   records and exposing `take_rollover_needed()` for shard keyframe capture.
+//!   records and exposing `rollover_needed()` for shard keyframe capture.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -141,6 +141,24 @@ struct ActiveSegment {
     referenced_blobs: BTreeSet<BlobHash>,
 }
 
+/// Measured at two positions in the same FIFO stream. The writer decides whether to
+/// record each chunk. The queue tail predicts that decision to preserve its boundary.
+#[derive(Clone, Copy, Default)]
+struct NonGroundRun {
+    bytes: u64,
+    limit: u64,
+}
+
+impl NonGroundRun {
+    fn advance(&mut self, len: usize, at_ground: bool) {
+        self.bytes = if at_ground { 0 } else { self.bytes.saturating_add(len as u64) };
+    }
+
+    fn shedding(&self) -> bool {
+        self.bytes > self.limit
+    }
+}
+
 /// Synchronous append-only segmented WAL writer.
 pub struct WalWriter {
     dir: PathBuf,
@@ -162,7 +180,7 @@ pub struct WalWriter {
     blob_bytes: u64,
     next_segment_id: u64,
     last_at_ms: u64,
-    non_ground_run: u64,
+    non_ground_run: NonGroundRun,
     non_ground_dropped: u64,
     overflow_dropped: u64,
     encode_buf: Vec<u8>,
@@ -397,7 +415,7 @@ impl WalWriter {
             blob_bytes,
             next_segment_id,
             last_at_ms,
-            non_ground_run: 0,
+            non_ground_run: NonGroundRun { bytes: 0, limit: config.max_non_ground_bytes },
             non_ground_dropped: 0,
             overflow_dropped: 0,
             encode_buf: Vec::new(),
@@ -686,7 +704,7 @@ impl WalWriter {
         });
         // The newly captured keyframe now reflects the authoritative live image set; clear staged pins.
         self.pending_blobs.clear();
-        self.non_ground_run = 0;
+        self.non_ground_run.bytes = 0;
         // Emit any unflushable gap byte counts carried over from a full previous segment right after record 0.
         let _ = self.flush_pending_gaps(at_ms, max_file_bytes)?;
 
@@ -756,19 +774,16 @@ impl WalWriter {
         let previous_ms = self.last_at_ms;
         let at_ms = self.monotonic_ms(at_ms);
 
+        self.non_ground_run.advance(bytes.len(), vt_at_ground);
         if vt_at_ground {
-            self.non_ground_run = 0;
             // Date a pending gap at the last omitted chunk, before the return to ground.
             if !self.flush_active_gaps(previous_ms, max_file_bytes)? {
                 self.overflow_dropped = self.overflow_dropped.saturating_add(bytes.len() as u64);
                 return Ok(RolloverHint::NeedKeyframe);
             }
-        } else {
-            self.non_ground_run = self.non_ground_run.saturating_add(bytes.len() as u64);
-            if self.non_ground_run > self.config.max_non_ground_bytes {
-                self.non_ground_dropped = self.non_ground_dropped.saturating_add(bytes.len() as u64);
-                return Ok(RolloverHint::Continue);
-            }
+        } else if self.non_ground_run.shedding() {
+            self.non_ground_dropped = self.non_ground_dropped.saturating_add(bytes.len() as u64);
+            return Ok(RolloverHint::Continue);
         }
 
         // Hard ceiling leaving room for a final Gap record and 72-byte SegmentFooter so an active
@@ -880,7 +895,7 @@ impl WalWriter {
             let at_ms = self.last_at_ms;
             let _ = self.flush_pending_gaps(at_ms, max_file_bytes)?;
         }
-        self.non_ground_run = 0;
+        self.non_ground_run.bytes = 0;
 
         let Some(active) = self.active.as_mut() else {
             return Ok(());
@@ -991,7 +1006,11 @@ enum WorkerCmd {
     FlushBarrier(mpsc::SyncSender<Result<(), String>>),
 }
 
+#[derive(Default)]
 struct QueueState {
+    /// Starts admitted but not yet popped. Each covers all the commands ahead of it.
+    queued_starts: usize,
+    tail_run: NonGroundRun,
     queue: VecDeque<(usize, WorkerCmd)>,
     queued_bytes: usize,
     control_queued: usize,
@@ -1024,13 +1043,7 @@ impl WalWorker {
         let max_blob = writer.config().max_blob_bytes();
         let writer_state = Some(writer.claim.state());
         let shared = Arc::new((
-            Mutex::new(QueueState {
-                queue: VecDeque::new(),
-                queued_bytes: 0,
-                control_queued: 0,
-                next_blob_seq: 0,
-                closed: false,
-            }),
+            Mutex::new(QueueState { tail_run: writer.non_ground_run, ..QueueState::default() }),
             Condvar::new(),
         ));
         let failed = Arc::new(AtomicBool::new(false));
@@ -1155,9 +1168,12 @@ fn run_worker_loop(
     completed_blob_seq: Arc<AtomicU64>,
 ) {
     // The shard may already have chosen its idle timeout when this write completes.
-    // Publish before signalling, and coalesce requests until the owner takes the hint.
+    // Serialize hint publication with keyframe admission. Older writes can finish
+    // after the shard has queued their keyframe. Never wake while holding the lock.
     let request_rollover = || {
-        if !rollover_needed.swap(true, Ordering::Release) {
+        let state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.queued_starts == 0 && !rollover_needed.swap(true, Ordering::Release) {
+            drop(state);
             wake();
         }
     };
@@ -1179,6 +1195,9 @@ fn run_worker_loop(
                 break;
             };
             state.queued_bytes = state.queued_bytes.saturating_sub(cost);
+            if matches!(cmd, WorkerCmd::StartSegment { .. }) {
+                state.queued_starts -= 1;
+            }
             if matches!(
                 cmd,
                 WorkerCmd::StartSegment { .. }
@@ -1218,7 +1237,6 @@ fn run_worker_loop(
                 }
                 let res = match other {
                     WorkerCmd::StartSegment { seq, at_ms, keyframe, blobs } => {
-                        rollover_needed.store(false, Ordering::Release);
                         let before = writer.unevictable_blob_bytes();
                         let res = writer
                             .start_segment_with_keyframe_and_blobs_capped(
@@ -1463,30 +1481,7 @@ impl WalHandle {
         keyframe: KeyframeV2,
         blobs: Vec<(ImageEncoding, Vec<u8>)>,
     ) -> bool {
-        if self.is_failed() {
-            return false;
-        }
-        let (wal_blobs, dropped_hashes) = self.filter_segment_blobs(blobs);
-        let blob_bytes: usize = wal_blobs.iter().map(|b| b.bytes().len()).fold(0usize, usize::saturating_add);
-        let cost = keyframe.estimated_memory_bytes().max(1).saturating_add(blob_bytes);
-        let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if !can_admit_segment_locked(state.closed, state.control_queued, state.queued_bytes, self.max_backlog) {
-            return false;
-        }
-        state.queued_bytes = state.queued_bytes.saturating_add(cost);
-        state.control_queued += 1;
-        state.next_blob_seq = state.next_blob_seq.saturating_add(1);
-        let seq = state.next_blob_seq;
-        // Record refused dropped blobs BEFORE making `StartSegment { seq }` visible to the worker
-        // so `completed_blob_seq.store(seq, Release)` strictly happens-after `refused_live_blobs`.
-        self.record_dropped_segment_blobs(&dropped_hashes);
-        self.submitted_blob_seq.store(seq, Ordering::Release);
-        state
-            .queue
-            .push_back((cost, WorkerCmd::StartSegment { seq, at_ms, keyframe: Box::new(keyframe), blobs: wal_blobs }));
-        cv.notify_one();
-        true
+        self.enqueue_segment(at_ms, keyframe, blobs, self.max_backlog)
     }
 
     /// Enqueues a single terminal segment keyframe right before async close (bounded by
@@ -1505,6 +1500,16 @@ impl WalHandle {
         keyframe: KeyframeV2,
         blobs: Vec<(ImageEncoding, Vec<u8>)>,
     ) -> bool {
+        self.enqueue_segment(at_ms, keyframe, blobs, usize::MAX)
+    }
+
+    fn enqueue_segment(
+        &self,
+        at_ms: u64,
+        keyframe: KeyframeV2,
+        blobs: Vec<(ImageEncoding, Vec<u8>)>,
+        backlog_limit: usize,
+    ) -> bool {
         if self.is_failed() {
             return false;
         }
@@ -1513,7 +1518,7 @@ impl WalHandle {
         let cost = keyframe.estimated_memory_bytes().max(1).saturating_add(blob_bytes);
         let (lock, cv) = &*self.shared;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed || state.control_queued >= MAX_CONTROL_QUEUE_LEN {
+        if !can_admit_segment_locked(state.closed, state.control_queued, state.queued_bytes, backlog_limit) {
             return false;
         }
         state.queued_bytes = state.queued_bytes.saturating_add(cost);
@@ -1527,6 +1532,9 @@ impl WalHandle {
         state
             .queue
             .push_back((cost, WorkerCmd::StartSegment { seq, at_ms, keyframe: Box::new(keyframe), blobs: wal_blobs }));
+        state.queued_starts += 1;
+        state.tail_run.bytes = 0;
+        self.rollover_needed.store(false, Ordering::Release);
         cv.notify_one();
         true
     }
@@ -1588,6 +1596,7 @@ impl WalHandle {
             if !try_reserve_control_slot(state.closed, &mut state.control_queued) {
                 return false;
             }
+            state.tail_run.advance(0, vt_at_ground);
             state.queue.push_back((0, WorkerCmd::Output { at_ms, bytes, vt_at_ground }));
             cv.notify_one();
             return true;
@@ -1597,9 +1606,13 @@ impl WalHandle {
             cv.notify_one();
             return false;
         }
-        // A seek between two writes must see the earlier bytes even if both were queued together.
-        if let Some((prev_cost, WorkerCmd::Output { at_ms: prev_ms, bytes: prev_bytes, vt_at_ground: prev_g })) =
-            state.queue.back_mut()
+        // The cap drops the whole first chunk past the limit. Keep it separate
+        // from the last retained chunk, even at the same time and parser state.
+        let was_shedding = state.tail_run.shedding();
+        state.tail_run.advance(cost, vt_at_ground);
+        if was_shedding == state.tail_run.shedding()
+            && let Some((prev_cost, WorkerCmd::Output { at_ms: prev_ms, bytes: prev_bytes, vt_at_ground: prev_g })) =
+                state.queue.back_mut()
             && try_coalesce_output(prev_bytes, (*prev_ms, *prev_g), &bytes, (at_ms, vt_at_ground), MAX_RECORD_PAYLOAD)
         {
             let was_cost = *prev_cost;
@@ -1645,6 +1658,7 @@ impl WalHandle {
             if cost == 0 {
                 continue;
             }
+            state.tail_run.advance(cost, vt_at_ground);
             state.queue.push_back((cost, WorkerCmd::Output { at_ms, bytes, vt_at_ground }));
         }
         cv.notify_one();
@@ -1745,6 +1759,7 @@ impl WalHandle {
         if state.closed {
             return false;
         }
+        state.tail_run.bytes = 0;
         state.queue.push_back((0, WorkerCmd::Seal));
         cv.notify_one();
         true
@@ -1850,16 +1865,7 @@ impl WalHandle {
 
     #[cfg(test)]
     pub(crate) fn spawn_test_blocked(release: mpsc::Receiver<()>) -> Self {
-        let shared = Arc::new((
-            Mutex::new(QueueState {
-                queue: VecDeque::new(),
-                queued_bytes: 0,
-                control_queued: 0,
-                next_blob_seq: 0,
-                closed: false,
-            }),
-            Condvar::new(),
-        ));
+        let shared = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
         let failed = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let rollover_needed = Arc::new(AtomicBool::new(false));
@@ -1887,16 +1893,7 @@ impl WalHandle {
 
     #[cfg(test)]
     pub(crate) fn spawn_test_panicking() -> Self {
-        let shared = Arc::new((
-            Mutex::new(QueueState {
-                queue: VecDeque::new(),
-                queued_bytes: 0,
-                control_queued: 0,
-                next_blob_seq: 0,
-                closed: false,
-            }),
-            Condvar::new(),
-        ));
+        let shared = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
         let failed = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let rollover_needed = Arc::new(AtomicBool::new(false));

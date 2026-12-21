@@ -338,8 +338,10 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
 - **Rollover after a burst.** When the writer first requests a new keyframe it wakes the owning
   shard. A request can arrive just after the shard has checked the flag and chosen its idle timeout.
   The wake survives that race on both the Unix poller and the Windows mailbox. Further writes share
-  the pending request until the shard takes it. The shard still waits for a ground boundary before
-  capturing the keyframe.
+  the pending request through capture and backpressure. The shard waits for a ground boundary.
+  Admitting a keyframe clears the request under the queue lock. Older writes draining ahead of
+  that keyframe cannot request another. Writes after the last queued keyframe can wake the shard
+  again. The worker signals outside the lock.
 - **One writer per recording, across processes:** a writer takes an exclusive OS lock on `<dir>/.lock`
   (`File::try_lock`: `flock` on Unix, `LockFileEx` on Windows) before it recovers or writes anything, and holds
   it for its life; the in-process `RecordingRegistry` cannot see another broker, so without the lock a second
@@ -406,8 +408,10 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
 - **Principled overload accounting:** Continuous non-ground escape runs (`DEFAULT_MAX_NON_GROUND_BYTES = 4 MiB`)
   or slow-disk backlogs (`DEFAULT_MAX_BACKLOG_BYTES = 16 MiB`) emit explicit `WalRecord::Gap` records rather
   than silently dropping bytes or stalling PTY ingestion. Output chunks can share a record only when
-  their timestamps and ground states agree, so a seek between writes sees the earlier bytes. Pending
-  loss is recorded at the last omitted chunk before the next control record or return to ground.
+  their timestamps and ground states agree and both fall on the same side of the escape run cap.
+  The queue tracks the run at its tail using the same accounting as the writer. The first chunk
+  over the limit is dropped whole. A slower worker cannot take the preceding chunk with it.
+  Pending loss is recorded at the last omitted chunk before the next control record or return to ground.
   A flush barrier also writes pending loss without resetting the escape run. If the gap cannot fit,
   the barrier reports an error and requests a new segment so the caller can submit a keyframe and retry.
 

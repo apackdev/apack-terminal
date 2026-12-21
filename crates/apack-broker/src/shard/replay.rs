@@ -288,7 +288,9 @@ pub(crate) fn maybe_rollover_wal_with(
     if !ready_for_live_wal_io(sess, wal_reaper) {
         return;
     }
-    if sess.wal.as_ref().is_some_and(WalHandle::take_rollover_needed) {
+    // Leave the hint armed through capture and backpressure. Only admitting the
+    // keyframe closes this request, so earlier writes cannot wake the shard again.
+    if sess.wal.as_ref().is_some_and(WalHandle::rollover_needed) {
         sess.pending_wal_rollover = true;
     }
     if !at_ground || !sess.pending_wal_rollover {
@@ -344,7 +346,7 @@ pub(crate) fn close_session_wal_with(
     wal_reaper: &WalReaper,
     mut write_blob: impl FnMut(&WalHandle, apack_proto::types::ImageEncoding, Vec<u8>) -> bool,
 ) {
-    if sess.wal.as_ref().is_some_and(WalHandle::take_rollover_needed) {
+    if sess.wal.as_ref().is_some_and(WalHandle::rollover_needed) {
         sess.pending_wal_rollover = true;
     }
     if sess.pending_wal_rollover && sess.replay.is_none() && !detach_failed_wal(sess, wal_reaper) && sess.wal.is_some()

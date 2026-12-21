@@ -4144,3 +4144,82 @@ fn audit14_dir_lock_drop_unlocks_while_duplicated_fd_remains_open() {
     drop(dup);
     drop(lock2);
 }
+
+/// Freeze the worker at its first notification so the test controls exactly which commands
+/// are still queued. Later wakes never block. The timeout only guards against a stuck test.
+fn pause_at_first_rollover(
+    writer: WalWriter,
+) -> (WalHandle, std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (wake, received) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let first = std::sync::Once::new();
+    let handle = WalWorker::spawn_with_rollover_wake(writer, move || {
+        wake.send(()).unwrap();
+        first.call_once(|| paused.recv_timeout(Duration::from_secs(10)).unwrap());
+    });
+    (handle, received, resume)
+}
+
+#[test]
+fn worker_queued_non_ground_cap_keeps_the_same_bytes_as_drained_writes() {
+    let run = |drain: bool| {
+        let dir = tempdir().unwrap();
+        let reg = RecordingRegistry::new();
+        let cfg = WalConfig { max_non_ground_bytes: 9, ..WalConfig::default() };
+        let writer = WalWriter::open_or_create(dir.path(), [6; 16], 100, cfg, reg.clone()).unwrap();
+        let (h, wakes, resume) = pause_at_first_rollover(writer);
+        // No segment yet. Park the worker before it can drain either same-time write.
+        assert!(h.write_output(100, vec![0], true));
+        wakes.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(h.start_segment(101, sample_keyframe(None, None, None)));
+        assert!(!h.rollover_needed(), "admission clears the hint before the worker can drain");
+        assert!(h.write_output_atomic(102, vec![(b"\x1b]0;".to_vec(), false)]));
+        // Finishes one escape, prints "ok" and opens another. Exactly at the cap.
+        assert!(h.write_output(103, b"\x07ok\x1b]".to_vec(), false));
+        if drain {
+            resume.send(()).unwrap();
+            h.flush_barrier().unwrap();
+        }
+        assert!(h.write_output(103, b"abc".to_vec(), false));
+        assert!(h.write_output(104, b"\x07done".to_vec(), true));
+        if !drain {
+            resume.send(()).unwrap();
+        }
+        assert!(h.seal());
+        h.shutdown().unwrap();
+        WalReader::open(dir.path(), &reg).unwrap().latest_segment_records().unwrap().unwrap().tail_records
+    };
+    let drained = run(true);
+    assert_eq!(drained[1].record, WalRecord::Output(b"\x07ok\x1b]".to_vec()));
+    assert_eq!(drained[2].record, WalRecord::Gap { dropped_bytes: 3, reason: GapReason::NonGroundCap });
+    assert_eq!(run(false), drained);
+}
+
+#[test]
+fn worker_queued_keyframes_cover_only_the_backlog_before_them() {
+    let dir = tempdir().unwrap();
+    let reg = RecordingRegistry::new();
+    let cfg = WalConfig { segment_target_bytes: MIN_SEGMENT_TARGET_BYTES, ..WalConfig::default() };
+    let writer = WalWriter::open_or_create(dir.path(), [6; 16], 100, cfg, reg.clone()).unwrap();
+    let (h, wakes, resume) = pause_at_first_rollover(writer);
+    let kf = sample_keyframe(None, None, None);
+    assert!(h.start_segment(100, kf.clone()));
+    assert!(h.write_output(101, vec![0; 4096], true));
+    wakes.recv_timeout(Duration::from_secs(10)).unwrap();
+    // A shard sees the request while older writes are still ahead of its response.
+    assert!(h.write_output(102, vec![0; 4096], true));
+    assert!(h.take_rollover_needed());
+    assert!(h.start_segment(103, kf.clone()));
+    assert!(h.write_output(104, vec![0; 4096], true));
+    assert!(h.start_segment_on_close(105, kf));
+    resume.send(()).unwrap();
+    h.flush_barrier().unwrap();
+    assert!(!h.rollover_needed());
+    assert!(wakes.try_recv().is_err(), "a queued keyframe already covers each earlier write");
+
+    assert!(h.write_output(106, vec![0; 4096], true));
+    h.flush_barrier().unwrap();
+    assert!(h.take_rollover_needed());
+    assert_eq!(wakes.try_iter().count(), 1);
+    h.shutdown().unwrap();
+}

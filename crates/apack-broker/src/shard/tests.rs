@@ -3087,6 +3087,31 @@ mod image_source_shard_tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn one_idle_rollover_for_a_burst_already_covered_by_the_keyframe() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut runner, _rx) = make_test_runner();
+        let sid = SessionId::new(1).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        record_session(&mut runner, sid, dir.path(), WalConfig::default());
+        let sess = runner.sessions.get_mut(&sid).unwrap();
+        sess.compressed_idle = true;
+        // 3 MiB, all queued before the first response to any wake. NULs leave the VT unchanged.
+        for n in 0..96 {
+            assert!(sess.wal.as_ref().unwrap().write_output(1120 + n, vec![0; 32768], true));
+        }
+        assert!(runner.poller.poll(&mut Vec::new(), Some(Duration::from_secs(10))).unwrap());
+        runner.run_tier2(TimestampMs::from_millis(1_220));
+        let wal = runner.sessions[&sid].wal.as_ref().unwrap();
+        wal.flush_barrier().unwrap();
+        assert!(!wal.rollover_needed());
+        assert!(!runner.poller.poll(&mut Vec::new(), Some(Duration::ZERO)).unwrap(), "no stale wake");
+        runner.sessions.get_mut(&sid).unwrap().wal.take().unwrap().shutdown().unwrap();
+        let reader = WalReader::open(dir.path(), &runner.shared.wal_registry).unwrap();
+        assert_eq!(reader.segments().len(), 2);
+    }
+
+    #[test]
     fn rollover_after_the_idle_check_wakes_the_shard_once_per_request() {
         fn take_wake(runner: &mut ShardRunner) -> bool {
             #[cfg(unix)]
