@@ -4035,6 +4035,35 @@ fn audit_m6_text_waits_are_checked_over_the_changed_lines_once() {
     assert_eq!(met, vec![RequestId::from_raw(7)], "only the waiter whose text appeared wakes");
 }
 
+#[test]
+fn only_partial_scans_with_an_unresolved_trailing_newline_need_a_second_pass() {
+    for (rows, needle, rescan) in
+        [(24, "absent", false), (24, "absent\nsecond", false), (24, "absent\n", true), (4, "absent\n", false)]
+    {
+        let mut vt = StubVt::new(40, rows);
+        vt.use_row_text_of = true;
+        vt.dirty.full_dirty = false;
+        let mut session =
+            SessionMachine::new(sid(1), vt, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+        let mut effects = Vec::new();
+        session.register_wait(
+            conn(1),
+            RequestId::from_raw(1),
+            WaitCondition::Text(needle.into()),
+            1000,
+            ts(0),
+            &mut effects,
+        );
+        session.on_pty_output(b"DIRTY_ROW2", ts(1), wall(1), &mut effects);
+        session.vt().text_of_spans.borrow_mut().clear();
+        session.poll_timers(ts(1 + SEARCH_COALESCE_MS), &mut effects);
+        let spans = session.vt().text_of_spans.borrow();
+        let expected = if rescan { vec![(0, u64::from(rows) - 1)] } else { vec![] };
+        assert_eq!(*spans, expected, "{rows} rows, {needle:?}");
+        assert_eq!(session.next_deadline(), Some(ts(1000)));
+    }
+}
+
 /// Audit M6: a session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION` (4) search watches; past it,
 /// `SetSearch` from another stream is refused, and a stream replacing or clearing its own watch is not.
 #[test]
