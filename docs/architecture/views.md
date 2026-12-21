@@ -100,7 +100,10 @@ to force Canvas 2D).
   pushes, so a view applies exactly the reply of its latest request and the pushes after it; pushes that arrive
   while a request is unanswered belong to the watch it replaces and are dropped. Whenever pushes may have been
   missed — an epoch reset (the new epoch's pushes can outrun its frame) or a remount (nothing was subscribed) —
-  the view installs its needle again.
+  the view installs its needle again. An old request cannot scroll a detached view. If a rejected
+  request cleared the previous matches while detached, remount reports that change once, including
+  when the session has since exited. Both painters draw the active match last so it stays visible
+  where matches overlap.
 - **`Input` (`view/src/input.ts`):** Encodes keyboard, IME composition, Option-as-Alt, bracketed paste
   confirmation, and SGR mouse events (ignoring unsupported extra buttons safely).
 - **Links (`view/src/links.ts`, `view/src/view-pointer.ts`):** Hover and Cmd/Ctrl-click resolve against the

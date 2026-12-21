@@ -25,6 +25,8 @@ export class SearchController {
   private clientTruncated = false
   private currentMatch = -1
   private finding = 0
+  private pausedAt = -1
+  private notifyOnResume = false
   private matchVersion = 0
   /** Wire-ordered reply snapshot delivered via `onSearchMatches(..., true)` during `'syncing'`. */
   private syncReplySnapshot: SearchSnapshot | null = null
@@ -47,6 +49,21 @@ export class SearchController {
     return this.install(needle, options.matchCase ?? false, true)
   }
 
+  /** The old mount's request can still install or reject a watch, but must no longer update the view. */
+  pause(): void {
+    this.pausedAt = this.finding
+  }
+
+  /** Report a rejected search even if the session exited while detached. Only live sessions have a watch to renew. */
+  resume(ended: boolean): void {
+    if (this.notifyOnResume) {
+      this.notifyOnResume = false
+      this.host.onFound(this.found)
+    } else if (!ended) {
+      this.resync()
+    }
+  }
+
   /**
    * Installs the active needle again, for when pushes may have been missed: an epoch reset (the broker's
    * pushes for the new epoch can outrun its frame) or a remount (nothing was subscribed in between).
@@ -65,6 +82,7 @@ export class SearchController {
   private async install(needle: string, matchCase: boolean, reveal: boolean): Promise<number> {
     if (this.host.isDisposed()) return 0
     const asked = (this.finding += 1)
+    this.notifyOnResume = false
     if (needle === '') {
       this.needle = ''
       this.matchCase = matchCase
@@ -89,7 +107,12 @@ export class SearchController {
       this.syncReplySnapshot = null
       this.brokerWatchActive = true
       this.state = 'active'
-      if (!alreadyCommitted) this.commitSnapshot(snapshot)
+      if (asked === this.pausedAt) return this.matches.length
+      if (!alreadyCommitted) {
+        this.commitSnapshot(snapshot)
+        // A fallback reply can synchronously unmount the view or start another search via onFound.
+        if (this.host.isDisposed() || asked !== this.finding || asked === this.pausedAt) return this.matches.length
+      }
       const epoch = this.host.epoch()
       if (epoch >= 0 && snapshot.epoch !== epoch) {
         // The broker's epoch is ahead of the frames shown: what is held belongs to the needle before this
@@ -117,12 +140,11 @@ export class SearchController {
   }
 
   private clear(): void {
-    this.syncReplySnapshot = null
-    this.matches = []
-    this.moreMatches = false
-    this.clientTruncated = false
-    this.currentMatch = -1
-    this.matchVersion += 1
+    const hadMatches = this.resetForEpochSilent()
+    if (this.finding === this.pausedAt) {
+      this.notifyOnResume = hadMatches
+      return
+    }
     this.host.onFound(this.found)
     this.host.schedule()
   }
@@ -232,15 +254,20 @@ export class SearchController {
     }
     const cols = this.host.columns()
     const on: Array<{ from: number; to: number; current: boolean }> = []
+    let current: (typeof on)[number] | undefined
     for (let index = low; index < matches.length; index += 1) {
       const match = matches[index]!
       if (match.end.line < line) break
-      on.push({
+      const highlight = {
         from: line === match.start.line ? match.start.col : 0,
         to: line === match.end.line ? match.end.col + 1 : cols,
         current: index === this.currentMatch,
-      })
+      }
+      if (highlight.current) current = highlight
+      else on.push(highlight)
     }
+    // Matches can overlap. Both painters and contrast calculation use the last highlight on a cell.
+    if (current) on.push(current)
     return on
   }
 }

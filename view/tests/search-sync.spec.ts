@@ -79,6 +79,27 @@ const concat = (...parts: Uint8Array[]) => {
 }
 
 describe('search: the pushes of the installed watch, in wire order', () => {
+  it('shows the entire current match when neighboring matches overlap it', async () => {
+    const normal = 0x111111
+    const current = 0x333333
+    const { source, view, painted } = mountedView({
+      theme: { ...theme, matchBackground: normal, currentMatchBackground: current },
+    })
+    source.send(frame({ seq: 1, rows: [row(0, 'aaaa')] }))
+    source.searchResult = { epoch: 1, matches: [span(0, 0, 2), span(0, 1, 2), span(0, 2, 2)], truncated: false }
+    const colors = () => {
+      const cells = Array<number>(4)
+      for (const run of painted().rows[0]!.backgrounds) cells.fill(run.color, run.column, run.column + run.cells)
+      return cells
+    }
+    expect(await view.find('aa')).toBe(3)
+    expect(colors()).toEqual([normal, normal, current, current])
+    view.findNext()
+    expect(colors()).toEqual([normal, current, current, normal])
+    view.findNext()
+    expect(colors()).toEqual([current, current, normal, normal])
+  })
+
   for (const together of [false, true]) {
     it(`applies a SearchDelta that follows the SetSearch reply${together ? ' in the same socket read' : ''}`, async () => {
       const { view } = await viewOverBroker((streamId, reqId) => {
@@ -165,6 +186,90 @@ describe('search: replies the view applies itself', () => {
 })
 
 describe('search: resync when pushes may have been missed', () => {
+  it('pauses a search started by a synchronous epoch reset during the final frame ack', async () => {
+    const totals: number[] = []
+    const { view, host, source } = mountedView({ onFound: (found) => totals.push(found.total) })
+    source.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'needle')] }))
+    source.setSearch = async () => ({ epoch: source.epoch, matches: [span(0, 0, 6)], truncated: false })
+    await view.find('needle')
+    source.ackFrame = (seq) => {
+      if (seq === 1) source.send(frame({ seq: 2, epoch: 2, fullSync: true, rows: [row(0, 'needle')] }))
+    }
+    view.unmount()
+    expect(view.store.epoch).toBe(2)
+    const before = [...totals]
+    await settled()
+    expect(totals).toEqual(before)
+    expect(view.found.total).toBe(0)
+    view.mount(host)
+    await settled()
+    expect(totals).toEqual([...before, 1])
+  })
+
+  it('does not reveal a delayed reply after unmount and resyncs in place on remount', async () => {
+    const totals: number[] = []
+    const { view, host, source } = mountedView({ onFound: (found) => totals.push(found.total) })
+    source.send(frame({ firstActiveLine: 10, scrollbackLines: 10, rows: [row(10, 'live')] }))
+    source.searchResult = { epoch: 1, matches: [span(0, 0, 6)], truncated: false }
+    const setSearch = source.setSearch.bind(source)
+    source.setSearch = async (...args) => {
+      await Promise.resolve()
+      return setSearch(...args)
+    }
+    const pending = view.find('needle')
+    view.unmount()
+    await pending
+    expect(totals).toEqual([])
+    expect(view.viewport.following).toBe(true)
+    view.mount(host)
+    await settled()
+    expect(totals).toEqual([1])
+    expect(view.viewport.following).toBe(true)
+  })
+
+  it('does not reveal a fallback snapshot after its onFound callback disposes the view', async () => {
+    const { view, source } = mountedView({ onFound: () => view.dispose() })
+    source.send(frame({ firstActiveLine: 10, scrollbackLines: 10, rows: [row(10, 'live')] }))
+    source.setSearch = async () => ({ epoch: 1, matches: [span(0, 0, 6)], truncated: false })
+    await view.find('needle')
+    expect(view.viewport.following).toBe(true)
+  })
+
+  it.each(['live', 'ended', 'ended on subscribe'])('reports a rejected search once on remount without reinstalling it (%s)', async (session) => {
+    const totals: number[] = []
+    const { view, host, source } = mountedView({ onFound: (found) => totals.push(found.total) })
+    source.send(frame({ rows: [row(0, 'needle')] }))
+    source.searchResult = { epoch: 1, matches: [span(0, 0, 6)], truncated: false }
+    await view.find('needle')
+    const setSearch = source.setSearch.bind(source)
+    const queries: string[] = []
+    source.setSearch = async (query, matchCase) => {
+      queries.push(query)
+      if (query) throw new Error('search rejected')
+      return setSearch(query, matchCase)
+    }
+    const pending = view.find('invalid')
+    const exit = () => source.pushEvent({ kind: 'exited', exitCode: 0, signal: null })
+    if (session === 'ended') exit()
+    view.unmount()
+    await pending
+    expect(totals).toEqual([1])
+    if (session === 'ended on subscribe') {
+      const subscribe = source.subscribe.bind(source)
+      source.subscribe = (...args) => {
+        const unsubscribe = subscribe(...args)
+        exit()
+        return unsubscribe
+      }
+    }
+    view.mount(host)
+    await settled()
+    view.unmount()
+    view.mount(host)
+    expect(queries).toEqual(['invalid', ''])
+    expect(totals).toEqual([1, 0])
+  })
+
   it('recovers matches for a new epoch whose push arrived before the epoch\'s frame', async () => {
     const source = new FakeSource()
     const { view } = mountedView({}, source)

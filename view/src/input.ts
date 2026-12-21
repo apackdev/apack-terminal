@@ -109,6 +109,7 @@ export class Input {
   readonly field: HTMLTextAreaElement
   private layout: LayoutMap | null = null
   private composing = false
+  private resetGeneration = 0
   /**
    * Where the composition's text lies in the field: from `start` to the end less `suffix` characters. Text
    * before `start` was in the field before composition and is never sent; so is the `suffix` after the caret.
@@ -205,8 +206,7 @@ export class Input {
     this.field.removeEventListener('copy', this.copied)
     this.field.removeEventListener('focus', this.focus)
     this.field.removeEventListener('blur', this.blur)
-    this.down.clear()
-    this.clearKeyText()
+    this.reset()
     this.field.remove()
   }
 
@@ -261,7 +261,9 @@ export class Input {
   }
 
   private readonly keyDown = (event: KeyboardEvent) => {
-    if (this.options.intercept?.(event)) {
+    // A host shortcut may blur, unmount or dispose the view before returning.
+    const generation = this.resetGeneration
+    if (this.options.intercept?.(event) || generation !== this.resetGeneration) {
       event.preventDefault()
       return
     }
@@ -315,10 +317,10 @@ export class Input {
     // The caret is where the composition inserts, and what lies after it is text the composition keeps
     const caret = this.field.selectionStart ?? this.field.value.length
     this.held = { start: caret, suffix: this.field.value.length - caret }
-    this.options.compositionStarted?.()
     // What is being composed is shown where it will go, in the field itself
     this.field.style.opacity = '1'
     this.field.style.width = '20em'
+    this.options.compositionStarted?.()
   }
 
   private readonly compositionEnd = () => {
@@ -394,6 +396,7 @@ export class Input {
 
   /** Clears all transient keyboard/IME state (used on blur and unmount so remounting starts clean). */
   reset(): void {
+    this.resetGeneration += 1
     this.down.clear()
     this.clearKeyText()
     if (this.composing) {

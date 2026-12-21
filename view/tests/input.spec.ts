@@ -10,6 +10,29 @@ import { mountedView, settled } from './_view.ts'
 beforeEach(() => installFrames())
 
 describe('Input & keyboard handling', () => {
+  it('stops processing a key when the host disposes the view in onKey', () => {
+    const { view, source, key } = mountedView({
+      onKey: () => {
+        view.dispose()
+        return false
+      },
+    })
+    key('keydown', { code: 'KeyA', key: 'a' })
+    expect(source.keys).toEqual([])
+  })
+
+  it('keeps the input hidden if clearing a selection unmounts the view during compositionstart', () => {
+    const { view, source, field, host } = mountedView({
+      onSelectionChange: (selected) => { if (!selected) view.unmount() },
+    })
+    source.send(frame({ rows: [row(0, 'hello')] }))
+    view.selectAll()
+    field.dispatchEvent(new Event('compositionstart'))
+    view.mount(host)
+    expect(field.style.opacity).toBe('0')
+    expect(field.style.width).toBe('1px')
+  })
+
   it('sends physical key, modifiers, text, and unshiftedCodepoint', () => {
     const { source, key } = mountedView()
     key('keydown', { code: 'KeyA', key: 'a' })

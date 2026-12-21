@@ -469,6 +469,7 @@ export class TerminalView {
     const gen = ++this.listenGen
     this.listening = true
     if (this.ended) {
+      if (!this.emitIfCurrent(gen, () => this.search.resume(this.ended))) return
       if (!this.emitIfCurrent(gen, () => this.followingMayHaveChanged())) return
       this.blink.resetCursor()
       this.schedule()
@@ -502,8 +503,7 @@ export class TerminalView {
     if (live()) this.fetchCommands()
     if (live() && this.frame) this.renderer.syncFrameImages(this.frame)
     if (live()) this.renderer.wantPicturesInView()
-    if (live()) this.search.resync()
-    if (!this.isCurrent(gen)) return
+    if (!this.emitIfCurrent(gen, () => this.search.resume(this.ended))) return
     if (!this.emitIfCurrent(gen, () => this.followingMayHaveChanged())) return
     this.blink.resetCursor()
     this.schedule()
@@ -516,6 +516,8 @@ export class TerminalView {
     try {
       this.flushAck()
     } finally {
+      // A synchronous ack can deliver a new epoch and start another search before it returns.
+      this.search.pause()
       const unsub = this.unsubscribe
       this.unsubscribe = null
       this.listening = false
