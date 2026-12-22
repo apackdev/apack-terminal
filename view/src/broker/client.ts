@@ -96,7 +96,8 @@ export interface ConnectOptions {
   /**
    * Optional sink for synchronous exceptions thrown by subscriber callbacks during frame/event
    * dispatch. Defaults to rethrowing asynchronously on a microtask so user exceptions never
-   * tear down the multiplexed transport or starve sibling streams.
+   * tear down the multiplexed transport or starve sibling streams. If a custom sink itself
+   * throws, its failure goes to console.error and dispatch continues.
    */
   readonly onCallbackError?: (error: unknown) => void
 }
@@ -165,6 +166,18 @@ function defaultOnCallbackError(error: unknown): void {
   })
 }
 
+function callbackErrorHandler(report: ConnectOptions['onCallbackError']): (error: unknown) => void {
+  if (!report) return defaultOnCallbackError
+  return (error) => {
+    try {
+      report(error)
+    } catch (failure) {
+      // Reporting must never interrupt frame delivery or leave a close half complete.
+      try { console.error('Terminal onCallbackError failed', failure) } catch { /* best effort */ }
+    }
+  }
+}
+
 function safeCloseTransport(stream: ByteStream): void {
   try {
     stream.close()
@@ -230,7 +243,7 @@ export class TerminalClient {
     const clientNonce = (options.nonce ?? randomNonce32)()
     if (clientNonce.length !== 32) throw new Error('clientNonce must be 32 bytes')
     const nowMs = options.nowMs ?? (() => (typeof performance !== 'undefined' ? performance.now() : Date.now()))
-    const onCallbackError = options.onCallbackError ?? defaultOnCallbackError
+    const onCallbackError = callbackErrorHandler(options.onCallbackError)
 
     const decoder = new FrameDecoder(MAX_HELLO_FRAME_PAYLOAD)
     let instance: TerminalClient | null = null
@@ -986,7 +999,7 @@ export class BrokerSessionSource implements TerminalSource {
    * Subscribers only see the latest `SetSearch` reply and the pushes after it. Earlier pushes
    * can still update the final snapshot while the same watch is being renewed.
    */
-  private searchesInFlight = 0
+  private pendingSearch?: symbol
   // A closed stream cannot reinstall a watch. Keep one bounded result, never
   // a backlog of pushes or a reference to an unsubscribed view.
   private watch: {
@@ -1419,7 +1432,7 @@ export class BrokerSessionSource implements TerminalSource {
     }
     // While renewing the same watch, keep its last pushes for a possible exit. Live
     // subscribers still see only the latest reply and the pushes that follow it.
-    if (item.kind !== 'commandsSnapshot' && this.searchesInFlight > 0) return
+    if (item.kind !== 'commandsSnapshot' && this.pendingSearch) return
     if (this.subs.size === 0 && !this.draining) return
     this.liveQueue.push(item)
     if (!this.draining) this.drainBuffered()
@@ -1650,26 +1663,29 @@ export class BrokerSessionSource implements TerminalSource {
   async setSearch(query: string, caseSensitive: boolean, onInstalled?: (reply: SearchSnapshot) => void): Promise<SearchSnapshot> {
     this.ensureActive()
     let installed: SearchSnapshot | null = null
-    let tracked = false
+    // A control error can arrive before an older bulk reply. Registration
+    // order decides who may update the watch, even after the latest error.
+    const request = Symbol()
     const release = () => {
-      if (!tracked) return
-      tracked = false
-      this.searchesInFlight -= 1
+      if (this.pendingSearch !== request) return false
+      this.pendingSearch = undefined
+      return true
     }
     try {
       const reply = await this.client.requestOrdered(
         this.streamId,
         { kind: 'setSearch', query, caseSensitive },
         (msg) => {
-          release()
+          const current = release()
           if (msg.kind !== 'searchMatches') {
-            // An explicit refusal invalidates the old result. A stream that ends
-            // without replying instead leaves its last successful watch intact.
-            if (this.searchesInFlight === 0) this.watch = null
+            // NoSuchStream can overtake the retired stream's queued search updates.
+            // Keep their watch until exit. A refused search still invalidates it.
+            const retired = msg.kind === 'error' && msg.code === 'noSuchStream'
+            if (current && !retired) this.watch = null
             return
           }
           installed = { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated }
-          if (this.searchesInFlight === 0) {
+          if (current) {
             this.watch = query ? { query, caseSensitive, reply: installed, latest: installed, clipped: false } : null
             this.deliverSearch({ kind: 'searchMatches', snapshot: installed, isReply: true })
             // A detached caller has no sink to observe this reply before the next frame.
@@ -1685,8 +1701,7 @@ export class BrokerSessionSource implements TerminalSource {
             if (this.watch && (this.watch.query !== query || this.watch.caseSensitive !== caseSensitive)) {
               this.watch = null
             }
-            tracked = true
-            this.searchesInFlight += 1
+            this.pendingSearch = request
           },
           onWriteError: release,
         },

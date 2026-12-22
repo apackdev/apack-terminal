@@ -1,3 +1,4 @@
+import { BrokerError } from './broker/client.ts'
 import { type CellSpan, type SearchPatch, type SearchSnapshot, type TerminalSource } from './source.ts'
 import { MATCH_HIGHLIGHTS } from './view-types.ts'
 import { mergeSearchMatches, sortMatchesNewestFirst } from './search-results.ts'
@@ -147,12 +148,17 @@ export class SearchController {
         this.reveal()
       }
       return count
-    } catch {
+    } catch (error) {
       if (!this.host.isDisposed() && asked === this.finding) {
-        const final = !reveal && this.lastReply && this.host.source.finalSearchFor?.(this.lastReply)
-        if (final) {
-          this.state = 'active'
-          return this.finishReply(final)
+        if (!reveal && this.lastReply && this.host.source.finalSearchFor) {
+          const final = this.host.source.finalSearchFor(this.lastReply)
+          if (final) {
+            this.state = 'active'
+            return this.finishReply(final)
+          }
+          // A renewal can reach the broker after it retired this stream. Stay
+          // syncing until the terminal event restores the last queued result.
+          if (error instanceof BrokerError && error.code === 'noSuchStream') return this.matches.length
         }
         this.needle = ''
         this.state = 'idle'

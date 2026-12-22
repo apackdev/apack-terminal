@@ -55,7 +55,7 @@ export interface ViewOptions {
   readonly onFit?: (fit: { columns: number; rows: number; cellWidth: number; cellHeight: number }) => void
   /** Fires whenever whether the view is following live output changes. */
   readonly onFollowingChange?: (following: boolean) => void
-  /** Fires when the session exits or the stream closes. */
+  /** Fires once after final search recovery. If that callback detaches the view, fires on remount unless disposed. */
   readonly onEnded?: (reason?: string) => void
   /** Optional raw event callback for title, bell, clipboard, notification, progress, status, cwd, etc. */
   readonly onEvent?: (event: SessionEvent) => void

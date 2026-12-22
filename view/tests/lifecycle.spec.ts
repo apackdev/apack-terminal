@@ -4,7 +4,9 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { installFrames } from './_frames.ts'
 import { FakeSource } from './_source.ts'
 import { frame, row } from './_support.ts'
-import { RecordingPainter, mountedView } from './_view.ts'
+import { RecordingPainter, mountedView, settled, theme } from './_view.ts'
+import { PUSH_REQ_ID, TerminalView, type BrokerMsg } from '../src/index.ts'
+import { connected, frame as brokerFrame } from './_pipe.ts'
 
 beforeEach(() => installFrames())
 
@@ -14,6 +16,70 @@ class CountingPainter extends RecordingPainter {
 }
 
 describe('TerminalView lifecycle edges', () => {
+  for (const end of ['exited', 'streamClosed'] as const) {
+    it.each(['remount', 'detach', 'throw', 'dispose'])(
+      `delivers ${end} once when the final onFound callback does %s, unless disposed`,
+      async (mode) => {
+        const { client, pipe, errors } = await connected()
+        const source = await client.attachSession(1)
+        const host = document.createElement('div')
+        const ended: Array<[string | undefined, number]> = []
+        const totals: number[] = []
+        const failure = new Error('final search callback')
+        const view = new TerminalView(source, {
+          theme, font: { family: 'monospace', size: 14 }, mac: true, painter: () => new RecordingPainter(),
+          onFound: ({ total }) => {
+            totals.push(total)
+            if (total !== 2) return
+            if (mode === 'throw') throw failure
+            if (mode === 'dispose') return view.dispose()
+            view.unmount()
+            if (mode === 'remount') view.mount(host)
+          },
+          onEnded: (reason) => {
+            ended.push([reason, view.found.total])
+            if (ended.length === 1) {
+              view.unmount()
+              view.mount(host)
+            }
+          },
+        })
+        try {
+          const send = (msg: BrokerMsg) => pipe.push(source.streamId, PUSH_REQ_ID, msg)
+          view.mount(host)
+          send({ kind: 'frame', frame: brokerFrame(1) })
+          const pending = view.find('hi')
+          const hit = (line: number) => ({ start: { line, col: 0 }, end: { line, col: 1 } })
+          pipe.push(source.streamId, pipe.lastReqId('setSearch'), {
+            kind: 'searchMatches', epoch: 1, matches: [hit(0)], truncated: false,
+          })
+          expect(await pending).toBe(1)
+          send({ kind: 'frame', frame: { ...brokerFrame(2), epoch: 2, fullSync: true } })
+          send({ kind: 'searchMatches', epoch: 2, matches: [hit(0), hit(1)], truncated: false })
+          send(end === 'exited'
+            ? { kind: 'exited', exitCode: 7, signal: null, survivors: [] }
+            : { kind: 'streamClosed', reason: 'disconnected' })
+          if (mode === 'detach') {
+            expect(ended).toEqual([])
+            await settled()
+            view.mount(host)
+          }
+          await settled()
+          if (mode !== 'dispose') {
+            view.unmount()
+            view.mount(host)
+          }
+          expect(totals).toEqual([1, 0, 2])
+          expect(errors).toEqual(mode === 'throw' ? [failure] : [])
+          expect(ended).toEqual(mode === 'dispose' ? [] : [[end === 'exited' ? 'exited (7)' : 'disconnected', 2]])
+        } finally {
+          view.dispose()
+          client.close()
+        }
+      },
+    )
+  }
+
   it('disposes once when a callback fired during dispose calls dispose again, and fires no events meanwhile', () => {
     const source = new FakeSource()
     const painter = new CountingPainter()

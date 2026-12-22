@@ -1,6 +1,6 @@
 // What a `TerminalClient` holds to when its transport delivers bytes synchronously, re-entrantly, or a
 // callback throws: wire order, returned credit, and a close that always completes.
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   CONTROL_STREAM_ID,
   DisconnectedError,
@@ -605,6 +605,55 @@ describe('TerminalClient dispatch on a synchronous transport', () => {
     expect(log).toEqual(['frame:1', 'frame:2', 'event:title', 'frame:3', 'event:streamClosed'])
     expect(client.isClosed).toBe(true)
   })
+
+  it.each(['output', 'close', 'unsubscribe'])(
+    'a throwing error reporter during %s cannot interrupt peer callbacks, FIN or outstanding requests',
+    async (stage) => {
+      const pipe = new SyncPipe()
+      const errors: unknown[] = []
+      const seen: string[] = []
+      const reporterFailure = new Error('reporter failed')
+      const client = await TerminalClient.connect(pipe.stream, {
+        onCallbackError(error) {
+          errors.push(error)
+          throw reporterFailure
+        },
+      })
+      const first = await client.attachSession(1, {
+        flags: SubFlags.EVENTS | SubFlags.RAW_OUTPUT, initialOutputCredit: 32,
+        onRawOutput() {
+          seen.push('output')
+          if (stage === 'output') throw new Error('output failed')
+        },
+      })
+      const peer = await client.attachSession(2)
+      first.subscribe({
+        ...noSearch, onFrame: () => {},
+        onEvent: (e) => {
+          seen.push(`first:${e.kind}`)
+          if (stage === 'close') throw new Error('close failed')
+        },
+      })
+      peer.subscribe({ ...noSearch, onFrame: () => {}, onEvent: (e) => seen.push(`peer:${e.kind}`) })
+      pipe.unsubDataThrows = stage === 'unsubscribe'
+      const rejected = client.listSessions().catch((err: unknown) => err)
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+      try {
+        pipe.raw(cat(
+          encodeBrokerFrame(first.streamId, PUSH_REQ_ID, { kind: 'output', text: 'a' }),
+          encodeBrokerFrame(peer.streamId, PUSH_REQ_ID, { kind: 'bell' }),
+          FIN_FRAME,
+        ))
+        expect(client.isClosed).toBe(true)
+        expect(seen).toEqual(['output', 'peer:bell', 'first:streamClosed', 'peer:streamClosed'])
+        expect(await rejected).toBeInstanceOf(DisconnectedError)
+        expect(errors).toHaveLength(1)
+        expect(log).toHaveBeenCalledWith(expect.any(String), reporterFailure)
+      } finally {
+        log.mockRestore()
+      }
+    },
+  )
 
   it('completes a close even when unsubscribing from the transport throws', async () => {
     const pipe = new SyncPipe()

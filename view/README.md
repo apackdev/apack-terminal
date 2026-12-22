@@ -44,8 +44,9 @@ const raw = await client.attachSession(sessionId, {
 
 `initialOutputCredit` defaults to 64 KiB and must be positive for raw output. The client returns the
 UTF-8 byte count of each live output chunk when the callback returns or throws. It reports synchronous
-exceptions through `onCallbackError` and does not await promises. A raw stream can deliver final text
-after `exited` until `streamClosed`. Call `raw.dispose()` to detach early.
+exceptions through `onCallbackError` and does not await promises. If your reporter throws, the client
+logs its failure to the console and continues dispatch. A raw stream can deliver final text after
+`exited` until `streamClosed`. Call `raw.dispose()` to detach early.
 
 From this directory, on Node 24.12 or later:
 
@@ -74,7 +75,8 @@ npm run build        # dist/, which is what a consumer bundles
 
 - **Ordered shutdown.** The client drains already decoded messages after transport loss. An explicit
   `client.close()` cancels immediately. A view can read the final search count in `onEnded` even if
-  an automatic renewal was interrupted. A late first mount retains buffered command records and
+  an automatic renewal was interrupted. If the final `onFound` unmounts the view, `onEnded` waits
+  for the next mount unless the view is disposed. A late first mount retains buffered command records and
   clears line numbers that belong to an earlier screen. See [view delivery](../docs/architecture/views.md).
 
 - **Dual painter pipeline (`WebGL2AtlasPainter` + `CanvasPainter`).** `TerminalView` defaults to

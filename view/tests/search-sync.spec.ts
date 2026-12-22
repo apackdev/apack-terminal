@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import {
   CONTROL_STREAM_ID, FrameDecoder, PROTOCOL_VERSION, PUSH_REQ_ID, SubFlags, TerminalClient, TerminalView,
   decodeClientMsg, encodeBrokerFrame, packRow, type BrokerMsg, type ByteStream, type CellSpan, type ClientMsg,
-  type FrameUpdate, type ViewOptions,
+  type FrameUpdate, type RawOutputEvent, type ViewOptions,
 } from '../src/index.ts'
 import { installFrames } from './_frames.ts'
 import { FakeSource } from './_source.ts'
@@ -35,6 +35,7 @@ async function viewOverBroker(
   mount = true,
   initialFrame = true,
   holdCommands = false,
+  onRawOutput?: (event: RawOutputEvent) => void,
 ) {
   const decoder = new FrameDecoder()
   const handlers = new Set<(chunk: Uint8Array) => void>()
@@ -68,7 +69,8 @@ async function viewOverBroker(
     close: () => {},
   }
   const client = await TerminalClient.connect(stream, {})
-  const source = await client.attachSession(1, { flags: SubFlags.VIEW | SubFlags.EVENTS })
+  const flags = SubFlags.VIEW | SubFlags.EVENTS | (onRawOutput ? SubFlags.RAW_OUTPUT : 0)
+  const source = await client.attachSession(1, { flags, onRawOutput })
   const totals: number[] = []
   const view = new TerminalView(source, {
     font: { family: 'monospace', size: 14 }, theme, painter: () => new RecordingPainter(), mac: true,
@@ -760,6 +762,103 @@ describe('the last screen before exit', () => {
       await settled()
       expect(view.found.total).toBe(1)
       expect(totals).toEqual([1])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it.each([['ordinary', false], ['ordinary', true], ['raw', false], ['raw', true]] as const)(
+    'keeps a retiring %s watch when NoSuchStream overtakes the last search pushes (settled %s)',
+    async (kind, settleFirst) => {
+      const requests: string[] = []
+      const atExit: number[] = []
+      const tail: string[] = []
+      const consume = kind === 'raw' ? (event: RawOutputEvent) => tail.push(event.kind) : undefined
+      const { view, host, totals, source, send } = await viewOverBroker((id, req, query) => {
+        requests.push(query)
+        return [encodeBrokerFrame(id, req, requests.length === 1
+          ? initial
+          : { kind: 'error', code: 'noSuchStream', message: 'stream retired' })]
+      }, { onEnded: () => atExit.push(view.found.total) }, true, true, false, consume)
+      try {
+        await view.find('needle')
+        // The final frame triggers renewal. The broker has retired the stream and
+        // its control error can pass the search updates queued behind row replies.
+        send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: { ...brokerFrame(2), epoch: 2 } })
+        if (settleFirst) await settled()
+        send(source.streamId, PUSH_REQ_ID, { ...initial, epoch: 2 })
+        send(source.streamId, PUSH_REQ_ID, {
+          kind: 'searchDelta', epoch: 2, fromLine: 1, toLine: 2, added: [span(1, 0, 6)], truncated: false,
+        })
+        send(source.streamId, PUSH_REQ_ID, exit)
+        if (kind === 'raw') {
+          send(source.streamId, PUSH_REQ_ID, { kind: 'output', text: 'tail' })
+          send(source.streamId, PUSH_REQ_ID, { kind: 'streamClosed', reason: 'done' })
+        }
+        await settled()
+        expect(atExit).toEqual([2])
+        expect(requests).toEqual(['needle', 'needle'])
+        expect(tail).toEqual(kind === 'raw' ? ['output'] : [])
+        view.unmount()
+        view.mount(host)
+        expect(view.found.total).toBe(2)
+        expect(totals).toEqual([1, 0, 2])
+      } finally {
+        view.dispose()
+      }
+    },
+  )
+
+  it.each(['explicit', 'renewal'])('ignores a superseded %s reply overtaken by the latest search error', async (kind) => {
+    const atExit: number[] = []
+    let first = 0
+    const { view, totals, source, send } = await viewOverBroker((id, req, query) => {
+      if (kind === 'renewal' && !first && query === 'first') {
+        first = req
+        return [encodeBrokerFrame(id, req, initial)]
+      }
+      if (query === 'first') {
+        first = req
+        return []
+      }
+      if (query !== 'second') return []
+      return [concat(
+        encodeBrokerFrame(id, req, { kind: 'error', code: 'noSuchStream', message: 'retired' }),
+        encodeBrokerFrame(id, first, { ...initial, epoch: kind === 'renewal' ? 2 : 1 }),
+        encodeBrokerFrame(id, PUSH_REQ_ID, exit),
+      )]
+    }, { onEnded: () => atExit.push(view.found.total) })
+    try {
+      const earlier = view.find('first')
+      if (kind === 'renewal') {
+        expect(await earlier).toBe(1)
+        send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: { ...brokerFrame(2), epoch: 2 } })
+      }
+      expect(await view.find('second')).toBe(0)
+      await earlier
+      await settled()
+      expect(atExit).toEqual([0])
+      expect(view.found.total).toBe(0)
+      expect(totals).toEqual(kind === 'renewal' ? [1, 0] : [])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it.each(['', 'needle'])('does not restore a retired watch after explicit find(%s)', async (query) => {
+    let requests = 0
+    const atExit: number[] = []
+    const { view, source, send } = await viewOverBroker((id, req) => [
+      encodeBrokerFrame(id, req, ++requests === 1 ? initial : { kind: 'error', code: 'noSuchStream', message: 'retired' }),
+    ], { onEnded: () => atExit.push(view.found.total) })
+    try {
+      await view.find('needle')
+      const pending = view.find(query)
+      send(source.streamId, PUSH_REQ_ID, initial)
+      send(source.streamId, PUSH_REQ_ID, exit)
+      expect(await pending).toBe(0)
+      expect(atExit).toEqual([0])
+      expect(view.found.total).toBe(0)
     } finally {
       view.dispose()
     }

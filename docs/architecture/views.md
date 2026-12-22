@@ -10,8 +10,15 @@ contain both the attach reply and an event that already supersedes that status. 
 subscriber arrives the source keeps at most 256 events totaling at most 8 MiB, interleaving them
 with retained frames by sequence. Overflow detaches that stream and reports `streamClosed`.
 The first subscription drains this buffer even if the process already exited. Callback exceptions
-go to `onCallbackError`. A nested subscriber joins the remaining delivery. Once the last reader
-unsubscribes, a remount can receive the terminal outcome without repeating old side effects.
+go to `onCallbackError`. If a custom error handler throws, the client makes a best-effort report to
+`console.error` and continues delivery and cleanup. A nested subscriber joins the remaining delivery.
+Once the last reader unsubscribes, a remount can receive the terminal outcome without repeating old
+side effects.
+
+The view records the reason for exit or stream closure before publishing final results. If a final
+callback unmounts the view, the next mount delivers `onEnded`. If that callback throws, the active
+mount still delivers `onEnded`. Re-entering from `onEnded` cannot deliver it twice. Disposing the
+view cancels an undelivered notification.
 
 A final full frame can replace all earlier buffered frames. A first mount keeps the command
 records that precede it, even if the session has ended and cannot answer a history request.
@@ -122,7 +129,8 @@ to force Canvas 2D).
   `SearchMatches` / `SearchDelta` updates (coalesced at `150 ms` on the shard) while preserving the active needle
   across screen epoch changes. Queries spanning hard breaks refresh the whole match set.
   Exit flushes any pending changes to the watch. The `SetSearch` reply reaches the view through the same ordered path as the
-  pushes. Live subscribers see the latest request's reply and the pushes that follow it. Updates to
+  pushes. Only the latest registered request can install a watch, even if its error arrives before
+  an older reply. Live subscribers see that request's reply and the pushes that follow it. Updates to
   the previous watch stay private. A live view renews the watch after an epoch reset or remount.
   Multiple renewals during a pending search wait for its reply and then issue at most one request,
   so the last successful reply remains available if the session exits. The broker source folds updates into its last result
@@ -131,7 +139,10 @@ to force Canvas 2D).
   before calling `onEnded`. The optional `setSearch` observer records that identity as soon as the
   reply arrives, even if the view is detached and the promise has yet to settle. Recovery requires
   the same query, case option and final screen epoch.
-  An explicit search, clear or refused renewal rules out recovery of the previous result.
+  A renewal can reach the broker after the stream has retired. Its `NoSuchStream` control reply
+  can arrive ahead of the remaining match updates and terminal event. Preserve the watch through
+  that event. An explicit search (including a repeat), a clear or an actual refusal such as
+  `ResourceLimit` rules out recovery of the previous result.
   Sources without the optional `finalSearchFor` use the last delivered reply. The final frame's epoch
   determines whether the result applies. A rejection or an incompatible result clears old matches. The view
   reports changed totals once, whether the request settles before or after remount, and never scrolls

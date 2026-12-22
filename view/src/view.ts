@@ -60,7 +60,8 @@ export class TerminalView {
   private listening = false
   private listenGen = 0
   private visible = true
-  private ended = false
+  private completion: { reason: string | undefined } | 'notified' | null = null
+  private get ended(): boolean { return this.completion !== null }
   private commandsSeq = 0
   private scheduled: number | null = null
 
@@ -470,12 +471,27 @@ export class TerminalView {
     return this.isCurrent(gen)
   }
 
+  // The terminal event belongs to the view. A final search callback can detach
+  // its listener, so leave the notification for the next mount in that case.
+  private resumeEnded(gen: number): void {
+    try {
+      this.search.resume(true)
+    } finally {
+      const end = this.completion
+      if (end && end !== 'notified' && this.isCurrent(gen)) {
+        this.completion = 'notified'
+        this.options.onEnded?.(end.reason)
+      }
+    }
+  }
+
   private resume(): void {
     if (this.listening || this.disposed) return
     const gen = ++this.listenGen
     this.listening = true
     if (this.ended) {
-      if (!this.emitIfCurrent(gen, () => this.search.resume(this.ended))) return
+      this.resumeEnded(gen)
+      if (!this.isCurrent(gen)) return
       if (!this.emitIfCurrent(gen, () => this.followingMayHaveChanged())) return
       this.blink.resetCursor()
       this.schedule()
@@ -554,13 +570,11 @@ export class TerminalView {
       case 'exited':
       case 'streamClosed':
         if (!this.ended) {
-          this.ended = true
-          // Make the final count available to onEnded even if a renewal is
-          // still awaiting rejection or the last frame arrived during mount.
-          if (!this.emitIfCurrent(gen, () => this.search.resume(true))) return
-          this.options.onEnded?.(event.kind === 'streamClosed'
+          const reason = event.kind === 'streamClosed'
             ? event.reason
-            : event.signal ?? (event.exitCode !== null ? `exited (${event.exitCode})` : undefined))
+            : event.signal ?? (event.exitCode !== null ? `exited (${event.exitCode})` : undefined)
+          this.completion = { reason }
+          this.resumeEnded(gen)
         }
         break
       default:
