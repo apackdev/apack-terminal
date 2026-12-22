@@ -63,6 +63,7 @@ export class TerminalView {
   private completion: { reason: string | undefined } | 'notified' | null = null
   private get ended(): boolean { return this.completion !== null }
   private commandsSeq = 0
+  private finalCommandsPending = false
   private scheduled: number | null = null
 
   private readonly blink: BlinkController
@@ -477,10 +478,14 @@ export class TerminalView {
     try {
       this.search.resume(true)
     } finally {
-      const end = this.completion
-      if (end && end !== 'notified' && this.isCurrent(gen)) {
-        this.completion = 'notified'
-        this.options.onEnded?.(end.reason)
+      try {
+        if (this.isCurrent(gen)) this.publishFinalCommands()
+      } finally {
+        const end = this.completion
+        if (end && end !== 'notified' && this.isCurrent(gen)) {
+          this.completion = 'notified'
+          this.options.onEnded?.(end.reason)
+        }
       }
     }
   }
@@ -574,6 +579,7 @@ export class TerminalView {
             ? event.reason
             : event.signal ?? (event.exitCode !== null ? `exited (${event.exitCode})` : undefined)
           this.completion = { reason }
+          this.finalizeCommands()
           this.resumeEnded(gen)
         }
         break
@@ -581,6 +587,21 @@ export class TerminalView {
         break
     }
     this.emitIfCurrent(gen, () => this.options.onEvent?.(event))
+  }
+
+  private finalizeCommands(): void {
+    const commands = this.source.finalCommands?.()
+    if (commands === undefined) return
+    // The promise continuation of an earlier snapshot must not undo later wire events.
+    this.commandsSeq += 1
+    this.finalCommandsPending = this.commandFolds.finalizeSilent(commands)
+    if (this.finalCommandsPending) this.schedule()
+  }
+
+  private publishFinalCommands(): void {
+    if (!this.finalCommandsPending) return
+    this.finalCommandsPending = false
+    this.options.onCommands?.(this.commandFolds.commands)
   }
 
   private fetchCommands(): void {

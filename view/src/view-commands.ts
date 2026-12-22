@@ -10,6 +10,16 @@ interface CommandLine {
   readonly command: CommandRecord
 }
 
+function sameCommand(a: CommandRecord, b: CommandRecord): boolean {
+  if (a === b) return true
+  if (a.id !== b.id || a.command !== b.command || a.cwd !== b.cwd
+    || a.promptLine !== b.promptLine || a.outputLine !== b.outputLine || a.endLine !== b.endLine
+    || a.startedMs !== b.startedMs || a.finishedMs !== b.finishedMs || a.outcome.kind !== b.outcome.kind) return false
+  if ('code' in a.outcome) return 'code' in b.outcome && a.outcome.code === b.outcome.code
+  if (a.outcome.kind === 'unknown') return b.outcome.kind === 'unknown' && a.outcome.reason === b.outcome.reason
+  return true
+}
+
 /**
  * Owns shell command prompt indexing/navigation and folded-line header synthesis/caching.
  */
@@ -179,13 +189,25 @@ export class CommandFoldController {
   }
 
   setCommands(commands: readonly CommandRecord[]): void {
-    this.pendingLive = []
-    this.fetchingCommands = false
-    this.syncReplyCommands = null
+    this.replaceCommands(commands)
+    this.onCommands?.(this.commandList)
+  }
+
+  /** Commit before any end callbacks. A view that saw the same records needs no notification. */
+  finalizeSilent(commands: readonly CommandRecord[]): boolean {
+    if (commands.length === this.commandList.length && commands.every((c, i) => sameCommand(c, this.commandList[i]!))) {
+      this.cancelCommandsFetch()
+      return false
+    }
+    this.replaceCommands(commands)
+    return true
+  }
+
+  private replaceCommands(commands: readonly CommandRecord[]): void {
+    this.cancelCommandsFetch()
     this.commandList =
       commands.length > MAX_COMMANDS ? commands.slice(commands.length - MAX_COMMANDS) : [...commands]
     this.rebuildCommandIndex()
-    this.onCommands?.(this.commandList)
   }
 
   /**

@@ -12,7 +12,7 @@
  */
 import { mergeSearchMatches } from '../search-results.ts'
 import { BULK_CHUNK_BYTES, MAX_FRAME_PAYLOAD, PROTOCOL_VERSION, WireError, WireReader } from '../wire/codec.ts'
-import { MAX_HELLO_FRAME_PAYLOAD } from '../wire/constants.ts'
+import { MAX_COMMANDS, MAX_HELLO_FRAME_PAYLOAD } from '../wire/constants.ts'
 import { computeClientProof, ctEq32, randomNonce32, sha256, verifyServerProof } from '../wire/auth.ts'
 import { FrameDecoder, encodeFin, type FrameHeader } from '../wire/frame.ts'
 import {
@@ -872,7 +872,7 @@ export class TerminalClient {
     this.streams.set(streamId, source.handler(onRawOutput))
 
     try {
-      const reply = await this.request(CONTROL_STREAM_ID, {
+      const reply = await this.requestOrdered(CONTROL_STREAM_ID, {
         kind: 'attach',
         session,
         streamId,
@@ -880,9 +880,11 @@ export class TerminalClient {
         initialViewport: options.initialViewport ?? null,
         initialOutputCredit,
         initialFrameCredit,
+      }, (msg) => {
+        // Commands and a different screen can follow Attached in this very read.
+        if (msg.kind === 'attached') source.setInitialStatuses(msg.statuses, msg.epoch)
       })
       if (reply.kind !== 'attached') throw new WireError('InvalidTag', `expected attached, got ${reply.kind}`)
-      source.setInitialStatuses(reply.statuses, reply.epoch)
       return source
     } catch (err) {
       this.streams.delete(streamId)
@@ -957,6 +959,12 @@ interface Subscription {
   pendingEnded: SessionEvent | null
 }
 
+/** A screen change invalidates command coordinates, as in MarksTracker.on_epoch_change. */
+function withoutCommandLines(record: CommandRecord): CommandRecord {
+  if (record.promptLine === null && record.outputLine === null && record.endLine === null) return record
+  return { ...record, promptLine: null, outputLine: null, endLine: null }
+}
+
 interface InitialHandoff {
   readonly events: Array<{ readonly afterSeq: number; readonly event: SessionEvent }>
   payloadBytes: number
@@ -985,6 +993,9 @@ export class BrokerSessionSource implements TerminalSource {
   // Frame sequence numbers keep them in order even when newer frames supersede buffered frames.
   private handoff: InitialHandoff | null = { events: [], payloadBytes: 0, closeAfterExit: null }
   private _initialCommandEpoch?: number
+  private commandEpoch?: number
+  // Mirror the bounded broker ring in wire order. No event callbacks are replayed on remount.
+  private readonly commandHistory = new Map<number, CommandRecord>()
   private previousEpochThrough = -1
   private readonly liveQueue: QueuedDelivery[] = []
   private draining = false
@@ -1051,6 +1062,7 @@ export class BrokerSessionSource implements TerminalSource {
   setInitialStatuses(statuses: readonly StatusRecord[], epoch?: number): void {
     this._initialStatuses = statuses
     this._initialCommandEpoch = epoch
+    this.commandEpoch = epoch
   }
 
   /** Smoothed frame inter-arrival / ack interval estimate in milliseconds. */
@@ -1148,12 +1160,8 @@ export class BrokerSessionSource implements TerminalSource {
       events.shift()
       const { event, afterSeq } = first
       if (event.kind === 'commandStarted' || event.kind === 'commandFinished') {
-        // Events before the first frame belong to the attachment's epoch. A
-        // screen change invalidates line numbers, as in MarksTracker.on_epoch_change.
-        const changedSinceAttach =
-          afterSeq === 0 && frame && this.initialCommandEpoch !== undefined && frame.epoch !== this.initialCommandEpoch
-        if (changedSinceAttach || afterSeq <= this.previousEpochThrough) {
-          const record = { ...event.record, promptLine: null, outputLine: null, endLine: null }
+        if (afterSeq <= this.previousEpochThrough) {
+          const record = withoutCommandLines(event.record)
           return { kind: 'event', event: { ...event, record } }
         }
         // A discarded frame can already have established the newer screen for
@@ -1173,7 +1181,6 @@ export class BrokerSessionSource implements TerminalSource {
   private pushBufferedFrame(frame: FrameUpdate): void {
     const last = this.bufferedFrames.at(-1)
     const epochChanged = last !== undefined && last.epoch !== frame.epoch
-    if (epochChanged && this.handoff) this.previousEpochThrough = last.seq
     if (frame.fullSync || epochChanged) {
       this.bufferedFrames.length = 0
       this.bufferedFrames.push(frame)
@@ -1324,6 +1331,11 @@ export class BrokerSessionSource implements TerminalSource {
           this.ewmaIntervalMs = this.ewmaIntervalMs * 0.75 + dt * 0.25
         }
         this.lastFrameAtMs = now
+        if (this.commandEpoch !== undefined && this.commandEpoch !== msg.frame.epoch) {
+          this.previousEpochThrough = this.lastSeq
+          for (const [id, record] of this.commandHistory) this.commandHistory.set(id, withoutCommandLines(record))
+        }
+        this.commandEpoch = msg.frame.epoch
         this.lastSeq = msg.frame.seq
         if (this.draining) {
           this.liveQueue.push({ kind: 'frame', frame: msg.frame })
@@ -1362,6 +1374,17 @@ export class BrokerSessionSource implements TerminalSource {
       case 'commandStarted':
       case 'commandFinished':
       case 'cwdChanged':
+        if (msg.kind === 'commandStarted' || msg.kind === 'commandFinished') {
+          // A screen change can overtake a queued finish. MarksTracker can add
+          // a new end line, but never restores the old prompt or output lines.
+          const prior = this.commandHistory.get(msg.record.id)
+          if (msg.kind === 'commandFinished' && prior?.outcome.kind === 'running'
+            && prior.outputLine === null && (msg.record.outputLine !== null || msg.record.promptLine !== null)) {
+            msg = { ...msg, record: withoutCommandLines(msg.record) }
+          }
+          this.commandHistory.set(msg.record.id, msg.record)
+          if (this.commandHistory.size > MAX_COMMANDS) this.commandHistory.delete(this.commandHistory.keys().next().value!)
+        }
         if (this.subs.size > 0 || this.draining) {
           this.liveQueue.push({ kind: 'event', event: msg })
           if (!this.draining) this.drainBuffered()
@@ -1714,8 +1737,15 @@ export class BrokerSessionSource implements TerminalSource {
     }
   }
 
+  finalCommands(): readonly CommandRecord[] | undefined {
+    // Rewound sessions end with StreamClosed, never Exited. A seek may have replaced
+    // the entire history, so only restore the ring after a real process exit.
+    return this.endedEvent?.kind === 'exited' ? [...this.commandHistory.values()] : undefined
+  }
+
   async commands(): Promise<readonly CommandRecord[]> {
     this.ensureActive()
+    const epoch = this.commandEpoch
     let installed: readonly CommandRecord[] | null = null
     let tracked = false
     const release = () => {
@@ -1731,7 +1761,13 @@ export class BrokerSessionSource implements TerminalSource {
           release()
           if (msg.kind !== 'commandsReply') return
           installed = msg.commands
-          if (this.commandsInFlight === 0) {
+          // A Frame can overtake the Event lane. A pre-switch request can
+          // still be the last snapshot before a process exits, but it cannot
+          // supply current coordinates or replace a replay's post-seek state.
+          const moved = epoch !== this.commandEpoch
+          this.commandHistory.clear()
+          for (const record of installed) this.commandHistory.set(record.id, moved ? withoutCommandLines(record) : record)
+          if (!moved && this.commandsInFlight === 0) {
             this.deliverSearch({ kind: 'commandsSnapshot', commands: installed })
           }
         },

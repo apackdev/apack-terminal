@@ -220,6 +220,9 @@ export interface TerminalSource {
   commands(): Promise<readonly CommandRecord[]>
   commandOutput?(commandId: number): Promise<string | null>
 
+  /** Last known command history at process exit, including updates missed while detached. */
+  finalCommands?(): readonly CommandRecord[] | undefined
+
   /** Fetches active image placements and content-addressed compressed image blobs. */
   images(): Promise<{ readonly imagesGen: number; readonly placements: readonly ImagePlacement[] }>
   getImageBlob(blob: Uint8Array): Promise<ImageBlobData>

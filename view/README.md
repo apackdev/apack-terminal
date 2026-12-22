@@ -76,8 +76,9 @@ npm run build        # dist/, which is what a consumer bundles
 - **Ordered shutdown.** The client drains already decoded messages after transport loss. An explicit
   `client.close()` cancels immediately. A view can read the final search count in `onEnded` even if
   an automatic renewal was interrupted. If the final `onFound` unmounts the view, `onEnded` waits
-  for the next mount unless the view is disposed. A late first mount retains buffered command records and
-  clears line numbers that belong to an earlier screen. See [view delivery](../docs/architecture/views.md).
+  for the next mount unless the view is disposed. At process exit the view recovers up to 256 commands,
+  including completions during an unmount, with stale screen coordinates cleared.
+  See [view delivery](../docs/architecture/views.md).
 
 - **Dual painter pipeline (`WebGL2AtlasPainter` + `CanvasPainter`).** `TerminalView` defaults to
   `CanvasPainter`; pass `painter: (f) => createPainter(f)` to prefer `WebGL2AtlasPainter` (`preferWebGL !== false`),

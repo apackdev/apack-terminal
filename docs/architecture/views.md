@@ -20,10 +20,18 @@ callback unmounts the view, the next mount delivers `onEnded`. If that callback 
 mount still delivers `onEnded`. Re-entering from `onEnded` cannot deliver it twice. Disposing the
 view cancels an undelivered notification.
 
-A final full frame can replace all earlier buffered frames. A first mount keeps the command
-records that precede it, even if the session has ended and cannot answer a history request.
-The attachment epoch and the buffered frame sequence identify commands from an earlier screen.
-Their text and exit status survive, but their line numbers no longer refer to the displayed screen.
+Each broker source keeps the last 256 commands in wire order, even while the view is detached.
+A history reply replaces the list, including when empty. Subsequent start and finish events
+update it by command ID. A screen change clears obsolete line numbers while keeping the command
+text and outcome. A history reply carries no epoch, so a request spanning a screen change also
+loses its line numbers. If a queued finish restores the invalidated start lines of a running
+command, its end line also belongs to the old screen. A finish on the new screen can still
+supply a new end line. The next reply on a stable screen can supply current coordinates.
+
+At process exit the view installs this history before final callbacks, even if the last request
+never got a reply. A changed list triggers `onCommands` once. A later mount sees the same outcome
+without replaying notifications for individual commands. A stream closure alone cannot restore
+history, since a replay seek may have replaced it.
 
 EOF, a broker FIN or a failed write stops new I/O immediately. The client dispatches messages
 it has already decoded in receive order, including replies on other streams, before rejecting
