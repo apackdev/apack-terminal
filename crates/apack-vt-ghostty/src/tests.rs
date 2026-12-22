@@ -5168,6 +5168,67 @@ fn text_wait_preserves_unwritten_blanks_before_a_wrap_spacer() {
 }
 
 #[test]
+fn text_wait_after_overwriting_a_wrapped_wide_glyph() {
+    // CR + A replaces 日 and clears the spacer on the previous, still wrapped row.
+    // The next 日 forces a formatter cut just after the blank hard line.
+    let first = "\x1b[15C日\r";
+    let last = "A\r\n\r\n\x1b[15C日\r\nX";
+    check_text_wait(first, last, "A\n\n", true);
+    check_text_wait(first, last, "\nA", false);
+    check_text_wait(first, last, "                A\n\n               日\nX", true);
+    // A cut at the internal 64-row boundary must preserve the same gap.
+    let initial = format!("{}B\x1b[14C日\r", "x".repeat(16 * 63));
+    check_text_wait(&initial, "A", "B               A", true);
+    check_text_wait(&initial, "A", "BA", false);
+}
+
+#[test]
+fn erased_spacer_row_continues_the_preceding_wrap() {
+    let first = format!("{}x\r\x1b[2K\x1b[15C日\r", "ABCDEFGHIJKLMNOP".repeat(64));
+    check_text_wait(&first, "本", " 本", true);
+    check_text_wait(&first, "本", "\n本", false);
+    let span = CellSpan { start: CellPos { line: 0, col: 0 }, end: CellPos { line: 2, col: 7 } };
+    for (suffix, expected) in [("", "ABCDEFGH       日"), ("\rA", "ABCDEFGH        A")] {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(8, 4))).unwrap();
+        vt.feed(format!("ABCDEFGHx\r\x1b[2K\x1b[7C日{suffix}").as_bytes(), &mut Vec::new());
+        for batch in [1, 2, 3, 64] {
+            assert_eq!(vt.text_of_batched(span, 128, batch), expected, "batch {batch}");
+        }
+    }
+}
+
+#[test]
+fn unpadded_wraps_stay_in_one_formatter_batch() {
+    for row in ["abcdefgh", "日本語日"] {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(8, 24))).unwrap();
+        let text = row.repeat(20);
+        vt.feed(text.as_bytes(), &mut Vec::new());
+        let mut chunks = Vec::new();
+        vt.visit_text(0, 24, 64, &mut |newlines, spaces, body| {
+            chunks.push((newlines, spaces, body.to_owned()));
+            true
+        });
+        assert_eq!(chunks, [(0, 0, text)]);
+    }
+}
+
+#[test]
+fn overwritten_wrap_spacer_preserves_gaps_and_hard_breaks_across_batches() {
+    let span = |line, col| CellSpan { start: CellPos { line, col }, end: CellPos { line: 8, col: 7 } };
+    for (before, gap) in [("", 8), ("B", 7), ("日", 6), ("B  ", 5), ("B\u{301}", 7)] {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(8, 9))).unwrap();
+        let input = format!("top\r\n\r\n{before}\x1b[7C日\rA\r\n\r\n\x1b[7C日\r\nX");
+        vt.feed(input.as_bytes(), &mut Vec::new());
+        let expected = format!("top\n\n{before}{}A\n\n       日\nX", " ".repeat(gap));
+        for batch in [1, 2, 3, 4, 5, 64] {
+            assert_eq!(vt.text_of_batched(span(0, 0), 128, batch), expected, "{before:?}, batch {batch}");
+            assert_eq!(vt.text_of_batched(span(2, 5), 128, batch), "   A\n\n       日\nX");
+            assert_eq!(vt.text_of_batched(span(3, 0), 128, batch), "A\n\n       日\nX");
+        }
+    }
+}
+
+#[test]
 fn text_wrap_spacer_never_imports_the_next_rows_glyph() {
     let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(8, 4))).unwrap();
     vt.feed("1234567日本語".as_bytes(), &mut Vec::new());

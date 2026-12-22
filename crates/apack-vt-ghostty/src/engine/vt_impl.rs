@@ -641,18 +641,21 @@ impl GhosttyEngine {
         let mut cur_line = start_line;
         while cur_line <= end_line {
             let base_end = cur_line.saturating_add(step.saturating_sub(1)).min(end_line);
-            // Ghostty can emit a hard break and lose blanks when a spacer row
-            // follows other logical lines. Cut at the spacer so format_span_raw
-            // can keep its gap. A mid-wrap cut disables trimming for the whole
-            // selection, so finish preceding hard lines in their own batch.
+            // Format a padded wrap alone. Ghostty can turn its gap into a newline
+            // when it follows even another soft wrap, including after the wide
+            // glyph is overwritten. A mid-wrap cut disables trimming for the
+            // whole selection, so finish preceding hard lines in their own batch.
             let mut batch_end = base_end;
             let mut last_break = None;
             let mut hard_lines = 0;
             for row in cur_line..=base_end {
                 if self.screen_row_is_wrapped(row) {
-                    if row == base_end || self.ends_in_wrap_spacer(row) {
-                        batch_end = last_break.unwrap_or(row);
+                    if self.ends_in_wrap_padding(row) {
+                        batch_end = last_break.unwrap_or_else(|| if row == cur_line { row } else { row - 1 });
                         break;
+                    }
+                    if row == base_end {
+                        batch_end = last_break.unwrap_or(row);
                     }
                 } else {
                     last_break = Some(row);

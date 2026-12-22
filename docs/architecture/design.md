@@ -146,7 +146,11 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
   Ghostty preserves interior spaces and blank lines across batches. When a batch ends on the
   padding cell before a wrapped wide glyph, its formatter includes the next glyph. We strip the
   formatter's exact contribution for that cell, keeping unwritten spaces and combining marks
-  intact. The next row owns the glyph. A partial scan withholds spaces at a soft wrap
+  intact. The next row owns the glyph. Overwriting it can clear the padding cell while
+  leaving the soft wrap in place. We format each padded row separately, even when it follows
+  other soft wraps. For a cleared spacer we count the selected unwritten cells back to the
+  last occupied cell. This keeps an empty wrapped row from introducing
+  a newline and hiding a later blank line. A partial scan withholds spaces at a soft wrap
   until later text confirms they are interior. Even a short needle
   can span many rows when Ghostty trims wrapped spaces before a hard break. The session counts hard
   breaks in each margin to see which pending needles could still match beyond it. A trailing newline

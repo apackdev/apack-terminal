@@ -24,6 +24,12 @@ use super::{ApcState, GhosttyEngine, NamedImageProbe};
 const REVERSE_VIDEO_MODE: u16 = 5;
 const BRACKETED_PASTE_MODE: u16 = 2004;
 
+#[derive(PartialEq, Eq)]
+enum WrapPadding {
+    Spacer,
+    Blank,
+}
+
 /// Silent `q=2` APC prefix prepended before a [`NamedImageProbe`] to abandon any in-flight `m=1`
 /// direct transfer so it cannot hijack the probe's `AA==` payload (shared with WAL recording so
 /// live VT and replay stay bit-for-bit identical).
@@ -115,20 +121,30 @@ impl GhosttyEngine {
         applied_scroll
     }
 
-    pub(super) fn ends_in_wrap_spacer(&self, line: u64) -> bool {
-        self.screen_grid_ref(CellPos { line, col: self.size.cols.get() - 1 }).is_some_and(Self::is_spacer)
+    pub(super) fn ends_in_wrap_padding(&self, line: u64) -> bool {
+        self.screen_grid_ref(CellPos { line, col: self.size.cols.get() - 1 }).and_then(Self::wrap_padding).is_some()
     }
 
-    fn is_spacer(grid_ref: sys::GridRef) -> bool {
+    fn wrap_padding(grid_ref: sys::GridRef) -> Option<WrapPadding> {
         let mut cell: sys::Cell = 0;
+        let mut has_text = true;
         let mut wide = sys::CellWide::NARROW;
-        // SAFETY: grid_ref is live for this read and WIDE writes a CellWide value.
+        // SAFETY: grid_ref is live for this read. HAS_TEXT writes a bool and WIDE a CellWide.
         unsafe {
-            if sys::ghostty_grid_ref_cell(&raw const grid_ref, &raw mut cell) == sys::Result::SUCCESS {
-                let _ = sys::ghostty_cell_get(cell, sys::CellData::WIDE, (&raw mut wide).cast());
+            if sys::ghostty_grid_ref_cell(&raw const grid_ref, &raw mut cell) != sys::Result::SUCCESS {
+                return None;
             }
+            let _ = sys::ghostty_cell_get(cell, sys::CellData::HAS_TEXT, (&raw mut has_text).cast());
+            if has_text {
+                return None;
+            }
+            let _ = sys::ghostty_cell_get(cell, sys::CellData::WIDE, (&raw mut wide).cast());
         }
-        wide == sys::CellWide::SPACER_HEAD
+        match wide {
+            sys::CellWide::SPACER_HEAD => Some(WrapPadding::Spacer),
+            sys::CellWide::NARROW => Some(WrapPadding::Blank),
+            _ => None, // The second cell of a wide glyph is already accounted for.
+        }
     }
 
     pub(super) fn format_span_raw(&self, span: CellSpan, trim: bool) -> String {
@@ -137,20 +153,31 @@ impl GhosttyEngine {
             return String::new();
         };
         let mut text = self.format_selection(start_ref, end_ref, trim);
-        // At a mid-wrap cut Ghostty includes the next row's wide glyph for a wrap spacer.
-        // Moving the endpoint left loses unwritten spaces before it. Format the spacer
-        // alone to remove exactly the extra grapheme, including any combining marks.
-        if !trim && Self::is_spacer(end_ref) {
-            let extra = self.format_selection(end_ref, end_ref, trim);
-            if let Some(prefix) = text.strip_suffix(&extra) {
-                text.truncate(prefix.len());
-            }
+        if trim {
+            return text;
         }
-        // If the selection starts inside that unwritten gap Ghostty emits a newline
-        // for the blank first row. It is a soft wrap, so retain the selected spaces.
-        let last_col = self.size.cols.get() - 1;
-        if text.starts_with('\n') && self.ends_in_wrap_spacer(span.start.line) {
-            text.replace_range(..1, &" ".repeat(usize::from(last_col - span.start.col)));
+        match Self::wrap_padding(end_ref) {
+            Some(WrapPadding::Spacer) => {
+                // Ghostty includes the next row's wide glyph. Strip exactly that grapheme,
+                // including combining marks, without losing unwritten cells before it.
+                let extra = self.format_selection(end_ref, end_ref, trim);
+                if let Some(prefix) = text.strip_suffix(&extra) {
+                    text.truncate(prefix.len());
+                }
+                // Starting inside the gap makes Ghostty emit a newline for the blank row.
+                if text.starts_with('\n') {
+                    text.replace_range(..1, &" ".repeat(usize::from(span.end.col - span.start.col)));
+                }
+            }
+            Some(WrapPadding::Blank) => {
+                // Overwriting the wide glyph clears its spacer but leaves a soft wrap.
+                // Ghostty omits unwritten cells at a selection's end, even without trim.
+                let blanks = (span.start.col..=end_ref.x)
+                    .rev()
+                    .take_while(|&x| Self::wrap_padding(sys::GridRef { x, ..end_ref }) == Some(WrapPadding::Blank));
+                text.extend(blanks.map(|_| ' '));
+            }
+            None => {}
         }
         text
     }
