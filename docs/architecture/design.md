@@ -146,13 +146,18 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
   Ghostty preserves interior spaces and blank lines across batches. When a batch ends on the
   padding cell before a wrapped wide glyph, its formatter includes the next glyph. We strip the
   formatter's exact contribution for that cell, keeping unwritten spaces and combining marks
-  intact. The next row owns the glyph. A partial
-  scan withholds spaces at a soft wrap until later text confirms they are interior. Even a short needle
+  intact. The next row owns the glyph. A partial scan withholds spaces at a soft wrap
+  until later text confirms they are interior. Even a short needle
   can span many rows when Ghostty trims wrapped spaces before a hard break. The session counts hard
   breaks in each margin to see which pending needles could still match beyond it. A trailing newline
   can also become visible when a distant row gains text. These cases and epoch changes can require
   a full scan. The session shares one deferred scan across waiters, coalesces it for up to 150 ms
   and runs it before timeout or process exit.
+  A grid resize can erase a match or expose one without any new output. Before changing
+  the grid, the session finishes any deferred scan against the old screen. After a
+  successful resize, all remaining text waits share a single pass over the reflowed
+  history and screen in bounded chunks. Pixel-only and identical sizes skip both scans.
+  The same rule applies to explicit sizes and viewport hints.
   A session keeps at most `MAX_SEARCH_WATCHES_PER_SESSION = 4` search
   watches (one per stream); a `SetSearch` from another stream past that is refused with `ResourceLimit`.
   When output changes or history is evicted, a query containing a newline gets a full refresh

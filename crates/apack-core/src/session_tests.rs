@@ -4036,6 +4036,55 @@ fn audit_m6_text_waits_are_checked_over_the_changed_lines_once() {
 }
 
 #[test]
+fn text_wait_resize_scans_in_shared_chunks_only_for_changed_grids() {
+    let mut vt = StubVt::new(40, 4);
+    vt.use_row_text_of = true;
+    vt.first_active_line = 260;
+    vt.scrollback = 260;
+    let mut session =
+        SessionMachine::new(sid(1), vt, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    let key = (conn(1), nz_stream(1));
+    let mut fx = Vec::new();
+    session.attach_stream(key, att_for(key), SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, &mut fx);
+    let resize = |session: &mut SessionMachine<_>, cols| {
+        session.handle_stream_msg(
+            key,
+            att_for(key),
+            RequestId::from_raw(3),
+            ClientMsg::ExplicitResize {
+                size: GridSize::new(cols, 4).unwrap(),
+                cell_px: CellPx { width: 8, height: 16 },
+            },
+            &mut Vec::new(),
+        );
+    };
+    for id in 1..=2 {
+        session.register_wait(
+            conn(1),
+            RequestId::from_raw(id),
+            WaitCondition::Text(format!("absent-{id}")),
+            500,
+            ts(0),
+            &mut fx,
+        );
+    }
+    session.vt().text_of_spans.borrow_mut().clear();
+    resize(&mut session, 40); // Pixel geometry only.
+    resize(&mut session, 40); // No change.
+    session.vt_mut().fail_next_resize = true;
+    resize(&mut session, 32);
+    assert!(session.vt().text_of_spans.borrow().is_empty());
+    resize(&mut session, 32);
+    assert_eq!(*session.vt().text_of_spans.borrow(), [(0, 127), (128, 255), (256, 263)]);
+    assert_eq!(session.next_deadline(), Some(ts(500)), "no extra deferred scan");
+    session.cancel_waiters_for_conn(conn(1));
+    session.vt().text_of_spans.borrow_mut().clear();
+    resize(&mut session, 24);
+    assert!(session.vt().text_of_spans.borrow().is_empty());
+    assert_eq!(session.next_deadline(), None);
+}
+
+#[test]
 fn text_wait_rescans_only_when_omitted_rows_can_affect_whitespace() {
     for (rows, wrap, needle, rescan) in [
         (24, None, "absent", false),

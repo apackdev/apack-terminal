@@ -5030,6 +5030,112 @@ fn check_text_wait(first: &str, last: &str, needle: &str, expected: bool) {
     assert_eq!(session.next_deadline(), None);
 }
 
+#[track_caller]
+fn check_resize_text_wait(resize: apack_proto::messages::ClientMsg) {
+    use apack_core::lease::ConnId;
+    use apack_core::session::{SessionEffect, StreamAttachmentId};
+    use apack_core::time::WallMs;
+    use apack_proto::types::{WaitCondition, WaitOutcome};
+
+    // The alternate screen clips its right edge on resize. Dropping E joins D
+    // to the hard line break, so the match exists only until the next repaint.
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(8, 5))).unwrap();
+    vt.feed(b"\x1b[?1049hABCDE\r\nY", &mut Vec::new());
+    vt.take_dirty_viewport();
+    let mut session = SessionMachine::new(
+        SessionId::new(1).unwrap(),
+        vt,
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let key = (ConnId::new(1).unwrap(), NonZeroStreamId::new(1).unwrap());
+    let att = StreamAttachmentId::new(1).unwrap();
+    let mut effects = Vec::new();
+    session.attach_stream(key, att, SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, &mut effects);
+    effects.clear();
+    let ts = TimestampMs::from_millis;
+    let wait = WaitCondition::Text("ABCD\nY".into());
+    session.register_wait(key.0, RequestId::from_raw(1), wait.clone(), 10, ts(0), &mut effects);
+    assert!(effects.is_empty());
+    session.handle_stream_msg(key, att, RequestId::from_raw(2), resize, &mut effects);
+    assert_eq!(session.current_size(), grid(4, 5));
+    session.register_wait(key.0, RequestId::from_raw(3), wait, 10, ts(1), &mut effects);
+    session.on_pty_output(b"\x1b[2J", ts(2), WallMs::from_millis(2), &mut effects);
+    session.poll_timers(ts(11), &mut effects);
+    let answers: Vec<_> = effects
+        .into_iter()
+        .filter_map(|e| match e {
+            SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome }, .. } => Some((req_id, outcome)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers, [(RequestId::from_raw(1), WaitOutcome::Met), (RequestId::from_raw(3), WaitOutcome::Met)]);
+    assert_eq!(session.next_deadline(), None);
+}
+
+#[test]
+fn text_wait_matches_on_explicit_resize_before_repaint() {
+    check_resize_text_wait(apack_proto::messages::ClientMsg::ExplicitResize {
+        size: grid(4, 5),
+        cell_px: CellPx::default(),
+    });
+}
+
+#[test]
+fn text_wait_matches_on_viewport_resize_before_repaint() {
+    check_resize_text_wait(apack_proto::messages::ClientMsg::ViewportHint(apack_proto::types::ViewportHint {
+        size: grid(4, 5),
+        cell_px: CellPx::default(),
+        visible: true,
+        focused: true,
+    }));
+}
+
+#[test]
+fn text_wait_matches_before_resize_clips_a_deferred_match() {
+    use apack_core::lease::ConnId;
+    use apack_core::session::{SessionEffect, StreamAttachmentId};
+    use apack_core::time::WallMs;
+    use apack_proto::messages::ClientMsg;
+    use apack_proto::types::{WaitCondition, WaitOutcome};
+
+    // Wrapped spaces trim away before B, leaving the A outside the dirty scan's margin.
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(8, 24))).unwrap();
+    vt.feed(format!("\x1b[?1049hA{}\r\n", " ".repeat(64)).as_bytes(), &mut Vec::new());
+    vt.take_dirty_viewport();
+    let mut session = SessionMachine::new(
+        SessionId::new(1).unwrap(),
+        vt,
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let key = (ConnId::new(1).unwrap(), NonZeroStreamId::new(1).unwrap());
+    let att = StreamAttachmentId::new(1).unwrap();
+    let mut effects = Vec::new();
+    session.attach_stream(key, att, SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, &mut effects);
+    let ts = TimestampMs::from_millis;
+    session.register_wait(key.0, RequestId::from_raw(1), WaitCondition::Text("A\nB".into()), 500, ts(0), &mut effects);
+    session.on_pty_output(b"B", ts(1), WallMs::from_millis(1), &mut effects);
+    assert_eq!(session.next_deadline(), Some(ts(1 + apack_core::SEARCH_COALESCE_MS)));
+    effects.clear();
+    session.handle_stream_msg(
+        key,
+        att,
+        RequestId::from_raw(2),
+        ClientMsg::ExplicitResize { size: grid(8, 3), cell_px: CellPx::default() },
+        &mut effects,
+    );
+    assert_eq!(session.current_size(), grid(8, 3));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        SessionEffect::Send { req_id, msg: BrokerMsg::Waited { outcome: WaitOutcome::Met }, .. }
+            if *req_id == RequestId::from_raw(1)
+    )));
+    assert_eq!(session.next_deadline(), None);
+}
+
 #[test]
 fn text_wait_matches_substrings_inside_space_runs_and_graphemes() {
     for (text, needle) in [("A  B", " B"), ("A\tB", "  B"), ("A\u{301}", "A"), ("A\u{301}BC", "\u{301}B")] {

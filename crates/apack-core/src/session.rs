@@ -1140,6 +1140,15 @@ impl<V: VtEngine> SessionMachine<V> {
         });
     }
 
+    /// Finish a deferred scan before the current screen or a text waiter goes away.
+    fn flush_deferred_text_waiters(&mut self, effects: &mut Vec<SessionEffect>) {
+        if let Some(tid) = self.text_wait_flush_timer.take() {
+            self.timers.cancel(tid);
+            let meta = self.vt.meta();
+            self.check_text_waiters(meta.oldest_line(), meta.total_lines(), effects);
+        }
+    }
+
     fn cancel_orphaned_text_wait_flush(&mut self) {
         if !self.waiters.iter().any(|w| matches!(w.condition, WaitCondition::Text(_)))
             && let Some(tid) = self.text_wait_flush_timer.take()
@@ -1469,12 +1478,7 @@ impl<V: VtEngine> SessionMachine<V> {
         if let Some(tid) = self.sync_hold.take() {
             self.timers.cancel(tid);
         }
-        if let Some(tid) = self.text_wait_flush_timer.take() {
-            self.timers.cancel(tid);
-            // Flush any deferred Text waiter scan before resolving waiters as Exited.
-            let meta = self.vt.meta();
-            self.check_text_waiters(meta.oldest_line(), meta.total_lines(), effects);
-        }
+        self.flush_deferred_text_waiters(effects);
         if let Some(tid) = self.search_flush_timer.take() {
             self.timers.cancel(tid);
             // After Exited the view can no longer request the final matches.
@@ -1563,12 +1567,8 @@ impl<V: VtEngine> SessionMachine<V> {
                     // Flush any deferred Text waiter scan before declaring a Text
                     // waiter timed out (handles both earlier WaitTimeout deadlines and same-tick
                     // ties where WaitTimeout has a lower TimerId than TextWaitFlush).
-                    if self.waiters.iter().any(|w| w.timer == tid && matches!(w.condition, WaitCondition::Text(_)))
-                        && let Some(flush_tid) = self.text_wait_flush_timer.take()
-                    {
-                        self.timers.cancel(flush_tid);
-                        let meta = self.vt.meta();
-                        self.check_text_waiters(meta.oldest_line(), meta.total_lines(), effects);
+                    if self.waiters.iter().any(|w| w.timer == tid && matches!(w.condition, WaitCondition::Text(_))) {
+                        self.flush_deferred_text_waiters(effects);
                     }
                     if let Some(pos) = self.waiters.iter().position(|w| w.timer == tid) {
                         let w = self.waiters.remove(pos);
@@ -2119,8 +2119,12 @@ impl<V: VtEngine> SessionMachine<V> {
     }
 
     fn apply_resize(&mut self, size: GridSize, cell_px: CellPx, effects: &mut Vec<SessionEffect>) -> bool {
-        if size == self.current_size && cell_px == self.current_cell_px {
+        let grid_changed = size != self.current_size;
+        if !grid_changed && cell_px == self.current_cell_px {
             return true;
+        }
+        if grid_changed {
+            self.flush_deferred_text_waiters(effects);
         }
         let prev_epoch = self.vt.meta().epoch;
         let mut vt_events = Vec::new();
@@ -2143,8 +2147,14 @@ impl<V: VtEngine> SessionMachine<V> {
                 _ => {}
             }
         }
-        let new_epoch = self.vt.meta().epoch;
+        let meta = self.vt.meta();
+        let new_epoch = meta.epoch;
         let _ = self.vt.take_dirty_viewport();
+        if grid_changed {
+            // Reflow can change history, and clipping can expose a match that the next repaint
+            // immediately erases. Check all remaining text waits together in bounded chunks.
+            self.check_text_waiters(meta.oldest_line(), meta.total_lines(), effects);
+        }
         if new_epoch != prev_epoch {
             self.marks.on_epoch_change();
             if !self.searches.is_empty() {
