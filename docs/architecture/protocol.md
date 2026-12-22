@@ -127,8 +127,15 @@ means a requested line with no row does not exist, so a view never marks lines a
      into one immutable session viewport, shared across attachments. The grid and per-row
      limits bound that separate storage. Each pull materializes one wire frame. The last pull
      or detach releases the reference. A connection can pin one such multipart viewport at a
-     time. A second distinct one before the first drains trips the slow-reader limit. Ordinary
-     single-frame snapshots are charged in full against the existing queue.
+     time. If another screen finishes before it drains, its frames enter the ordinary queue
+     at their full encoded size, including sequence numbers. Each pull releases that frame's
+     charge. The slow-reader limit still applies if the queue cannot fit the extra bytes.
+   - On a raw stream, `Exited` follows that stream's pending search updates and bulk replies
+     in the same FIFO. Any remaining raw output drains before `StreamClosed`. On other event
+     streams `Exited` is the last message. A credit update can arrive after the broker has
+     retired the stream. Fire-and-forget `FrameAck` and `OutputCredit` messages for absent
+     streams have no effect. Requests with a reply ID still receive `NoSuchStream`, and
+     credit updates on live streams still undergo normal validation.
    - Per-session PTY stdin write backlog is capped at `MAX_PTY_WRITE_BYTES = 16 MiB`.
 
 ## Error Codes (`crates/apack-proto/src/types.rs::ErrorCode`)

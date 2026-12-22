@@ -827,26 +827,12 @@ impl SimWorld {
     }
 
     fn flush_final_views(&mut self, sid: SessionId) {
-        let subs = self.sessions.get(&sid).map_or_else(Vec::new, SessionMachine::view_subscribers);
-        for (key, att) in subs {
-            let (conn, stream_id) = key;
-            let now = self.now;
-            let broker = &mut self.broker;
-            let mut b_actions = Vec::new();
-            if let Some(sess) = self.sessions.get_mut(&sid) {
-                sess.mark_view_full_sync(key);
-                let _ = sess.try_publish_view(key, |mut frame| {
-                    let Some(next_seq) = broker.peek_next_frame_seq(conn, stream_id, att) else {
-                        return false;
-                    };
-                    frame.full_sync = true;
-                    frame.scroll_delta = 0;
-                    frame.seq = next_seq;
-                    broker.publish_final_frame(conn, stream_id, att, frame, now, &mut b_actions);
-                    true
-                });
-            }
-            self.process_broker_actions(b_actions);
+        let Some(session) = self.sessions.get(&sid) else { return };
+        let view = session.final_view();
+        for ((conn, stream_id), att) in session.view_subscribers() {
+            let mut actions = Vec::new();
+            self.broker.publish_final_view(conn, stream_id, att, &view, self.now, &mut actions);
+            self.process_broker_actions(actions);
         }
     }
 

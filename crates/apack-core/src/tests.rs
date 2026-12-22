@@ -1188,7 +1188,7 @@ fn broker_multiplexing_frame_pacing_exit_ordering_and_slow_reader() {
     );
     broker.unregister_session(sid(1), "exited", ts(220), &mut actions);
 
-    // Expect: Exited (Event) -> Output("bye!") (RawOutput s1) -> StreamClosed (RawOutput s3) -> StreamClosed (RawOutput s1)
+    // Expect: Exited (Bulk) -> Output("bye!") (RawOutput s1) -> StreamClosed (RawOutput s3) -> StreamClosed (RawOutput s1)
     assert_eq!(
         broker.pop_outbound(conn(1)).unwrap().msg,
         BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() }
@@ -2447,23 +2447,173 @@ fn final_view_larger_than_connection_queue_drains_in_order() {
     assert_eq!(large.connection_budget_used(conn(1)), Some(0));
 }
 
+fn attach_exit_view(b: &mut BrokerCore, n: u32, raw: bool) -> StreamAttachmentId {
+    let mut actions = Vec::new();
+    let stream_id = nz_stream(n);
+    let session = sid(u64::from(n));
+    b.register_session(session, crate::broker::SessionLifetime::LeaseBound, false, &mut actions);
+    let flags = SubFlags::VIEW | SubFlags::EVENTS | if raw { SubFlags::RAW_OUTPUT } else { 0 };
+    b.feed_bytes(
+        conn(1),
+        &encode_client(
+            StreamId::CONTROL,
+            n + 10,
+            &ClientMsg::Attach {
+                session,
+                stream_id,
+                flags: SubFlags::from_bits(flags).unwrap(),
+                initial_viewport: None,
+                initial_output_credit: 64,
+                initial_frame_credit: FrameCredit { max_frames: 0, max_bytes: 65_536 },
+            },
+        ),
+        ts(11),
+        &mut actions,
+    );
+    confirm_attach_stream(b, conn(1), stream_id);
+    b.stream_attachment(conn(1), stream_id).unwrap()
+}
+
+fn enqueue_exit(b: &mut BrokerCore, n: u32) {
+    let mut actions = Vec::new();
+    b.enqueue_message(
+        conn(1),
+        nz_stream(n).as_stream_id(),
+        RequestId::PUSH,
+        OutboundPriority::Event,
+        BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors: Vec::new() },
+        ts(14),
+        &mut actions,
+    );
+    b.unregister_session(sid(u64::from(n)), "ended", ts(15), &mut actions);
+}
+
 #[test]
-fn final_view_headers_are_charged_through_detach_and_reuse() {
-    use crate::session::FinalView;
+fn final_view_overlap_does_not_close_an_unrelated_stream() {
+    let mut b = BrokerCore::new(AuthConfig::None);
+    handshake_ready(&mut b, conn(1), ts(10));
+    let first = attach_exit_view(&mut b, 1, false);
+    let second = attach_exit_view(&mut b, 2, false);
+    let third = attach_exit_view(&mut b, 3, false);
+    let mut actions = Vec::new();
+    let one = multipart_view("one");
+    let two = multipart_view("two");
+    assert_eq!(b.final_view_charge(conn(1), nz_stream(1), first, &one), Some(one.queued_bytes(1)));
+    assert_eq!(b.final_view_charge(conn(1), nz_stream(1), second, &one), None);
+    b.publish_final_view(conn(1), nz_stream(1), first, &one, ts(12), &mut actions);
+    let reset = b.pop_outbound(conn(1)).unwrap();
+    assert!(matches!(reset.msg, BrokerMsg::Frame(f) if f.full_sync && f.rows == one.frames()[0].rows));
+    // One write turn consumed the first part. Another session ends before the next pull.
+    enqueue_exit(&mut b, 1);
+    let before = b.connection_budget_used(conn(1)).unwrap();
+    let cost: usize = two.frames().iter().map(crate::broker::estimate_frame_encoded_bytes).sum();
+    assert_eq!(b.final_view_charge(conn(1), nz_stream(2), second, &two), Some(cost));
+    b.publish_final_view(conn(1), nz_stream(2), second, &two, ts(16), &mut actions);
+    assert!(b.is_attachment_active(conn(1), nz_stream(3), third));
+    assert_eq!(b.connection_budget_used(conn(1)), Some(before + cost));
+    enqueue_exit(&mut b, 2);
+    for (n, seq, part) in [(1, 2, &one.frames()[1]), (2, 1, &two.frames()[0]), (2, 2, &two.frames()[1])] {
+        let msg = b.pop_outbound(conn(1)).unwrap();
+        assert_eq!(msg.stream_id, nz_stream(n).as_stream_id());
+        assert_eq!(msg.encoded_bytes, crate::broker::estimate_encoded_bytes(&msg.msg));
+        let BrokerMsg::Frame(f) = msg.msg else { panic!("expected a final frame") };
+        assert_eq!(f.seq, seq);
+        assert_eq!(f.full_sync, seq == 1);
+        assert!(f.rows == part.rows);
+    }
+    for _ in 0..2 {
+        assert!(matches!(b.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::Exited { .. }));
+    }
+    assert_eq!(b.connection_budget_used(conn(1)), Some(0));
+    assert_eq!(b.held_stream_count(conn(1)), Some(1));
+    assert!(b.is_attachment_active(conn(1), nz_stream(3), third));
+}
+
+#[test]
+fn final_view_exit_follows_pending_search_even_with_raw_output() {
+    let mut b = BrokerCore::new(AuthConfig::None);
+    handshake_ready(&mut b, conn(1), ts(10));
+    attach_exit_view(&mut b, 1, true);
+    let mut actions = Vec::new();
+    b.publish_raw_output(sid(1), b"tail", ts(12), &mut actions);
+    b.enqueue_message(
+        conn(1),
+        nz_stream(1).as_stream_id(),
+        RequestId::PUSH,
+        OutboundPriority::Bulk,
+        BrokerMsg::SearchDelta { epoch: 1, from_line: 0, to_line: 1, added: Vec::new(), truncated: false },
+        ts(13),
+        &mut actions,
+    );
+    enqueue_exit(&mut b, 1);
+    let mut pop = || b.pop_outbound(conn(1)).unwrap().msg;
+    assert!(matches!(pop(), BrokerMsg::SearchDelta { .. }));
+    assert!(matches!(pop(), BrokerMsg::Exited { .. }));
+    assert!(matches!(pop(), BrokerMsg::Output {text} if text == "tail"));
+    assert!(matches!(pop(), BrokerMsg::StreamClosed { .. }));
+    assert_eq!(b.held_stream_count(conn(1)), Some(0));
+}
+
+#[test]
+fn final_view_late_credit_is_quiet_but_requests_still_get_errors() {
+    for raw in [false, true] {
+        let mut b = BrokerCore::new(AuthConfig::None);
+        handshake_ready(&mut b, conn(1), ts(10));
+        let att = attach_exit_view(&mut b, 1, raw);
+        let mut actions = Vec::new();
+        let stream = nz_stream(1).as_stream_id();
+        let ack = ClientMsg::FrameAck { seq: 1, credit: FrameCredit { max_frames: 1, max_bytes: 65_536 } };
+        let push = encode_client(stream, 0, &ack);
+        // An invalid sequence on an active stream must still fail.
+        b.feed_bytes(conn(1), &push, ts(12), &mut actions);
+        assert!(matches!(b.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::Error { code: ErrorCode::Malformed, .. }));
+        b.publish_final_view(conn(1), nz_stream(1), att, &multipart_view("test"), ts(13), &mut actions);
+        enqueue_exit(&mut b, 1);
+        assert!(matches!(b.pop_outbound(conn(1)).unwrap().msg,BrokerMsg::Frame(f) if f.seq==1));
+        b.feed_bytes(conn(1), &push, ts(16), &mut actions);
+        assert!(matches!(b.pop_outbound(conn(1)).unwrap().msg,BrokerMsg::Frame(f) if f.seq==2));
+        assert!(matches!(b.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::Exited { .. }));
+        if raw {
+            assert!(matches!(b.pop_outbound(conn(1)).unwrap().msg, BrokerMsg::StreamClosed { .. }));
+            b.feed_bytes(
+                conn(1),
+                &encode_client(stream, 0, &ClientMsg::OutputCredit { bytes: 1 }),
+                ts(17),
+                &mut actions,
+            );
+        }
+        // Credit may also arrive after the close has left the broker.
+        b.feed_bytes(conn(1), &push, ts(18), &mut actions);
+        assert!(b.pop_outbound(conn(1)).is_none());
+        for (req, msg) in [(21, ack), (0, ClientMsg::Pause)] {
+            b.feed_bytes(conn(1), &encode_client(stream, req, &msg), ts(19), &mut actions);
+            let reply = b.pop_outbound(conn(1)).unwrap();
+            assert_eq!(reply.req_id, RequestId::from_raw(req));
+            assert!(matches!(reply.msg, BrokerMsg::Error { code: ErrorCode::NoSuchStream, .. }));
+        }
+    }
+}
+
+fn multipart_view(text: &str) -> crate::session::FinalView {
     let mut frame = sample_frame();
     frame.rows = (0..66)
         .map(|line| apack_proto::types::PackedRow {
             line,
             flags: 0,
-            text: "tail".into(),
+            text: text.into(),
             runs: Vec::new(),
             styles: Vec::new(),
             links: core::iter::once(String::new()).chain(core::iter::repeat_n(String::from("x"), 1023)).collect(),
             pieces: Vec::new(),
         })
         .collect();
-    let other = FinalView::new((*frame).clone());
-    let view = FinalView::new(*frame);
+    crate::session::FinalView::new(*frame)
+}
+
+#[test]
+fn final_view_headers_are_charged_through_detach_and_reuse() {
+    let other = multipart_view("other");
+    let view = multipart_view("tail");
     assert_eq!(view.frames()[0].rows.len(), 64);
     assert_eq!(view.frames()[1].rows.len(), 2);
     let stream = nz_stream(1).as_stream_id();
@@ -2476,7 +2626,18 @@ fn final_view_headers_are_charged_through_detach_and_reuse() {
     assert_eq!(budget.used_bytes(), expected);
     assert_eq!(q.ordered_bytes(), expected);
     assert!(expected < 256);
+    // The full cost of an overlapping view includes every assigned sequence.
+    let cost = other.wire_bytes(0, 127) + other.wire_bytes(1, 128);
+    assert_eq!(q.final_view_charge(&other, 127), cost);
     assert!(q.push_view_part(stream, &other, 0, 129, &mut budget).is_err());
+    assert_eq!(budget.used_bytes(), expected);
+    // A smaller part fits. Dropping its stream must release its full charge
+    // without disturbing the other viewport's held parts.
+    let extra = nz_stream(2).as_stream_id();
+    q.push_view_part(extra, &other, 1, 128, &mut budget).unwrap();
+    assert_eq!(budget.used_bytes(), expected + other.wire_bytes(1, 128));
+    q.remove_stream(extra, &mut budget);
+    assert_eq!(budget.used_bytes(), expected);
     let first = q.pop_next(&mut budget).unwrap();
     assert_eq!(first.encoded_bytes, crate::broker::estimate_encoded_bytes(&first.msg));
     assert!(matches!(first.msg, BrokerMsg::Frame(f) if f.seq == 127 && f.full_sync));

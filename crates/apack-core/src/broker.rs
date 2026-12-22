@@ -632,7 +632,7 @@ impl BrokerCore {
                 );
             }
             let msg = BrokerMsg::StreamClosed { reason: String::from(reason) };
-            // Enqueued at `RawOutput` priority so it drains strictly after `Exited` (Event) and
+            // Enqueued at `RawOutput` priority so it drains strictly after `Exited` (Bulk) and
             // FIFO behind any already-queued or flushed final `Output` chunks for this stream.
             self.enqueue_message(
                 conn_id,
@@ -938,7 +938,15 @@ impl BrokerCore {
                     .and_then(|s| s.streams.get(&nz))
                     .is_some_and(|st| !st.flags.contains(SubFlags::RAW_OUTPUT))
             });
-        let effective_priority = if closes_on_exit { OutboundPriority::RawOutput } else { priority };
+        let effective_priority = if closes_on_exit {
+            OutboundPriority::RawOutput
+        } else if matches!(msg, BrokerMsg::Exited { .. }) {
+            // A raw stream ends later with StreamClosed. Put Exited behind this
+            // stream's search updates and replies, ahead of any queued raw tail.
+            OutboundPriority::Bulk
+        } else {
+            priority
+        };
         let overflowed = match self.conns.get_mut(&conn) {
             Some(state) => {
                 let res = state.outbound.push_ordered(
@@ -1074,8 +1082,21 @@ impl BrokerCore {
         Ok(())
     }
 
-    /// Publish the complete exit snapshot before Exited. A small snapshot fits the
-    /// ordinary event queue. For a multipart snapshot, only materialize rows on pull.
+    /// Bytes to free before admitting a final view, including the current connection's
+    /// choice of shared or fully charged rows. Stale attachments cost nothing.
+    pub fn final_view_charge(
+        &self,
+        conn: ConnId,
+        stream_id: NonZeroStreamId,
+        attachment_id: StreamAttachmentId,
+        view: &crate::session::FinalView,
+    ) -> Option<usize> {
+        let seq = self.peek_next_frame_seq(conn, stream_id, attachment_id)?;
+        Some(self.conns[&conn].outbound.final_view_charge(view, seq))
+    }
+
+    /// Publish the complete exit snapshot before Exited. The queue can pin one
+    /// multipart snapshot and admit overlapping screens against its byte budget.
     pub fn publish_final_view(
         &mut self,
         conn: ConnId,
@@ -1860,6 +1881,12 @@ impl BrokerCore {
             .and_then(|c| c.streams.get(&stream_id))
             .map(|st| (st.attachment_id, st.session, st.flags))
         else {
+            // A final frame or raw chunk can be acknowledged after its stream
+            // has been retired, even after the last message left the queue.
+            // There is no credit window left to update. RPCs still get a reply.
+            if req_id == RequestId::PUSH && matches!(msg, ClientMsg::FrameAck { .. } | ClientMsg::OutputCredit { .. }) {
+                return;
+            }
             self.send_error(
                 conn,
                 stream_id.as_stream_id(),

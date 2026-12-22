@@ -69,7 +69,8 @@ impl FinalView {
         FrameUpdate { seq, rows: Vec::new(), palette: src.palette.clone(), ..*src }
     }
 
-    /// Exact space for this attachment in the ordered queue, including assigned sequences.
+    /// Queue charge when the connection's shared viewport slot is available.
+    /// Use `BrokerCore::final_view_charge` for a connection with other screens in flight.
     pub fn queued_bytes(&self, seq: u64) -> usize {
         if self.frames.len() == 1 {
             return self.wire_bytes(0, seq);

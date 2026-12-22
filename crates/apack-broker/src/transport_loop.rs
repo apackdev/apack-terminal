@@ -1646,14 +1646,13 @@ impl ReactorState {
         view: &apack_core::session::FinalView,
         now: TimestampMs,
     ) {
-        let Some(next_seq) = self.core.peek_next_frame_seq(conn, stream_id, attachment_id) else {
+        let Some(needed) = self.core.final_view_charge(conn, stream_id, attachment_id, view) else {
             return;
         };
         let _ = self.take_stalled_frame(conn, attachment_id);
         if let Some(c) = self.conns.get_mut(&conn) {
             c.queued_frame_streams.remove(&attachment_id);
         }
-        let needed = view.queued_bytes(next_seq);
         let evicted = self.evict_buffered_stalled_frames(conn, needed);
         let mut actions = Vec::new();
         self.core.publish_final_view(conn, stream_id, attachment_id, view, now, &mut actions);

@@ -547,11 +547,11 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
 pub enum OutboundPriority {
     /// Priority 0: Control replies, handshake, auth, errors, stream lifecycle.
     Control,
-    /// Priority 2: Ordered side-effect events (`Title`, `Bell`, `ProgramStatus`, `Exited`, `SearchDelta`, `CommandsReply`).
+    /// Priority 2: Ordered side effects, command replies and final frames.
     Event,
-    /// Priority 3: Fair-queued 64 KiB bulk payloads (`ImageBlobChunk`, `Rows`, `SearchMatches`).
+    /// Priority 3: Per-stream bulk replies, search updates and raw streams' `Exited`.
     Bulk,
-    /// Priority 4: Fair-queued `SUB_RAW_OUTPUT` chunks (`Output`, `Throttled`, `OutputDropped`, exit `StreamClosed`).
+    /// Priority 4: Raw data and flow reports, then `StreamClosed` (or `Exited` without raw output).
     RawOutput,
 }
 
@@ -804,8 +804,20 @@ impl OutboundQueue {
         Ok(())
     }
 
-    /// Keep only the per-stream header in the ordered queue. On pull the rows come
-    /// from the shared immutable snapshot, even after the session has been removed.
+    fn can_pin(&self, view: &FinalView) -> bool {
+        self.retiring.as_ref().is_none_or(|r| alloc::sync::Arc::ptr_eq(&r.view.frames, &view.frames))
+    }
+
+    pub(crate) fn final_view_charge(&self, view: &FinalView, seq: u64) -> usize {
+        if self.can_pin(view) {
+            view.queued_bytes(seq)
+        } else {
+            (0..view.frames().len()).map(|part| view.wire_bytes(part, seq + part as u64)).sum()
+        }
+    }
+
+    /// A shared part costs its header. If a different screen is still draining,
+    /// queue owned parts at full wire cost, releasing each charge on pull.
     pub(crate) fn push_view_part(
         &mut self,
         stream_id: StreamId,
@@ -814,14 +826,20 @@ impl OutboundQueue {
         seq: u64,
         budget: &mut MemoryBudget,
     ) -> Result<(), QueueOverflow> {
-        let retiring = self.retiring.get_or_insert_with(|| RetiringView { view: view.clone(), parts: BTreeMap::new() });
-        if !alloc::sync::Arc::ptr_eq(&retiring.view.frames, &view.frames) {
-            return Err(QueueOverflow);
-        }
-        let header = Box::new(view.header(part, seq));
-        let bytes = crate::broker::estimate_frame_encoded_bytes(&header);
-        budget.reserve(bytes)?;
-        retiring.parts.insert(self.p2_events.next_seq, part);
+        let mut header = Box::new(view.header(part, seq));
+        let bytes = if self.can_pin(view) {
+            let charge = crate::broker::estimate_frame_encoded_bytes(&header);
+            budget.reserve(charge)?;
+            let retiring =
+                self.retiring.get_or_insert_with(|| RetiringView { view: view.clone(), parts: BTreeMap::new() });
+            retiring.parts.insert(self.p2_events.next_seq, part);
+            charge
+        } else {
+            let charge = view.wire_bytes(part, seq);
+            budget.reserve(charge)?;
+            header.rows.clone_from(&view.frames()[part].rows);
+            charge
+        };
         self.p2_events.push(QueuedMessage {
             stream_id,
             attachment_id: None,
