@@ -698,35 +698,65 @@ impl FinalCommands {
         Self { reply, bytes }
     }
 
-    // Every ticket holds an Arc, so this allocation stays live until its last
-    // charge is released. Equal histories built separately pay separately.
-    fn identity(&self) -> usize {
-        Arc::as_ptr(&self.reply).addr()
-    }
-
     /// Exact encoded size of one stream's complete snapshot.
     pub fn wire_bytes(&self) -> usize {
         self.bytes
     }
 }
 
-/// There is exactly one final ring per session. A connection pays for its payload
-/// once and each recipient's header separately, even across interleaved exits.
+/// The queue charges each distinct single-frame screen or history once, plus
+/// the exact header for every reader. Neither occupies the multipart slot.
+#[derive(Debug)]
+enum SharedSnapshot {
+    Commands(FinalCommands),
+    Screen(FinalView),
+}
+
+impl SharedSnapshot {
+    // Each ticket holds its Arc until the charge is released. Even equal
+    // snapshots from different sessions therefore have distinct live addresses.
+    fn identity(&self) -> usize {
+        match self {
+            Self::Commands(snapshot) => Arc::as_ptr(&snapshot.reply).addr(),
+            Self::Screen(view) => Arc::as_ptr(&view.frames).addr(),
+        }
+    }
+
+    fn payload_bytes(&self) -> usize {
+        match self {
+            Self::Commands(snapshot) => snapshot.bytes - FRAME_HEADER_LEN,
+            // Subtract the same sequence's empty-row header, including its row count.
+            Self::Screen(view) => {
+                view.wire_bytes(0, 0) - crate::broker::estimate_frame_encoded_bytes(&view.header(0, 0))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
-struct PendingCommands {
-    tickets: BTreeMap<u64, FinalCommands>,
+struct PendingSnapshots {
+    tickets: BTreeMap<u64, SharedSnapshot>,
     readers: BTreeMap<usize, usize>,
 }
 
-impl PendingCommands {
-    fn take(&mut self, ticket: u64) -> Option<(FinalCommands, usize)> {
+impl PendingSnapshots {
+    fn charge(&self, snapshot: &SharedSnapshot, header: usize) -> usize {
+        if self.readers.contains_key(&snapshot.identity()) { header } else { header + snapshot.payload_bytes() }
+    }
+
+    fn push(&mut self, ticket: u64, snapshot: SharedSnapshot) {
+        *self.readers.entry(snapshot.identity()).or_default() += 1;
+        self.tickets.insert(ticket, snapshot);
+    }
+
+    fn take(&mut self, ticket: u64) -> Option<(SharedSnapshot, usize)> {
         let snapshot = self.tickets.remove(&ticket)?;
-        let readers = self.readers.get_mut(&snapshot.identity()).expect("pending command ring");
+        let readers = self.readers.get_mut(&snapshot.identity()).expect("pending snapshot");
         *readers -= 1;
         let mut freed = 0;
         if *readers == 0 {
             self.readers.remove(&snapshot.identity());
-            freed = snapshot.bytes - FRAME_HEADER_LEN;
+            freed = snapshot.payload_bytes();
         }
         Some((snapshot, freed))
     }
@@ -746,7 +776,7 @@ pub struct OutboundQueue {
     p1_frames: BTreeMap<StreamId, QueuedMessage>,
     p2_events: IndexedFifo,
     retiring: Option<RetiringView>,
-    commands: PendingCommands,
+    snapshots: PendingSnapshots,
     p3_bulk: WfqQueues,
     p4_raw: WfqQueues,
     /// Messages queued per stream across all tiers (a stream with none has no entry).
@@ -866,15 +896,18 @@ impl OutboundQueue {
     }
 
     pub(crate) fn final_view_charge(&self, view: &FinalView, seq: u64) -> usize {
-        if self.can_pin(view) {
+        if view.frames().len() == 1 {
+            let header = crate::broker::estimate_frame_encoded_bytes(&view.header(0, seq));
+            self.snapshots.charge(&SharedSnapshot::Screen(view.clone()), header)
+        } else if self.can_pin(view) {
             view.queued_bytes(seq)
         } else {
             (0..view.frames().len()).map(|part| view.wire_bytes(part, seq + part as u64)).sum()
         }
     }
 
-    /// A shared part costs its header. If a different screen is still draining,
-    /// queue owned parts at full wire cost, releasing each charge on pull.
+    /// Single-frame screens share their charged rows. For multipart screens
+    /// pin one viewport and queue overlapping sessions' parts at full wire cost.
     pub(crate) fn push_view_part(
         &mut self,
         stream_id: StreamId,
@@ -884,33 +917,42 @@ impl OutboundQueue {
         budget: &mut MemoryBudget,
     ) -> Result<(), QueueOverflow> {
         let mut header = Box::new(view.header(part, seq));
-        let bytes = if self.can_pin(view) {
+        // A ticket releases its own bytes on removal. The shared payload stays
+        // charged until the last ticket, even if the first reader detaches.
+        let (charge, ticket_bytes) = if view.frames().len() == 1 {
+            let bytes = crate::broker::estimate_frame_encoded_bytes(&header);
+            let snapshot = SharedSnapshot::Screen(view.clone());
+            let charge = self.snapshots.charge(&snapshot, bytes);
+            budget.reserve(charge)?;
+            self.snapshots.push(self.p2_events.next_seq, snapshot);
+            (charge, bytes)
+        } else if self.can_pin(view) {
             let charge = crate::broker::estimate_frame_encoded_bytes(&header);
             budget.reserve(charge)?;
             let retiring =
                 self.retiring.get_or_insert_with(|| RetiringView { view: view.clone(), parts: BTreeMap::new() });
             retiring.parts.insert(self.p2_events.next_seq, part);
-            charge
+            (charge, charge)
         } else {
             let charge = view.wire_bytes(part, seq);
             budget.reserve(charge)?;
             header.rows.clone_from(&view.frames()[part].rows);
-            charge
+            (charge, charge)
         };
         self.p2_events.push(QueuedMessage {
             stream_id,
             attachment_id: None,
             req_id: RequestId::PUSH,
             msg: BrokerMsg::Frame(header),
-            encoded_bytes: bytes,
+            encoded_bytes: ticket_bytes,
         });
-        self.ordered_bytes += bytes;
+        self.ordered_bytes += charge;
         self.count_added(stream_id);
         Ok(())
     }
 
     pub(crate) fn commands_charge(&self, snapshot: &FinalCommands) -> usize {
-        if self.commands.readers.contains_key(&snapshot.identity()) { FRAME_HEADER_LEN } else { snapshot.bytes }
+        self.snapshots.charge(&SharedSnapshot::Commands(snapshot.clone()), FRAME_HEADER_LEN)
     }
 
     pub(crate) fn push_commands(
@@ -919,11 +961,11 @@ impl OutboundQueue {
         snapshot: &FinalCommands,
         budget: &mut MemoryBudget,
     ) -> Result<(), QueueOverflow> {
-        let charge = self.commands_charge(snapshot);
+        let snapshot = SharedSnapshot::Commands(snapshot.clone());
+        let charge = self.snapshots.charge(&snapshot, FRAME_HEADER_LEN);
         budget.reserve(charge)?;
         self.ordered_bytes += charge;
-        *self.commands.readers.entry(snapshot.identity()).or_default() += 1;
-        self.commands.tickets.insert(self.p2_events.next_seq, snapshot.clone());
+        self.snapshots.push(self.p2_events.next_seq, snapshot);
         self.p2_events.push(QueuedMessage {
             stream_id,
             attachment_id: None,
@@ -962,10 +1004,10 @@ impl OutboundQueue {
     /// reader's copy of a shared screen or history into the closing write queue.
     pub(crate) fn discard_retiring_snapshots(&mut self, budget: &mut MemoryBudget) {
         self.retiring = None;
-        let pending = core::mem::take(&mut self.commands.tickets);
+        let pending = core::mem::take(&mut self.snapshots.tickets);
         for snapshot in pending.values() {
-            if self.commands.readers.remove(&snapshot.identity()).is_some() {
-                let bytes = snapshot.bytes - FRAME_HEADER_LEN;
+            if self.snapshots.readers.remove(&snapshot.identity()).is_some() {
+                let bytes = snapshot.payload_bytes();
                 self.ordered_bytes -= bytes;
                 budget.release(bytes);
             }
@@ -996,11 +1038,20 @@ impl OutboundQueue {
             let mut item = self.p2_events.pop()?;
             self.ordered_bytes -= item.encoded_bytes;
             budget.release(item.encoded_bytes);
-            if let Some((snapshot, freed)) = self.commands.take(ticket) {
+            if let Some((snapshot, freed)) = self.snapshots.take(ticket) {
                 self.ordered_bytes -= freed;
                 budget.release(freed);
-                item.encoded_bytes = snapshot.bytes;
-                item.msg = Arc::unwrap_or_clone(snapshot.reply);
+                match snapshot {
+                    SharedSnapshot::Commands(history) => {
+                        item.encoded_bytes = history.bytes;
+                        item.msg = Arc::unwrap_or_clone(history.reply);
+                    }
+                    SharedSnapshot::Screen(view) => {
+                        let BrokerMsg::Frame(frame) = &mut item.msg else { unreachable!() };
+                        frame.rows.clone_from(&view.frames()[0].rows);
+                        item.encoded_bytes = view.wire_bytes(0, frame.seq);
+                    }
+                }
             }
             if let Some(retiring) = &mut self.retiring
                 && let Some(part) = retiring.parts.remove(&ticket)
@@ -1045,7 +1096,7 @@ impl OutboundQueue {
         self.remove_stream_frames(stream_id, budget);
         if let Some(tickets) = self.p2_events.by_stream.get(&stream_id) {
             for ticket in tickets {
-                if let Some((_, freed)) = self.commands.take(*ticket) {
+                if let Some((_, freed)) = self.snapshots.take(*ticket) {
                     self.ordered_bytes -= freed;
                     budget.release(freed);
                 }

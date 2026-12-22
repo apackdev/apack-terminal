@@ -201,9 +201,11 @@ fn final_commands_fan_out_without_overflowing_a_reading_connection() {
     const STREAMS: usize = 12;
     let (_tmp, mut handle) = start_broker("end-fan");
     let mut client = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "fanout").unwrap();
-    // Build the history before attaching so no live command events compete for queue space.
-    // A single ring fits comfortably, but a copy for every stream would exceed the budget.
+    // Build the history and screen before attaching so no live events compete for queue space.
+    // Each fits comfortably once, but duplicating either across viewers would overflow the queue.
     let field = "x".repeat(4_080);
+    let url = "a".repeat(1_700);
+    let row: String = (0..16).map(|i| format!(r"\033]8;;https://a/{i}/{url}\007X\033]8;;\007")).collect();
     let script = format!(
         r"printf '\033]633;P;Cwd={field}\007'
           i=0
@@ -211,20 +213,27 @@ fn final_commands_fan_out_without_overflowing_a_reading_connection() {
               printf '\033]133;A\007\033]633;E;{field}\007\033]133;C\007\033]133;D;0\007'
               i=$((i+1))
           done
+          i=0
+          while [ $i -lt 72 ]; do
+              printf '{row}\r\n'
+              i=$((i+1))
+          done
           printf ready
           read -r go"
     );
-    let (session, _) = client.spawn(sh_spec(script)).unwrap();
+    let mut spec = sh_spec(script);
+    spec.size = GridSize::new(80, 76).unwrap();
+    let (session, _) = client.spawn(spec).unwrap();
     assert_eq!(client.wait(session, WaitCondition::Text("ready".into()), 5_000).unwrap(), WaitOutcome::Met);
     for id in 1..=STREAMS {
         client
             .attach(
                 session,
                 NonZeroStreamId::new(id as u32).unwrap(),
-                SubFlags::from_bits(SubFlags::EVENTS).unwrap(),
+                SubFlags::from_bits(SubFlags::EVENTS | SubFlags::VIEW).unwrap(),
                 None,
                 0,
-                FrameCredit { max_frames: 1, max_bytes: 65_536 },
+                FrameCredit { max_frames: 0, max_bytes: 65_536 },
             )
             .unwrap();
     }
@@ -234,6 +243,7 @@ fn final_commands_fan_out_without_overflowing_a_reading_connection() {
     assert!(estimate_encoded_bytes(&expected) * STREAMS > MAX_CONTROL_QUEUE_BYTES);
     client.send_raw(first.as_stream_id(), RequestId::PUSH, &ClientMsg::Write { data: b"go\n".to_vec() }).unwrap();
 
+    let mut screens = [false; STREAMS];
     let mut snapshots = [false; STREAMS];
     let mut exited = [false; STREAMS];
     while exited.contains(&false) {
@@ -241,7 +251,13 @@ fn final_commands_fan_out_without_overflowing_a_reading_connection() {
         assert_eq!(frame.req_id, RequestId::PUSH);
         let index = frame.stream_id.raw() as usize - 1;
         match frame.msg {
+            BrokerMsg::Frame(ref screen) => {
+                assert!(!screens[index] && screen.full_sync && screen.seq == 1);
+                assert!(estimate_encoded_bytes(&frame.msg) * (STREAMS - 1) > MAX_CONTROL_QUEUE_BYTES);
+                screens[index] = true;
+            }
             BrokerMsg::CommandsReply { .. } => {
+                assert!(screens[index], "history before screen on {:?}", frame.stream_id);
                 assert!(!snapshots[index], "duplicate snapshot on {:?}", frame.stream_id);
                 assert!(frame.msg == expected, "history mismatch on {:?}", frame.stream_id);
                 snapshots[index] = true;

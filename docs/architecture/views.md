@@ -144,7 +144,9 @@ to force Canvas 2D).
   demand-paged scrollback (`fetchRows`) and atomic epoch reset.
 - **Final screen** — On exit, the shard extracts the viewport once, including rows that a paused
   view never received. The first part replaces the screen. Each later part adds its rows without
-  clearing earlier parts. All parts precede exit, even when frame credit is exhausted. The same
+  clearing earlier parts. All parts precede exit, even when frame credit is exhausted. If several
+  streams share one final screen that fits in a single frame, their connection queues its rows
+  once. Each stream still gets its own sequence number and complete frame on the wire. The same
   byte and hyperlink limits apply as during live updates. See [queue accounting](protocol.md).
 - **Incremental Search (`view/src/broker/client.ts`, `view/src/view-search.ts`):** Subscribes to broker-side
   `SearchMatches` / `SearchDelta` updates (coalesced at `150 ms` on the shard) while preserving the active needle

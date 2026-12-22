@@ -141,6 +141,9 @@ history replies still drain.
    - Exit snapshots use ordered event delivery. The first frame resets the view. Later frames
      are deltas, each within 8 MiB and the aggregate link limit. The broker sequences them
      before exit and never waits for an acknowledgment from a hidden view.
+   - For a screen that fits one frame the queue charges the rows once per snapshot plus each
+     viewer's encoded header, including its sequence number. The last pull or detach releases
+     the rows. Distinct screens pay separately, leaving the multipart slot available.
    - For a multipart screen the queue charges each encoded header and holds row references
      into one immutable session viewport, shared across attachments. The grid and per-row
      limits bound that separate storage. Each pull materializes one wire frame. The last pull

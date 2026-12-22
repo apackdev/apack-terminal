@@ -1149,8 +1149,8 @@ impl BrokerCore {
         Some(self.conns[&conn].outbound.final_view_charge(view, seq))
     }
 
-    /// Publish the complete exit snapshot before Exited. The queue can pin one
-    /// multipart snapshot and admit overlapping screens against its byte budget.
+    /// Publish the complete exit snapshot before Exited. The queue shares each
+    /// single-frame screen's rows and can pin one multipart snapshot.
     pub fn publish_final_view(
         &mut self,
         conn: ConnId,
@@ -1160,10 +1160,6 @@ impl BrokerCore {
         now: TimestampMs,
         actions: &mut Vec<BrokerAction>,
     ) {
-        if let [frame] = view.frames() {
-            self.publish_final_frame(conn, stream_id, attachment_id, Box::new(frame.clone()), now, actions);
-            return;
-        }
         let Some(state) = self.conns.get_mut(&conn) else { return };
         let Some(pacer) = state
             .streams

@@ -2708,6 +2708,85 @@ fn final_history_charges_one_payload_per_session_until_last_pull_or_detach() {
 }
 
 #[test]
+fn final_view_single_frame_shares_only_its_rows_until_last_pull_or_detach() {
+    use crate::broker::estimate_frame_encoded_bytes;
+    use crate::session::FinalView;
+
+    let mut frame = sample_frame();
+    // Both the row count and the second stream's sequence use two-byte varints.
+    frame.size = GridSize::new(80, 128).unwrap();
+    frame.rows = (0..128)
+        .map(|line| apack_proto::types::PackedRow {
+            line,
+            flags: 0,
+            text: "tail".into(),
+            runs: Vec::new(),
+            styles: Vec::new(),
+            links: Vec::new(),
+            pieces: Vec::new(),
+        })
+        .collect();
+    let view = FinalView::new(*frame.clone());
+    let other = FinalView::new(*frame);
+    let first = nz_stream(1).as_stream_id();
+    let second = nz_stream(2).as_stream_id();
+    let mut q = OutboundQueue::new();
+    let bytes = view.wire_bytes(0, 127);
+    let header = estimate_frame_encoded_bytes(&view.header(0, 128));
+    let mut budget = MemoryBudget::new(bytes + header);
+    assert_eq!(view.queued_bytes(128), bytes + 1);
+    assert_eq!(q.final_view_charge(&view, 127), bytes);
+    q.push_view_part(first, &view, 0, 127, &mut budget).unwrap();
+    assert_eq!(budget.used_bytes(), bytes);
+    assert_eq!(q.final_view_charge(&other, 128), bytes + 1);
+    assert!(q.push_view_part(second, &other, 0, 128, &mut budget).is_err());
+    assert_eq!(q.final_view_charge(&view.clone(), 128), header);
+    q.push_view_part(second, &view, 0, 128, &mut budget).unwrap();
+    assert_eq!(q.ordered_bytes(), bytes + header);
+    assert_eq!(budget.used_bytes(), bytes + header);
+    // A single frame must leave the separately bounded multipart slot free.
+    let multipart = multipart_view("multi");
+    assert_eq!(q.final_view_charge(&multipart, 1), multipart.queued_bytes(1));
+    q.remove_stream(first, &mut budget);
+    assert_eq!(budget.used_bytes(), bytes + 1);
+    q.push_view_part(first, &view, 0, 127, &mut budget).unwrap();
+    let got = q.pop_next(&mut budget).unwrap();
+    assert_eq!(got.stream_id, second);
+    assert_eq!(got.encoded_bytes, bytes + 1);
+    assert!(matches!(got.msg, BrokerMsg::Frame(f) if f.seq == 128 && f.rows == view.frames()[0].rows));
+    assert_eq!(budget.used_bytes(), bytes);
+    q.remove_stream(first, &mut budget);
+    assert_eq!(budget.used_bytes(), 0);
+    assert_eq!(q.ordered_bytes(), 0);
+    assert_eq!(alloc::sync::Arc::strong_count(&view.frames), 1);
+
+    let third = nz_stream(3).as_stream_id();
+    let multi_bytes = multipart.queued_bytes(1);
+    let mut budget = MemoryBudget::new(multi_bytes + bytes + header);
+    for i in 0..2 {
+        q.push_view_part(third, &multipart, i, 1 + i as u64, &mut budget).unwrap();
+    }
+    q.push_view_part(first, &other, 0, 127, &mut budget).unwrap();
+    q.push_view_part(second, &other, 0, 128, &mut budget).unwrap();
+    assert_eq!(budget.used_bytes(), multi_bytes + bytes + header);
+    q.remove_stream(third, &mut budget);
+    assert_eq!(q.pop_next(&mut budget).unwrap().encoded_bytes, bytes);
+    assert_eq!(budget.used_bytes(), bytes + 1);
+    assert_eq!(q.pop_next(&mut budget).unwrap().encoded_bytes, bytes + 1);
+    assert_eq!(budget.used_bytes(), 0);
+    q.push_view_part(first, &view, 0, 127, &mut budget).unwrap();
+    q.push_view_part(second, &view, 0, 128, &mut budget).unwrap();
+    q.discard_retiring_snapshots(&mut budget);
+    assert_eq!(alloc::sync::Arc::strong_count(&view.frames), 1);
+    assert_eq!(budget.used_bytes(), 2 * header - 1);
+    assert_eq!(q.ordered_bytes(), budget.used_bytes());
+    while let Some(item) = q.pop_next(&mut budget) {
+        assert!(matches!(item.msg, BrokerMsg::Frame(f) if f.rows.is_empty()));
+    }
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
 fn final_view_headers_are_charged_through_detach_and_reuse() {
     let other = multipart_view("other");
     let view = multipart_view("tail");
