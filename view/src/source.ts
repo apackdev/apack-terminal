@@ -203,8 +203,9 @@ export interface TerminalSource {
    *
    * The reply is also delivered to the subscribed sink's `onSearchMatches`, in wire order with the pushes
    * around it, and the promise resolves with that same object. A sink sees only the reply of the latest
-   * request and the pushes after it: pushes that arrive while a request is unanswered belong to the watch
-   * it replaces. A source that cannot keep this order may leave the sink out, and the view applies the
+   * request and the pushes after it. Starting a replacement supersedes the old reply even if the new
+   * request fails before writing. The original caller still gets its own result. Pushes while a request
+   * is unanswered belong to the watch it replaces. A source may leave the sink out, and the view applies the
    * reply when the promise resolves (losing any push between the two).
    *
    * Sources supporting finalSearchFor can report the installed reply identity synchronously

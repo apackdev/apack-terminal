@@ -20,6 +20,12 @@ callback unmounts the view, the next mount delivers `onEnded`. If that callback 
 mount still delivers `onEnded`. Re-entering from `onEnded` cannot deliver it twice. Disposing the
 view cancels an undelivered notification.
 
+If a reset listener throws, the current mount still runs the other reset listeners, requests
+commands, search results and images, schedules the committed frame for paint and releases
+its frame credit. The first error goes to the callback reporter. Releasing the pointer, writing focus or returning
+credit can synchronously close the stream. If a callback remounts the view, the old unmount
+stops before removing the new mount's element or subscription.
+
 Each broker source keeps the last 256 commands in wire order, even while the view is detached.
 A history reply replaces the list, including when empty. Subsequent start and finish events
 update it by command ID. A screen change clears obsolete line numbers while keeping the command
@@ -157,7 +163,8 @@ to force Canvas 2D).
   A renewal can reach the broker after the stream has retired. Its `NoSuchStream` control reply
   can arrive ahead of the remaining match updates and terminal event. Preserve the watch through
   that event. An explicit search (including a repeat), a clear or an actual refusal such as
-  `ResourceLimit` rules out recovery of the previous result.
+  `ResourceLimit` rules out recovery of the previous result. A replacement supersedes an
+  unanswered request immediately, even when the new query is too large or FIN has stopped writes.
   Sources without the optional `finalSearchFor` use the last delivered reply. The final frame's epoch
   determines whether the result applies. A rejection or an incompatible result clears old matches. The view
   reports changed totals once, whether the request settles before or after remount, and never scrolls

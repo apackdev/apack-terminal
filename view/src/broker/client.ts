@@ -1687,9 +1687,10 @@ export class BrokerSessionSource implements TerminalSource {
   async setSearch(query: string, caseSensitive: boolean, onInstalled?: (reply: SearchSnapshot) => void): Promise<SearchSnapshot> {
     this.ensureActive()
     let installed: SearchSnapshot | null = null
-    // A control error can arrive before an older bulk reply. Registration
-    // order decides who may update the watch, even after the latest error.
+    // Supersede any earlier request before encoding or checking the transport.
+    // Even a locally rejected replacement can race an already decoded reply.
     const request = Symbol()
+    this.pendingSearch = request
     const release = () => {
       if (this.pendingSearch !== request) return false
       this.pendingSearch = undefined
@@ -1725,7 +1726,6 @@ export class BrokerSessionSource implements TerminalSource {
             if (this.watch && (this.watch.query !== query || this.watch.caseSensitive !== caseSensitive)) {
               this.watch = null
             }
-            this.pendingSearch = request
           },
           onWriteError: release,
         },

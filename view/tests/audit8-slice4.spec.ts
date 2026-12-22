@@ -368,8 +368,8 @@ describe('L8: unmount clears painted snapshot and cancels pending link dwell tim
   })
 })
 
-describe('L9: pre-registration setSearch failure never poisons searchesInFlight', () => {
-  it('still delivers an in-flight search reply when a second over-long setSearch fails during encode', async () => {
+describe('L9: a pre-registration failure supersedes the previous search without blocking the next', () => {
+  it('resolves the old caller privately when an over-long replacement fails during encode', async () => {
     const { pipe, client } = await connected()
     const source = await client.attachSession(1)
     pipe.push(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: wireFrame(1) })
@@ -381,7 +381,7 @@ describe('L9: pre-registration setSearch failure never poisons searchesInFlight'
       onSearchDelta: () => {},
     })
 
-    // First valid search goes on the wire (searchesInFlight = 1).
+    // First valid search goes on the wire.
     const validPromise = source.setSearch('good', false)
     const reqId = pipe.lastReqId('setSearch')
 
@@ -399,9 +399,12 @@ describe('L9: pre-registration setSearch failure never poisons searchesInFlight'
     await expect(invalidPromise).rejects.toThrow(WireError)
     const result = await validPromise
     expect(result.matches.length).toBe(1)
-    // Because the failed encode never incremented searchesInFlight, the valid reply was delivered!
-    expect(delivered.length).toBe(1)
-    expect(delivered[0]!.matches.length).toBe(1)
+    expect(delivered).toEqual([])
+
+    const next = source.setSearch('new', false)
+    pipe.push(source.streamId, pipe.lastReqId('setSearch'), { kind: 'searchMatches', ...snap })
+    expect(delivered).toEqual([snap])
+    expect(await next).toBe(delivered[0])
     client.close()
   })
 })

@@ -2,7 +2,7 @@
 // installed, in wire order, and resyncs whenever it may have missed some (an epoch reset, a remount).
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
-  CONTROL_STREAM_ID, FrameDecoder, PROTOCOL_VERSION, PUSH_REQ_ID, SubFlags, TerminalClient, TerminalView,
+  CONTROL_STREAM_ID, FIN_FRAME, FrameDecoder, PROTOCOL_VERSION, PUSH_REQ_ID, SubFlags, TerminalClient, TerminalView,
   decodeClientMsg, encodeBrokerFrame, packRow, type BrokerMsg, type ByteStream, type CellSpan, type ClientMsg,
   type FrameUpdate, type RawOutputEvent, type ViewOptions,
 } from '../src/index.ts'
@@ -81,7 +81,7 @@ async function viewOverBroker(
   document.body.appendChild(host)
   if (mount) view.mount(host)
   if (initialFrame) send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: brokerFrame(1) })
-  return { view, totals, host, source, send }
+  return { view, totals, host, source, send, push }
 }
 
 const concat = (...parts: Uint8Array[]) => {
@@ -808,6 +808,55 @@ describe('the last screen before exit', () => {
       }
     },
   )
+
+  it.each(['FIN', 'oversize'])('supersedes the old reply even when the replacement cannot register (%s)', async (mode) => {
+    const atExit: number[] = []
+    let replacement: Promise<number> | undefined
+    const { view, totals } = await viewOverBroker((id, req) => [concat(
+      encodeBrokerFrame(id, PUSH_REQ_ID, { kind: 'title', title: 'replace' }),
+      encodeBrokerFrame(id, req, initial),
+      encodeBrokerFrame(id, PUSH_REQ_ID, exit),
+      ...(mode === 'FIN' ? [FIN_FRAME] : []),
+    )], {
+      onEvent: (e) => {
+        if (e.kind === 'title') replacement = view.find(mode === 'FIN' ? 'second' : 'x'.repeat(4097))
+      },
+      onEnded: () => atExit.push(view.found.total),
+    })
+    try {
+      await view.find('first')
+      expect(await replacement).toBe(0)
+      expect(atExit).toEqual([0])
+      expect(totals).toEqual([])
+      expect(view.found.total).toBe(0)
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it('keeps the installed watch when FIN prevents an automatic renewal', async () => {
+    const atExit: number[] = []
+    const { view, totals, source, push } = await viewOverBroker((id, req) => [encodeBrokerFrame(id, req, initial)], {
+      onEnded: () => atExit.push(view.found.total),
+    })
+    try {
+      expect(await view.find('needle')).toBe(1)
+      push(concat(
+        encodeBrokerFrame(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: { ...brokerFrame(2), epoch: 2 } }),
+        encodeBrokerFrame(source.streamId, PUSH_REQ_ID, {
+          ...initial, epoch: 2, matches: [span(0, 0, 6), span(0, 7, 6)],
+        }),
+        encodeBrokerFrame(source.streamId, PUSH_REQ_ID, exit),
+        FIN_FRAME,
+      ))
+      await settled()
+      expect(atExit).toEqual([2])
+      expect(totals).toEqual([1, 0, 2])
+      expect(view.found.total).toBe(2)
+    } finally {
+      view.dispose()
+    }
+  })
 
   it.each(['explicit', 'renewal'])('ignores a superseded %s reply overtaken by the latest search error', async (kind) => {
     const atExit: number[] = []

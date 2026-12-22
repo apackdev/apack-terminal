@@ -410,18 +410,23 @@ export class TerminalView {
   }
 
   unmount(): void {
+    // A release, focus change or ack can synchronously reparent the view.
+    // Only the teardown that still owns this generation may continue.
+    const gen = ++this.listenGen
     this.input.reset()
     try {
       this.pointer.releaseOnUnmount()
     } finally {
       try {
-        this.setFocused(false)
+        if (this.listenGen === gen) this.setFocused(false)
       } finally {
         try {
-          this.pause()
+          if (this.listenGen === gen) this.pause(gen)
         } finally {
-          this.display.detach()
-          this.element.remove()
+          if (this.listenGen === gen) {
+            this.display.detach()
+            this.element.remove()
+          }
         }
       }
     }
@@ -504,7 +509,19 @@ export class TerminalView {
     }
     const unsub = this.source.subscribe(
       {
-        onFrame: (frame) => this.take(frame),
+        onFrame: (frame) => {
+          try {
+            this.take(frame)
+          } catch (error) {
+            // A host notification can throw after the frame was committed.
+            // Keep its paint, but release credit now as the source does on failure.
+            if (this.isCurrent(gen) && this.unacknowledgedSeq === frame.seq) {
+              this.schedule()
+              this.flushAck()
+            }
+            throw error
+          }
+        },
         onSearchMatches: (snapshot, isReply) => { if (!this.disposed && !this.disposing && this.listening) this.search.applySnapshot(snapshot, isReply) },
         onSearchDelta: (patch) => { if (!this.disposed && !this.disposing && this.listening) this.search.applyDelta(patch) },
         onCommandsSnapshot: (commands) => { if (!this.disposed && !this.disposing && this.listening) { this.commandFolds.applyCommandsSnapshot(commands); this.schedule() } },
@@ -536,21 +553,26 @@ export class TerminalView {
     this.schedule()
   }
 
-  private pause(): void {
-    this.listenGen += 1
+  private pause(gen: number): void {
     this.commandsSeq += 1
     this.commandFolds.cancelCommandsFetch()
     try {
       this.flushAck()
     } finally {
       // A synchronous ack can deliver a new epoch and start another search before it returns.
-      this.search.pause()
-      const unsub = this.unsubscribe
-      this.unsubscribe = null
-      this.listening = false
-      try {
-        unsub?.()
-      } finally {
+      if (this.listenGen === gen) this.stopListening(gen)
+    }
+  }
+
+  private stopListening(gen: number): void {
+    this.search.pause()
+    const unsub = this.unsubscribe
+    this.unsubscribe = null
+    this.listening = false
+    try {
+      unsub?.()
+    } finally {
+      if (this.listenGen === gen) {
         this.renderer.cancelMirrorTimer()
         this.renderer.releasePictures()
         if (this.scheduled !== null) cancelAnimationFrame(this.scheduled)
@@ -656,29 +678,43 @@ export class TerminalView {
     }
     this.blink.resetCursor()
 
-    // Phase 2: Guarded post-commit host dispatch & async I/O (aborts on dispose/unmount/remount).
-    if (reset) {
-      if (selectionCleared && this.wasSelected) {
-        if (!this.emitIfCurrent(gen, () => {
-          this.wasSelected = false
-          this.options.onSelectionChange?.(false)
-        })) return
+    // Finish this screen's requests even if a reset listener throws. A callback
+    // that removes this mount still cuts off the rest of its work immediately.
+    let failure: { error: unknown } | undefined
+    try {
+      if (reset) {
+        const notify = (fn: () => void) => {
+          try {
+            return this.emitIfCurrent(gen, fn)
+          } catch (error) {
+            failure ??= { error }
+            return this.isCurrent(gen)
+          }
+        }
+        if (selectionCleared && this.wasSelected) {
+          if (!notify(() => {
+            this.wasSelected = false
+            this.options.onSelectionChange?.(false)
+          })) return
+        }
+        if (notifyCommands && !notify(() => this.options.onCommands?.(this.commandFolds.commands))) return
+        if (searchCleared && !notify(() => this.options.onFound?.(this.search.found))) return
+        if (!this.ended) this.fetchCommands()
+        if (!this.isCurrent(gen)) return
+        if (!this.ended) this.search.resync()
+        if (!this.isCurrent(gen)) return
       }
-      if (notifyCommands && !this.emitIfCurrent(gen, () => this.options.onCommands?.(this.commandFolds.commands))) return
-      if (searchCleared && !this.emitIfCurrent(gen, () => this.options.onFound?.(this.search.found))) return
-      if (!this.ended) this.fetchCommands()
+      if (!this.ended) this.renderer.syncFrameImages(frame)
       if (!this.isCurrent(gen)) return
-      if (!this.ended) this.search.resync()
-      if (!this.isCurrent(gen)) return
+      if (resized) {
+        if (metricsChanged && !this.emitIfCurrent(gen, () => this.fit())) return
+        this.pointer.refreshBox()
+      }
+      if (!this.emitIfCurrent(gen, () => this.followingMayHaveChanged())) return
+      this.schedule()
+    } finally {
+      if (failure) throw failure.error
     }
-    if (!this.ended) this.renderer.syncFrameImages(frame)
-    if (!this.isCurrent(gen)) return
-    if (resized) {
-      if (metricsChanged && !this.emitIfCurrent(gen, () => this.fit())) return
-      this.pointer.refreshBox()
-    }
-    if (!this.emitIfCurrent(gen, () => this.followingMayHaveChanged())) return
-    this.schedule()
   }
 
   private cursorBlinks(): boolean {
