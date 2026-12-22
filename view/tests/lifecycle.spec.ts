@@ -16,6 +16,199 @@ class CountingPainter extends RecordingPainter {
 }
 
 describe('TerminalView lifecycle edges', () => {
+  it.each(['exited', 'streamClosed'] as const)(
+    'finishes delivery of %s and reports only the first failing listener',
+    async (kind) => {
+      const { client, pipe, errors } = await connected()
+      const source = await client.attachSession(1)
+      const order: string[] = []
+      const first = new Error('final commands')
+      const second = new Error('end')
+      const view = new TerminalView(source, {
+        theme, font: { family: 'monospace', size: 14 }, mac: true, painter: () => new RecordingPainter(),
+        onCommands: () => { order.push('commands'); throw first },
+        onEnded: () => { order.push('ended'); throw second },
+        onEvent: event => { order.push(event.kind); throw new Error('event') },
+      })
+      try {
+        view.mount(document.createElement('div'))
+        if (kind === 'exited') {
+          pipe.push(source.streamId, PUSH_REQ_ID, { kind: 'commandsReply', commands: [{
+            id: 1, command: 'echo hi', cwd: null, promptLine: 0, outputLine: 1, endLine: 2,
+            startedMs: 1, finishedMs: 3, outcome: { kind: 'claimed', code: 0 },
+          }] })
+          pipe.push(source.streamId, PUSH_REQ_ID, { kind, exitCode: 0, signal: null, survivors: [] })
+        } else {
+          pipe.push(source.streamId, PUSH_REQ_ID, { kind, reason: 'disconnected' })
+        }
+        expect(order).toEqual(kind === 'exited' ? ['commands', 'ended', kind] : ['ended', kind])
+        expect(errors).toHaveLength(1)
+        expect(errors[0]).toBe(kind === 'exited' ? first : second)
+      } finally {
+        view.dispose()
+        client.close()
+      }
+    },
+  )
+
+  it.each(['commandStarted', 'commandFinished', 'commandsReply', 'searchMatches', 'searchDelta'] as const)(
+    'paints a live %s and delivers remaining notifications when the first callback throws',
+    async (kind) => {
+      const { client, pipe, errors } = await connected()
+      const source = await client.attachSession(1)
+      const painter = new RecordingPainter()
+      const failure = new Error('first notification')
+      const events: string[] = []
+      const view = new TerminalView(source, {
+        theme, font: { family: 'monospace', size: 14 }, mac: true, gutter: 12, painter: () => painter,
+        onCommands: (commands) => { if (commands.length) throw failure },
+        onFound: ({ total }) => { if (total > 1) throw failure },
+        onEvent: (event) => {
+          events.push(event.kind)
+          throw new Error('second notification')
+        },
+      })
+      try {
+        const send = (msg: BrokerMsg, id = PUSH_REQ_ID) => pipe.push(source.streamId, id, msg)
+        const hit = (line: number) => ({ start: { line, col: 0 }, end: { line, col: 1 } })
+        const running = {
+          id: 1, command: 'echo hi', cwd: null, promptLine: 0, outputLine: 1, endLine: null,
+          startedMs: 1, finishedMs: null, outcome: { kind: 'running' },
+        } as const
+        view.mount(document.createElement('div'))
+        send({ kind: 'commandsReply', commands: [] }, pipe.lastReqId('commands'))
+        send({ kind: 'frame', frame: brokerFrame(1) })
+        send({ kind: 'commandsReply', commands: [] }, pipe.lastReqId('commands'))
+        const pending = view.find('hi')
+        send({ kind: 'searchMatches', epoch: 1, matches: [hit(0)], truncated: false }, pipe.lastReqId('setSearch'))
+        expect(await pending).toBe(1)
+        runFrames()
+        expect(runFrames()).toBe(0)
+        const before = painter.scenes.length
+
+        if (kind === 'commandStarted') send({ kind, record: running })
+        if (kind === 'commandFinished') {
+          send({ kind, record: { ...running, endLine: 2, finishedMs: 3, outcome: { kind: 'claimed', code: 0 } } })
+        }
+        if (kind === 'commandsReply') {
+          const reply = source.commands()
+          send({ kind, commands: [running] }, pipe.lastReqId('commands'))
+          await reply
+        }
+        if (kind === 'searchMatches') send({ kind, epoch: 1, matches: [hit(0), hit(1)], truncated: false })
+        if (kind === 'searchDelta') send({ kind, epoch: 1, fromLine: 1, toLine: 2, added: [hit(1)], truncated: false })
+        await settled()
+        runFrames()
+        expect(errors).toHaveLength(1)
+        expect(errors[0]).toBe(failure)
+        expect(view.commands).toHaveLength(kind.startsWith('command') ? 1 : 0)
+        expect(view.found.total).toBe(kind.startsWith('search') ? 2 : 1)
+        expect({ paints: painter.scenes.length - before, events }).toEqual({
+          paints: 1,
+          events: kind === 'commandStarted' || kind === 'commandFinished' ? [kind] : [],
+        })
+      } finally {
+        view.dispose()
+        client.close()
+      }
+    },
+  )
+
+  it('repaints cleared highlights if onFound throws during find', async () => {
+    const failure = new Error('clear callback')
+    const { view, source } = mountedView({
+      onFound: ({ total }) => { if (total === 0) throw failure },
+    })
+    source.send(frame({ seq: 1, rows: [row(0, 'hi')] }))
+    source.searchResult = {
+      epoch: 1, matches: [{ start: { line: 0, col: 0 }, end: { line: 0, col: 1 } }], truncated: false,
+    }
+    expect(await view.find('hi')).toBe(1)
+    runFrames()
+    await expect(view.find('')).rejects.toBe(failure)
+    expect(view.found.total).toBe(0)
+    expect(runFrames()).toBe(1)
+  })
+
+  it('stops notifying the old mount if onCommands remounts and throws', () => {
+    const next = document.createElement('div')
+    const events: string[] = []
+    const { view, source } = mountedView({
+      onCommands: (commands) => {
+        if (commands.length === 0) return
+        view.mount(next)
+        throw new Error('command callback')
+      },
+      onEvent: (event) => events.push(event.kind),
+    })
+    expect(() => source.pushEvent({
+      kind: 'commandStarted',
+      record: {
+        id: 1, command: 'echo hi', cwd: null, promptLine: 0, outputLine: 1, endLine: null,
+        startedMs: 1, finishedMs: null, outcome: { kind: 'running' },
+      },
+    })).toThrow('command callback')
+    source.pushEvent({ kind: 'bell' })
+    expect(events).toEqual(['bell'])
+    expect(view.element.parentElement).toBe(next)
+  })
+
+  it.each(['onFit', 'subscribe'])('keeps a reentrant mount if the first %s then throws', (phase) => {
+    const source = new FakeSource()
+    const first = document.createElement('div')
+    const second = document.createElement('div')
+    Object.defineProperties(first, { clientWidth: { value: 400 }, clientHeight: { value: 200 } })
+    const events: string[] = []
+    const failure = new Error(phase)
+    const view = new TerminalView(source, {
+      theme, font: { family: 'monospace', size: 14 }, mac: true, painter: () => new RecordingPainter(),
+      onFit: () => {
+        if (phase !== 'onFit') return
+        view.mount(second)
+        throw failure
+      },
+      onEvent: (event) => events.push(event.kind),
+    })
+    const subscribe = source.subscribe.bind(source)
+    source.subscribe = (sink, options) => {
+      const unsub = subscribe(sink, options)
+      if (phase === 'subscribe' && source.subscribed === 1) {
+        view.mount(second)
+        throw failure
+      }
+      return unsub
+    }
+    try {
+      expect(() => view.mount(first)).toThrow(failure)
+      source.pushEvent({ kind: 'title', title: 'live' })
+      expect(events).toEqual(['title'])
+      expect(view.element.parentElement).toBe(second)
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it('preserves the mount error when cleanup also throws', () => {
+    const source = new FakeSource()
+    const first = document.createElement('div')
+    Object.defineProperties(first, { clientWidth: { value: 400 }, clientHeight: { value: 200 } })
+    source.sendFocus = (focused) => { if (!focused) throw new Error('cleanup') }
+    const view = new TerminalView(source, {
+      theme, font: { family: 'monospace', size: 14 }, mac: true, painter: () => new RecordingPainter(),
+      onFit: () => {
+        view.setFocused(true)
+        throw new Error('fit failed')
+      },
+    })
+    try {
+      expect(() => view.mount(first)).toThrow('fit failed')
+      expect(view.element.parentElement).toBeNull()
+      expect(source.sink).toBeNull()
+    } finally {
+      view.dispose()
+    }
+  })
+
   it.each(['none', 'onCommands', 'onFound'])('refreshes a live screen after a reset notification throws (%s)', async (mode) => {
     const { client, pipe, errors } = await connected()
     const source = await client.attachSession(1)

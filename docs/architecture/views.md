@@ -20,11 +20,16 @@ callback unmounts the view, the next mount delivers `onEnded`. If that callback 
 mount still delivers `onEnded`. Re-entering from `onEnded` cannot deliver it twice. Disposing the
 view cancels an undelivered notification.
 
-If a reset listener throws, the current mount still runs the other reset listeners, requests
-commands, search results and images, schedules the committed frame for paint and releases
-its frame credit. The first error goes to the callback reporter. Releasing the pointer, writing focus or returning
-credit can synchronously close the stream. If a callback remounts the view, the old unmount
-stops before removing the new mount's element or subscription.
+Live search and command updates schedule a paint before calling `onFound` or `onCommands`.
+If a listener throws, the broker reports the first error and the same mount still receives
+the remaining notifications for that event. This includes `onEvent` after a command or an
+exit. A reset still refreshes commands, search results and images, schedules the committed
+frame for paint and releases frame credit.
+
+Each mount takes ownership before its first `onFit`. A callback can move the view to a
+second host, including while releasing the pointer, writing focus or returning credit.
+The old mount then stops dispatching callbacks and leaves the new element and subscription
+intact. If the first mount fails, it rethrows the original error even if cleanup also fails.
 
 Each broker source keeps the last 256 commands in wire order, even while the view is detached.
 A history reply replaces the list, including when empty. Subsequent start and finish events

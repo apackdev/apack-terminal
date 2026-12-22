@@ -87,6 +87,11 @@ npm run build        # dist/, which is what a consumer bundles
   the final screen's line numbers even if the last history request went unanswered.
   See [view delivery](../docs/architecture/views.md).
 
+- **Listener failures.** A throwing search or command listener leaves the paint queued.
+  The current mount still receives subsequent callbacks for that event, and the client
+  reports the first error through `onCallbackError`. If a callback mounts the view
+  elsewhere, cleanup of the previous mount preserves the new subscription.
+
 - **Dual painter pipeline (`WebGL2AtlasPainter` + `CanvasPainter`).** `TerminalView` defaults to
   `CanvasPainter`; pass `painter: (f) => createPainter(f)` to prefer `WebGL2AtlasPainter` (`preferWebGL !== false`),
   which renders runs through a premultiplied RGBA8 shelf-packed glyph atlas, single-pass shader-driven

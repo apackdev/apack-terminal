@@ -232,8 +232,8 @@ export class SearchController {
     }
     if (this.finding === this.pausedAt && !hadMatches) return
     if (this.deferred) this.deferred.cleared = false
-    this.host.onFound(this.found)
     this.host.schedule()
+    this.host.onFound(this.found)
   }
 
   /** Makes the newest match current and shows it. */
@@ -310,11 +310,11 @@ export class SearchController {
     this.currentMatch = current
     this.matchVersion += 1
     const after = this.found
+    this.host.schedule()
     if (this.deferred?.cleared || after.current !== before.current || after.total !== before.total || after.more !== before.more) {
       if (this.deferred) this.deferred.cleared = false
       this.host.onFound(after)
     }
-    this.host.schedule()
   }
 
   /** Clears matches on an epoch move without invoking `onFound`; returns whether matches were cleared. */

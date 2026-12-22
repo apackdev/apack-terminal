@@ -127,7 +127,11 @@ export class TerminalView {
     })
     this.element.append(this.input.field, this.mirror, this.thumb)
 
-    this.commandFolds = new CommandFoldController(this.viewport, this.gutter, options.onCommands)
+    this.commandFolds = new CommandFoldController(this.viewport, this.gutter, (commands) => {
+      // The indexes have committed. Queue their paint before the host can throw or remount.
+      this.schedule()
+      options.onCommands?.(commands)
+    })
     this.search = new SearchController({
       source,
       isDisposed: () => this.disposed || this.disposing,
@@ -396,17 +400,23 @@ export class TerminalView {
       this.unmount()
       if (this.disposed || this.disposing || this.display.mounted) return
     }
+    // Even the initial fit can mount this view elsewhere, before subscription starts.
+    const gen = ++this.listenGen
     let sized = false
     try {
       host.appendChild(this.element)
+      if (!this.sameGeneration(gen)) return
       sized = this.display.attach(host)
-      if (this.disposed || this.disposing || !this.display.mounted) return
-      this.resume()
+      if (!this.sameGeneration(gen) || !this.display.mounted) return
+      this.resume(gen)
     } catch (err) {
-      this.unmount()
-      throw err
+      try {
+        if (this.sameGeneration(gen)) this.unmount()
+      } finally {
+        throw err
+      }
     }
-    if (sized && !this.disposed && !this.disposing && this.listening) this.schedule()
+    if (sized && this.isCurrent(gen)) this.schedule()
   }
 
   unmount(): void {
@@ -477,27 +487,40 @@ export class TerminalView {
     return this.isCurrent(gen)
   }
 
-  // The terminal event belongs to the view. A final search callback can detach
-  // its listener, so leave the notification for the next mount in that case.
-  private resumeEnded(gen: number): void {
-    try {
-      this.search.resume(true)
-    } finally {
+  // A listener failure must not hide later notifications for this event.
+  // A new mount, however, must never receive the old mount's remaining callbacks.
+  private notifyCurrent(gen: number, ...callbacks: Array<() => void>): void {
+    let failure: { error: unknown } | undefined
+    for (const callback of callbacks) {
+      if (!this.isCurrent(gen)) break
       try {
-        if (this.isCurrent(gen)) this.publishFinalCommands()
-      } finally {
+        callback()
+      } catch (error) {
+        failure ??= { error }
+      }
+    }
+    if (failure) throw failure.error
+  }
+
+  // Keep unfinished final state for remount. Only the original delivery
+  // includes the raw terminal event.
+  private resumeEnded(gen: number, event?: SessionEvent): void {
+    this.notifyCurrent(gen,
+      () => this.search.resume(true),
+      () => this.publishFinalCommands(),
+      () => {
         const end = this.completion
-        if (end && end !== 'notified' && this.isCurrent(gen)) {
+        if (end && end !== 'notified') {
           this.completion = 'notified'
           this.options.onEnded?.(end.reason)
         }
-      }
-    }
+      },
+      () => { if (event) this.options.onEvent?.(event) },
+    )
   }
 
-  private resume(): void {
+  private resume(gen: number): void {
     if (this.listening || this.disposed) return
-    const gen = ++this.listenGen
     this.listening = true
     if (this.ended) {
       this.resumeEnded(gen)
@@ -524,7 +547,9 @@ export class TerminalView {
         },
         onSearchMatches: (snapshot, isReply) => { if (!this.disposed && !this.disposing && this.listening) this.search.applySnapshot(snapshot, isReply) },
         onSearchDelta: (patch) => { if (!this.disposed && !this.disposing && this.listening) this.search.applyDelta(patch) },
-        onCommandsSnapshot: (commands) => { if (!this.disposed && !this.disposing && this.listening) { this.commandFolds.applyCommandsSnapshot(commands); this.schedule() } },
+        onCommandsSnapshot: (commands) => {
+          if (!this.disposed && !this.disposing && this.listening) this.commandFolds.applyCommandsSnapshot(commands)
+        },
         onEvent: (event) => this.handleEvent(event),
       },
       {
@@ -590,10 +615,10 @@ export class TerminalView {
     switch (event.kind) {
       case 'commandStarted':
       case 'commandFinished':
-        this.commandFolds.upsertCommand(event.record)
-        if (!this.isCurrent(gen)) return
-        this.schedule()
-        break
+        return this.notifyCurrent(gen,
+          () => this.commandFolds.upsertCommand(event.record),
+          () => this.options.onEvent?.(event),
+        )
       case 'exited':
       case 'streamClosed':
         if (!this.ended) {
@@ -602,13 +627,13 @@ export class TerminalView {
             : event.signal ?? (event.exitCode !== null ? `exited (${event.exitCode})` : undefined)
           this.completion = { reason }
           this.finalizeCommands()
-          this.resumeEnded(gen)
+          return this.resumeEnded(gen, event)
         }
         break
       default:
         break
     }
-    this.emitIfCurrent(gen, () => this.options.onEvent?.(event))
+    this.options.onEvent?.(event)
   }
 
   private finalizeCommands(): void {
@@ -634,7 +659,6 @@ export class TerminalView {
     void this.source.commands().then((commands) => {
       if (this.disposed || !this.listening || seq !== this.commandsSeq || (epoch >= 0 && epoch !== this.store.epoch)) return
       this.commandFolds.finishCommandsFetch(commands)
-      this.schedule()
     }, () => {
       if (seq === this.commandsSeq) this.commandFolds.cancelCommandsFetch()
     })
