@@ -5120,6 +5120,31 @@ mod image_source_shard_tests {
     }
 
     #[test]
+    fn failed_shard_exits_on_queued_shutdown_without_a_second_wake() {
+        let (mut runner, events) = make_test_runner();
+        // The original wake can already have been consumed when the shard fails.
+        // With Shutdown waiting in the mailbox, no sender owes us another wake.
+        runner.mailbox.lock().unwrap().push_back(ShardCmd::Shutdown, None);
+        let wake = runner.self_wake.clone();
+        let handle = std::thread::spawn(move || {
+            runner.fail();
+            assert!(!runner.running);
+        });
+
+        // Dropping the runner disconnects its sole reactor sender. Rescue a
+        // regression stuck in poll before joining, without making it pass.
+        let ended = events.recv_timeout(Duration::from_secs(2));
+        if matches!(ended, Err(mpsc::RecvTimeoutError::Timeout)) {
+            wake.wake();
+        }
+        handle.join().unwrap();
+        assert!(
+            matches!(ended, Err(mpsc::RecvTimeoutError::Disconnected)),
+            "unexpected wait after Shutdown: {ended:?}"
+        );
+    }
+
+    #[test]
     fn fail_loop_stays_alive_across_multiple_refusals_until_shutdown() {
         let (mut runner, rrx) = make_test_runner();
         let mb = Arc::clone(&runner.mailbox);
@@ -5131,8 +5156,7 @@ mod image_source_shard_tests {
 
         let conn = ConnId::new(1).unwrap();
 
-        // 1st refusal command: proves `fail()` processes a command and loops back to wait
-        // (kills `delete !` on `if !self.running { break; }` in `ShardRunner::fail`).
+        // The next request can race with the end of the current mailbox drain.
         mb.lock().unwrap().push_back(ShardCmd::ListSessions { list_id: 701, conn }, None);
         wake.wake();
         let ev1 = rrx.recv_timeout(Duration::from_secs(2)).expect("first refusal must arrive");
@@ -5141,8 +5165,7 @@ mod image_source_shard_tests {
             "expected empty SessionListPart(701), got {ev1:?}"
         );
 
-        // 2nd refusal command after the shard returned to idle wait: fails immediately with
-        // Disconnected if `fail()` exited prematurely after the first command.
+        // Send only once the first refusal has reached the reactor.
         mb.lock().unwrap().push_back(ShardCmd::ListSessions { list_id: 702, conn }, None);
         wake.wake();
         let ev2 = rrx.recv_timeout(Duration::from_secs(2)).expect("second refusal must arrive after idle wait");
