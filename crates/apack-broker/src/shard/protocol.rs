@@ -248,6 +248,9 @@ pub enum ReactorEvent {
         msg: BrokerMsg,
         /// In-flight credit for the event's encoded size, released when the reactor drops the event.
         credit: InflightCredit,
+        /// Only on Exited. Charge the immutable ring once until the last subscriber's
+        /// event has been processed, then rely on each connection's outbound budget.
+        final_commands: Option<Arc<(apack_core::flow::FinalCommands, InflightCredit)>>,
     },
     /// Confirm a session was spawned or rewound and registered on `shard_idx`.
     SessionRegistered {

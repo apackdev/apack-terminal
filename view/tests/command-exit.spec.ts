@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, onTestFinished } from 'vitest'
-import { PUSH_REQ_ID, TerminalView, type BrokerMsg, type CommandRecord } from '../src/index.ts'
+import { encodeBrokerFrame, PUSH_REQ_ID, TerminalView, type BrokerMsg, type CommandRecord } from '../src/index.ts'
 import { MAX_COMMANDS } from '../src/wire/constants.ts'
 import { installFrames } from './_frames.ts'
 import { connected, frame } from './_pipe.ts'
@@ -43,10 +43,99 @@ async function attached(onCommands?: (view: TerminalView, host: HTMLElement) => 
   const screen = (seq: number, epoch: number) => push({ kind: 'frame', frame: { ...frame(seq), epoch, fullSync: true } })
   const reply = (commands: readonly CommandRecord[], reqId = pipe.lastReqId('commands')) =>
     pipe.push(source.streamId, reqId, { kind: 'commandsReply', commands })
-  return { view, host, pipe, source, events, changes, ended, push, screen, reply }
+  return { view, host, pipe, source, errors, events, changes, ended, push, screen, reply }
 }
 
+describe('wire-ordered command history', () => {
+  it('reports listener errors on the first reply while another reader is waiting', async () => {
+    const failure = new Error('listener')
+    const { view, host, pipe, source, errors, screen, reply, push } = await attached((v) => {
+      if (v.commands[0]?.outcome.kind === 'running') throw failure
+    })
+    view.mount(host)
+    reply([])
+    screen(1, 1)
+    const first = pipe.lastReqId('commands')
+    const reader = source.commands()
+    reply([running], first)
+    await settled()
+    const reported = errors.shift()
+    push({ kind: 'commandFinished', record: finished })
+    reply([finished])
+    expect(await reader).toEqual([finished])
+    expect(reported).toBe(failure)
+    expect(view.commands).toEqual([finished])
+  })
+
+  it('does not merge evicted events back into a snapshot between replies', async () => {
+    const { view, host, pipe, source, screen, reply, push } = await attached()
+    view.mount(host)
+    reply([])
+    screen(1, 1)
+    const first = pipe.lastReqId('commands')
+    const reader = source.commands()
+    push({ kind: 'commandFinished', record: finished })
+    const ring = Array.from({ length: MAX_COMMANDS }, (_, i) => ({ ...finished, id: i + 2 }))
+    reply(ring, first)
+    const immediate = view.commands.map((c) => c.id)
+    await settled()
+    const between = view.commands.map((c) => c.id)
+    reply([])
+    expect(await reader).toEqual([])
+    expect(between).toEqual(ring.map((c) => c.id))
+    expect(immediate).toEqual(between)
+    expect(view.commands).toEqual([])
+  })
+
+  it.each(['reader', 'view', 'throwing listener'])('ignores an older continuation after a snapshot (%s)', async (mode) => {
+    const failure = new Error('listener')
+    const { view, host, pipe, source, reply, screen, errors } = await attached((v) => {
+      if (mode === 'throwing listener' && v.commands[0]?.outcome.kind === 'running') throw failure
+    })
+    view.mount(host)
+    reply([])
+    screen(1, 1)
+    const first = pipe.lastReqId('commands')
+    const peer = mode === 'view' ? new TerminalView(source, {
+      font: { family: 'monospace', size: 14 }, theme, painter: () => new RecordingPainter(),
+    }) : null
+    peer?.mount(host)
+    onTestFinished(() => peer?.dispose())
+    const reader = mode === 'reader' ? source.commands() : null
+    const encode = (id: number, message: BrokerMsg) => encodeBrokerFrame(source.streamId, id, message)
+    const frames = [
+      encode(first, { kind: 'commandsReply', commands: [running] }),
+      encode(PUSH_REQ_ID, { kind: 'commandFinished', record: finished }),
+    ]
+    if (reader || peer) frames.push(encode(pipe.lastReqId('commands'), { kind: 'commandsReply', commands: [finished] }))
+    pipe.raw(Buffer.concat(frames))
+    await settled()
+    if (reader) expect(await reader).toEqual([finished])
+    if (peer) expect(peer.commands).toEqual([finished])
+    if (mode === 'throwing listener') expect(errors.shift()).toBe(failure)
+    expect(view.commands).toEqual([finished])
+  })
+})
+
 describe('final command history', () => {
+  it.each(['rate limit', 'switch', 'crossing', 'empty'])('installs the exit snapshot before onEnded (%s)', async (mode) => {
+    const { view, host, push, screen, reply, ended } = await attached()
+    view.mount(host)
+    screen(1, 1)
+    push({ kind: 'commandStarted', record: running })
+    if (mode !== 'rate limit') {
+      push({ kind: 'commandFinished', record: finished })
+      screen(2, 2)
+    }
+    const expected = mode === 'empty' ? [] : [mode === 'crossing' ? { ...previousScreen, endLine: 1 } : finished]
+    reply(expected, PUSH_REQ_ID)
+    reply([running], 999) // stray RPC, never a final snapshot
+    push(exit)
+    await settled()
+    expect(ended).toEqual([expected])
+    expect(view.commands).toEqual(expected)
+  })
+
   it('tracks the attachment epoch before attachSession resolves', async () => {
     const { pipe, client } = await connected()
     onTestFinished(() => client.close())

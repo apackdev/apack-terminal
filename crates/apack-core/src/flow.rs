@@ -11,12 +11,14 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
 use apack_proto::BULK_CHUNK_BYTES;
+use apack_proto::FRAME_HEADER_LEN;
 use apack_proto::messages::{BrokerMsg, FrameUpdate};
-use apack_proto::types::{FrameCredit, RequestId, StreamId};
+use apack_proto::types::{CommandRecord, FrameCredit, RequestId, StreamId};
 
 use crate::session::{FinalView, StreamAttachmentId};
 use crate::time::TimestampMs;
@@ -681,6 +683,55 @@ struct RetiringView {
     parts: BTreeMap<u64, usize>,
 }
 
+/// Immutable command ring shared by all recipients of a single process exit.
+#[derive(Clone, Debug)]
+pub struct FinalCommands {
+    reply: Arc<BrokerMsg>,
+    bytes: usize,
+}
+
+impl FinalCommands {
+    /// Build and measure the snapshot once, before fan-out.
+    pub fn new(commands: Vec<CommandRecord>) -> Self {
+        let reply = Arc::new(BrokerMsg::CommandsReply { commands });
+        let bytes = crate::broker::estimate_encoded_bytes(&reply);
+        Self { reply, bytes }
+    }
+
+    // Every ticket holds an Arc, so this allocation stays live until its last
+    // charge is released. Equal histories built separately pay separately.
+    fn identity(&self) -> usize {
+        Arc::as_ptr(&self.reply).addr()
+    }
+
+    /// Exact encoded size of one stream's complete snapshot.
+    pub fn wire_bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// There is exactly one final ring per session. A connection pays for its payload
+/// once and each recipient's header separately, even across interleaved exits.
+#[derive(Debug, Default)]
+struct PendingCommands {
+    tickets: BTreeMap<u64, FinalCommands>,
+    readers: BTreeMap<usize, usize>,
+}
+
+impl PendingCommands {
+    fn take(&mut self, ticket: u64) -> Option<(FinalCommands, usize)> {
+        let snapshot = self.tickets.remove(&ticket)?;
+        let readers = self.readers.get_mut(&snapshot.identity()).expect("pending command ring");
+        *readers -= 1;
+        let mut freed = 0;
+        if *readers == 0 {
+            self.readers.remove(&snapshot.identity());
+            freed = snapshot.bytes - FRAME_HEADER_LEN;
+        }
+        Some((snapshot, freed))
+    }
+}
+
 /// Class C: 5-tier strict-priority + WFQ outbound queue enforcing a shared per-connection [`MemoryBudget`].
 ///
 /// Every per-stream question and removal costs time proportional to that stream's own entries (or to
@@ -695,6 +746,7 @@ pub struct OutboundQueue {
     p1_frames: BTreeMap<StreamId, QueuedMessage>,
     p2_events: IndexedFifo,
     retiring: Option<RetiringView>,
+    commands: PendingCommands,
     p3_bulk: WfqQueues,
     p4_raw: WfqQueues,
     /// Messages queued per stream across all tiers (a stream with none has no entry).
@@ -857,6 +909,32 @@ impl OutboundQueue {
         Ok(())
     }
 
+    pub(crate) fn commands_charge(&self, snapshot: &FinalCommands) -> usize {
+        if self.commands.readers.contains_key(&snapshot.identity()) { FRAME_HEADER_LEN } else { snapshot.bytes }
+    }
+
+    pub(crate) fn push_commands(
+        &mut self,
+        stream_id: StreamId,
+        snapshot: &FinalCommands,
+        budget: &mut MemoryBudget,
+    ) -> Result<(), QueueOverflow> {
+        let charge = self.commands_charge(snapshot);
+        budget.reserve(charge)?;
+        self.ordered_bytes += charge;
+        *self.commands.readers.entry(snapshot.identity()).or_default() += 1;
+        self.commands.tickets.insert(self.p2_events.next_seq, snapshot.clone());
+        self.p2_events.push(QueuedMessage {
+            stream_id,
+            attachment_id: None,
+            req_id: RequestId::PUSH,
+            msg: BrokerMsg::CommandsReply { commands: Vec::new() },
+            encoded_bytes: FRAME_HEADER_LEN,
+        });
+        self.count_added(stream_id);
+        Ok(())
+    }
+
     /// Enqueues a non-conflatable ordered message, returning [`QueueOverflow`] if `budget` would be exceeded.
     pub fn push_ordered(
         &mut self,
@@ -880,9 +958,18 @@ impl OutboundQueue {
         Ok(())
     }
 
-    /// Only for graceful close, where the caller drops every frame during drain.
-    pub(crate) fn discard_retiring_rows(&mut self) {
+    /// FIN keeps ordered replies but drops unsolicited snapshots. Never expand every
+    /// reader's copy of a shared screen or history into the closing write queue.
+    pub(crate) fn discard_retiring_snapshots(&mut self, budget: &mut MemoryBudget) {
         self.retiring = None;
+        let pending = core::mem::take(&mut self.commands.tickets);
+        for snapshot in pending.values() {
+            if self.commands.readers.remove(&snapshot.identity()).is_some() {
+                let bytes = snapshot.bytes - FRAME_HEADER_LEN;
+                self.ordered_bytes -= bytes;
+                budget.release(bytes);
+            }
+        }
     }
 
     /// Pops the next message in strict priority order: `Control > Frame > Event > Bulk (WFQ) > RawOutput (WFQ)`.
@@ -909,6 +996,12 @@ impl OutboundQueue {
             let mut item = self.p2_events.pop()?;
             self.ordered_bytes -= item.encoded_bytes;
             budget.release(item.encoded_bytes);
+            if let Some((snapshot, freed)) = self.commands.take(ticket) {
+                self.ordered_bytes -= freed;
+                budget.release(freed);
+                item.encoded_bytes = snapshot.bytes;
+                item.msg = Arc::unwrap_or_clone(snapshot.reply);
+            }
             if let Some(retiring) = &mut self.retiring
                 && let Some(part) = retiring.parts.remove(&ticket)
                 && let BrokerMsg::Frame(frame) = &mut item.msg
@@ -950,14 +1043,18 @@ impl OutboundQueue {
     /// reach a stream later attached under the same id.
     pub fn remove_stream(&mut self, stream_id: StreamId, budget: &mut MemoryBudget) {
         self.remove_stream_frames(stream_id, budget);
-        if let Some(retiring) = &mut self.retiring
-            && let Some(tickets) = self.p2_events.by_stream.get(&stream_id)
-        {
+        if let Some(tickets) = self.p2_events.by_stream.get(&stream_id) {
             for ticket in tickets {
-                retiring.parts.remove(ticket);
-            }
-            if retiring.parts.is_empty() {
-                self.retiring = None;
+                if let Some((_, freed)) = self.commands.take(*ticket) {
+                    self.ordered_bytes -= freed;
+                    budget.release(freed);
+                }
+                if let Some(retiring) = &mut self.retiring {
+                    retiring.parts.remove(ticket);
+                    if retiring.parts.is_empty() {
+                        self.retiring = None;
+                    }
+                }
             }
         }
         let mut removed = 0usize;

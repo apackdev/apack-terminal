@@ -19,7 +19,9 @@ use apack_proto::types::{
 use apack_proto::{FIN_FRAME, FRAME_HEADER_LEN, MAX_AUTH_FRAME_PAYLOAD, MAX_HELLO_FRAME_PAYLOAD, PROTOCOL_VERSION};
 
 use crate::auth::{AuthConfig, compute_server_proof, verify_client_proof};
-use crate::flow::{FramePacer, MemoryBudget, OutboundPriority, OutboundQueue, QueuedMessage, RawOutputFlow};
+use crate::flow::{
+    FinalCommands, FramePacer, MemoryBudget, OutboundPriority, OutboundQueue, QueuedMessage, RawOutputFlow,
+};
 use crate::lease::{ConnId, LeaseError, LeaseId, LeaseTable};
 pub use crate::session::StreamAttachmentId;
 use crate::time::{TimerId, TimerWheel, TimestampMs};
@@ -821,11 +823,13 @@ impl BrokerCore {
         let mut drained = Vec::new();
         if reason == CloseReason::ClientFin {
             // Preserve already-queued ordered replies (e.g. pipelined RPC + FIN_FRAME in one read),
-            // dropping all view frames since the peer is closing.
-            state.outbound.discard_retiring_rows();
+            // dropping unsolicited view and history snapshots since the peer is closing.
+            state.outbound.discard_retiring_snapshots(&mut state.budget);
             while let Some(msg) = state.outbound.pop_next(&mut state.budget) {
-                if !matches!(msg.msg, BrokerMsg::Frame(_)) {
-                    drained.push(msg);
+                match msg.msg {
+                    BrokerMsg::Frame(_) => {}
+                    BrokerMsg::CommandsReply { .. } if msg.req_id == RequestId::PUSH => {}
+                    _ => drained.push(msg),
                 }
             }
         }
@@ -1108,6 +1112,28 @@ impl BrokerCore {
         let _ = pacer.on_send(frame_u32, now);
         actions.push(BrokerAction::OutboundReady(conn));
         Ok(())
+    }
+
+    /// Additional queue budget needed for this reader of the session's final history.
+    pub fn final_commands_charge(&self, conn: ConnId, snapshot: &FinalCommands) -> Option<usize> {
+        Some(self.conns.get(&conn)?.outbound.commands_charge(snapshot))
+    }
+
+    /// Queue the shared exit snapshot for a subscriber already checked by the reactor.
+    pub fn publish_final_commands(
+        &mut self,
+        conn: ConnId,
+        stream_id: StreamId,
+        snapshot: &FinalCommands,
+        now: TimestampMs,
+        actions: &mut Vec<BrokerAction>,
+    ) {
+        let Some(state) = self.conns.get_mut(&conn) else { return };
+        if state.outbound.push_commands(stream_id, snapshot, &mut state.budget).is_err() {
+            self.close_connection(conn, CloseReason::SlowReader, now, actions);
+        } else {
+            actions.push(BrokerAction::OutboundReady(conn));
+        }
     }
 
     /// Bytes to free before admitting a final view, including the current connection's

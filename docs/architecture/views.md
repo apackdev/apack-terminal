@@ -28,8 +28,15 @@ loses its line numbers. If a queued finish restores the invalidated start lines 
 command, its end line also belongs to the old screen. A finish on the new screen can still
 supply a new end line. The next reply on a stable screen can supply current coordinates.
 
-At process exit the view installs this history before final callbacks, even if the last request
-never got a reply. A changed list triggers `onCommands` once. A later mount sees the same outcome
+Every current-screen wire snapshot completes the pending view refresh before calling user
+code, even while another reader still awaits its reply. A later promise
+continuation cannot undo it, even if another reader requested the snapshot or a listener threw.
+Sources that only return promises still reconcile the reply with intervening events.
+
+At process exit the broker pushes the final nonempty ring after the last frame. It supplies
+outcomes missed under event limits and resolves line numbers for commands spanning a screen
+change. The view installs this history before final callbacks, even if the last request never
+got a reply. A changed list triggers `onCommands` once. A later mount sees the same outcome
 without replaying notifications for individual commands. A stream closure alone cannot restore
 history, since a replay seek may have replaced it.
 

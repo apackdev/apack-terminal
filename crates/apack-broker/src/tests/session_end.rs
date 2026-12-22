@@ -115,6 +115,165 @@ fn exited_survivors(client: &mut BrokerClient<interprocess::local_socket::Stream
     }
 }
 
+#[test]
+fn final_commands_follow_the_last_screen_and_precede_exit_on_each_events_stream() {
+    use apack_proto::MAX_COMMANDS;
+    use apack_proto::types::CommandOutcome;
+
+    let (_tmp, mut handle) = start_broker("end-cmd");
+    let mut client = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "commands").unwrap();
+    // Hold the first command open for a correlated history request. Then overflow both the
+    // event window and the ring, cross a screen change and leave one command open at exit.
+    let start = r"\033]133;A\007\033]133;C\007";
+    let finish = r"\033]133;D;7\007";
+    let burst = format!("{start}{finish}").repeat(MAX_COMMANDS);
+    let switch = r"\033[?1049h\033[HNEW\r\n";
+    let script = format!(
+        r"printf '{start}ready'; read -r go; printf '{finish}{burst}{start}{switch}{finish}{start}done\r\n{finish}{start}'"
+    );
+    let (session, _) = client.spawn(sh_spec(script)).unwrap();
+    assert_eq!(client.wait(session, WaitCondition::Text("ready".into()), 5_000).unwrap(), WaitOutcome::Met);
+    attach_events(&mut client, session);
+    let events = NonZeroStreamId::new(1).unwrap();
+    let view = NonZeroStreamId::new(2).unwrap();
+    client
+        .attach(
+            session,
+            view,
+            SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS | SubFlags::RAW_OUTPUT).unwrap(),
+            None,
+            65_536,
+            FrameCredit { max_frames: 0, max_bytes: 65_536 },
+        )
+        .unwrap();
+    let BrokerMsg::CommandsReply { commands } = client.stream_request(events, &ClientMsg::Commands).unwrap() else {
+        panic!("missing live command history");
+    };
+    assert_eq!(commands[0].outcome, CommandOutcome::Running);
+    client.send_raw(events.as_stream_id(), RequestId::PUSH, &ClientMsg::Write { data: b"go\n".to_vec() }).unwrap();
+
+    let mut snapshots = [None, None];
+    let mut exited = [false; 2];
+    let mut final_frame = false;
+    while exited.contains(&false) {
+        let frame = client.recv_frame().unwrap();
+        assert_eq!(frame.req_id, RequestId::PUSH);
+        let on_view = frame.stream_id == view.as_stream_id();
+        assert!(on_view || frame.stream_id == events.as_stream_id());
+        let index = usize::from(on_view);
+        match frame.msg {
+            BrokerMsg::Frame(update) => {
+                assert!(on_view);
+                assert!(snapshots[index].is_none());
+                final_frame |= update.rows.iter().any(|row| row.text == "NEW");
+            }
+            BrokerMsg::CommandStarted(_) | BrokerMsg::CommandFinished(_) => assert!(snapshots[index].is_none()),
+            BrokerMsg::CommandsReply { commands } => {
+                assert!(!on_view || final_frame, "final commands arrived before the new screen");
+                assert!(snapshots[index].replace(commands).is_none(), "duplicate final snapshot");
+            }
+            BrokerMsg::Exited { .. } => {
+                assert!(snapshots[index].is_some(), "missing final command ring on {:?}", frame.stream_id);
+                exited[index] = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(snapshots[0], snapshots[1]);
+    let ring = snapshots[0].as_ref().unwrap();
+    assert_eq!(ring.len(), MAX_COMMANDS);
+    assert_eq!(ring[0].id, 5, "the four oldest commands should have rolled out of the ring");
+    let across = &ring[MAX_COMMANDS - 3];
+    assert_eq!((across.prompt_line, across.output_line, across.end_line), (None, None, Some(1)));
+    let after = &ring[MAX_COMMANDS - 2];
+    assert_eq!((after.prompt_line, after.output_line, after.end_line), (Some(1), Some(1), Some(2)));
+    assert_eq!(after.outcome, CommandOutcome::Claimed(Some(7)));
+    assert_eq!(ring[MAX_COMMANDS - 1].outcome, CommandOutcome::Claimed(None));
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn final_commands_fan_out_without_overflowing_a_reading_connection() {
+    use apack_core::MAX_CONTROL_QUEUE_BYTES;
+    use apack_core::broker::estimate_encoded_bytes;
+    use apack_proto::MAX_COMMANDS;
+
+    const STREAMS: usize = 12;
+    let (_tmp, mut handle) = start_broker("end-fan");
+    let mut client = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "fanout").unwrap();
+    // Build the history before attaching so no live command events compete for queue space.
+    // A single ring fits comfortably, but a copy for every stream would exceed the budget.
+    let field = "x".repeat(4_080);
+    let script = format!(
+        r"printf '\033]633;P;Cwd={field}\007'
+          i=0
+          while [ $i -lt {MAX_COMMANDS} ]; do
+              printf '\033]133;A\007\033]633;E;{field}\007\033]133;C\007\033]133;D;0\007'
+              i=$((i+1))
+          done
+          printf ready
+          read -r go"
+    );
+    let (session, _) = client.spawn(sh_spec(script)).unwrap();
+    assert_eq!(client.wait(session, WaitCondition::Text("ready".into()), 5_000).unwrap(), WaitOutcome::Met);
+    for id in 1..=STREAMS {
+        client
+            .attach(
+                session,
+                NonZeroStreamId::new(id as u32).unwrap(),
+                SubFlags::from_bits(SubFlags::EVENTS).unwrap(),
+                None,
+                0,
+                FrameCredit { max_frames: 1, max_bytes: 65_536 },
+            )
+            .unwrap();
+    }
+    let first = NonZeroStreamId::new(1).unwrap();
+    let expected = client.stream_request(first, &ClientMsg::Commands).unwrap();
+    assert!(matches!(&expected, BrokerMsg::CommandsReply { commands } if commands.len() == MAX_COMMANDS));
+    assert!(estimate_encoded_bytes(&expected) * STREAMS > MAX_CONTROL_QUEUE_BYTES);
+    client.send_raw(first.as_stream_id(), RequestId::PUSH, &ClientMsg::Write { data: b"go\n".to_vec() }).unwrap();
+
+    let mut snapshots = [false; STREAMS];
+    let mut exited = [false; STREAMS];
+    while exited.contains(&false) {
+        let frame = client.recv_frame().expect("connection closed before every stream received its history and exit");
+        assert_eq!(frame.req_id, RequestId::PUSH);
+        let index = frame.stream_id.raw() as usize - 1;
+        match frame.msg {
+            BrokerMsg::CommandsReply { .. } => {
+                assert!(!snapshots[index], "duplicate snapshot on {:?}", frame.stream_id);
+                assert!(frame.msg == expected, "history mismatch on {:?}", frame.stream_id);
+                snapshots[index] = true;
+            }
+            BrokerMsg::Exited { .. } => {
+                assert!(snapshots[index], "exit before snapshot on {:?}", frame.stream_id);
+                exited[index] = true;
+            }
+            _ => {}
+        }
+    }
+    handle.shutdown().unwrap();
+}
+
+#[test]
+fn final_commands_are_omitted_when_no_command_was_recorded() {
+    let (_tmp, mut handle) = start_broker("end-empty");
+    let mut client = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "no-commands").unwrap();
+    let (session, _) = client.spawn(sh_spec("read -r go".into())).unwrap();
+    attach_events(&mut client, session);
+    let stream = NonZeroStreamId::new(1).unwrap();
+    client.send_raw(stream.as_stream_id(), RequestId::PUSH, &ClientMsg::Write { data: b"go\n".to_vec() }).unwrap();
+    loop {
+        match client.recv_frame().unwrap().msg {
+            BrokerMsg::CommandsReply { .. } => panic!("unexpected history on an empty session"),
+            BrokerMsg::Exited { .. } => break,
+            _ => {}
+        }
+    }
+    handle.shutdown().unwrap();
+}
+
 /// A job-control shell whose foreground job needs 300 ms on `SIGHUP` to save its state.
 fn handler_script(marker: &std::path::Path) -> String {
     format!(

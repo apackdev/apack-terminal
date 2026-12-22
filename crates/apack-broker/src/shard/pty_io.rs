@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use apack_core::broker::estimate_encoded_bytes;
-use apack_core::flow::OutboundPriority;
+use apack_core::flow::{FinalCommands, OutboundPriority};
 use apack_core::session::{SessionEffect, StreamAttachmentId, StreamKey};
 use apack_core::time::WallMs;
 use apack_core::vt::VtEngine;
@@ -58,6 +58,7 @@ impl ShardRunner {
         let mut views_dirty = false;
         let mut write_ready = false;
         let mut fg_dirty = false;
+        let exit_history = std::cell::OnceCell::new();
 
         for effect in effects {
             match effect {
@@ -97,14 +98,24 @@ impl ShardRunner {
                             _ => false,
                         };
                         match self.charge_inflight(session_id, estimate_encoded_bytes(&msg), must_deliver) {
-                            ChargeInflight::Charged(credit) => self.emit(ReactorEvent::PushEvent {
-                                conn,
-                                stream_id,
-                                attachment,
-                                priority,
-                                msg,
-                                credit,
-                            }),
+                            ChargeInflight::Charged(credit) => {
+                                // The ring can be several MiB. Share it across every EVENTS
+                                // recipient, including those without a view or a dirty frame.
+                                let final_commands = if matches!(msg, BrokerMsg::Exited { .. }) {
+                                    exit_history.get_or_init(|| self.exit_history(session_id)).clone()
+                                } else {
+                                    None
+                                };
+                                self.emit(ReactorEvent::PushEvent {
+                                    conn,
+                                    stream_id,
+                                    attachment,
+                                    priority,
+                                    msg,
+                                    credit,
+                                    final_commands,
+                                });
+                            }
                             ChargeInflight::Shed => {
                                 // The watch has advanced but the client missed its update. A
                                 // later delta alone cannot restore the client's search state.
@@ -577,6 +588,18 @@ impl ShardRunner {
             self.dispatch_image_load(session_id, load, refusal, &tail);
         }
         self.apply_effects(session_id, effects);
+    }
+
+    fn exit_history(&self, session_id: SessionId) -> Option<Arc<(FinalCommands, InflightCredit)>> {
+        let sess = self.sessions.get(&session_id)?;
+        let commands = sess.machine.commands();
+        if commands.is_empty() {
+            return None;
+        }
+        let msg = FinalCommands::new(commands);
+        let (credit, _) =
+            InflightCredit::charge(msg.wire_bytes(), &sess.pty_inflight, &self.pty_inflight, &self.inflight_drained);
+        Some(Arc::new((msg, credit)))
     }
 
     /// Counts `bytes` of a session's PTY output as fed to its VT engine, and publishes them to its

@@ -1744,6 +1744,20 @@ fn broker_fin_drain_filters_frames_and_oversized_messages_enforced() {
         ts(8),
         &mut actions,
     );
+    // FIN can drain a correlated Commands reply but must never expand a queued
+    // final snapshot for each subscriber into the closing write buffer.
+    let stream = nz_stream(1).as_stream_id();
+    let snapshot = crate::flow::FinalCommands::new(Vec::new());
+    broker.publish_final_commands(conn(1), stream, &snapshot, ts(8), &mut actions);
+    broker.enqueue_message(
+        conn(1),
+        stream,
+        RequestId::from_raw(13),
+        OutboundPriority::Event,
+        BrokerMsg::CommandsReply { commands: Vec::new() },
+        ts(8),
+        &mut actions,
+    );
     actions.clear();
     broker.close_connection(conn(1), CloseReason::ClientFin, ts(9), &mut actions);
     let drained = actions
@@ -1753,8 +1767,10 @@ fn broker_fin_drain_filters_frames_and_oversized_messages_enforced() {
             _ => None,
         })
         .expect("CloseConn for ClientFin");
-    assert_eq!(drained.len(), 1, "ClientFin must drain ordered Ok and drop conflatable Frame");
+    assert_eq!(drained.len(), 2);
     assert!(matches!(drained[0].msg, BrokerMsg::Ok));
+    assert_eq!(drained[1].req_id, RequestId::from_raw(13));
+    assert!(matches!(drained[1].msg, BrokerMsg::CommandsReply { .. }));
 
     // 4. Non-ClientFin close (SlowReader) must NOT drain queued replies!
     broker.open_connection(conn(2), [2; 32], ts(10)).unwrap();
@@ -2617,6 +2633,81 @@ fn multipart_view(text: &str) -> crate::session::FinalView {
 }
 
 #[test]
+fn final_history_charges_one_payload_per_session_until_last_pull_or_detach() {
+    use crate::flow::FinalCommands;
+    use apack_proto::FRAME_HEADER_LEN;
+    use apack_proto::types::{CommandOutcome, CommandRecord};
+
+    let history = |n| {
+        FinalCommands::new(vec![CommandRecord {
+            id: n,
+            command: Some("x".repeat(256)),
+            cwd: None,
+            started_ms: None,
+            finished_ms: None,
+            outcome: CommandOutcome::Claimed(None),
+            prompt_line: None,
+            output_line: None,
+            end_line: None,
+        }])
+    };
+    let a = history(1);
+    let b = history(2);
+    let bytes = a.wire_bytes();
+    let mut q = OutboundQueue::new();
+    let mut budget = MemoryBudget::new(bytes * 2 + FRAME_HEADER_LEN);
+    let first = nz_stream(1).as_stream_id();
+    let second = nz_stream(2).as_stream_id();
+    let third = nz_stream(3).as_stream_id();
+    q.push_commands(first, &a, &mut budget).unwrap();
+    // Only subscribers sharing the same immutable payload share its charge.
+    assert_eq!(q.commands_charge(&history(1)), bytes);
+    assert_eq!(q.commands_charge(&a.clone()), FRAME_HEADER_LEN);
+    q.push_commands(second, &a, &mut budget).unwrap();
+    q.push_commands(third, &b, &mut budget).unwrap();
+    assert_eq!(q.ordered_bytes(), bytes * 2 + FRAME_HEADER_LEN);
+    assert_eq!(budget.used_bytes(), q.ordered_bytes());
+    assert!(q.push_commands(first, &b, &mut budget).is_err());
+    q.remove_stream(first, &mut budget);
+    assert_eq!(budget.used_bytes(), bytes * 2);
+    let item = q.pop_next(&mut budget).unwrap();
+    assert_eq!(item.stream_id, second);
+    assert_eq!(item.encoded_bytes, bytes);
+    assert_eq!(bytes, crate::broker::estimate_encoded_bytes(&item.msg));
+    assert!(matches!(item.msg, BrokerMsg::CommandsReply { commands } if commands[0].id == 1));
+    assert_eq!(budget.used_bytes(), bytes);
+    q.push_commands(first, &b, &mut budget).unwrap();
+    assert_eq!(budget.used_bytes(), bytes + FRAME_HEADER_LEN);
+    assert_eq!(q.pop_next(&mut budget).unwrap().stream_id, third);
+    assert_eq!(budget.used_bytes(), bytes);
+    q.remove_stream(first, &mut budget);
+    assert_eq!(q.ordered_bytes(), 0);
+    assert_eq!(budget.used_bytes(), 0);
+    assert!(q.is_empty());
+
+    q.push_commands(first, &a, &mut budget).unwrap();
+    q.push_commands(second, &a, &mut budget).unwrap();
+    q.push_commands(third, &b, &mut budget).unwrap();
+    q.discard_retiring_snapshots(&mut budget);
+    assert_eq!(budget.used_bytes(), 3 * FRAME_HEADER_LEN);
+    assert_eq!(q.ordered_bytes(), 3 * FRAME_HEADER_LEN);
+    while q.pop_next(&mut budget).is_some() {}
+    assert_eq!(budget.used_bytes(), 0);
+
+    let mut broker = BrokerCore::with_queue_cap(AuthConfig::None, bytes + FRAME_HEADER_LEN);
+    handshake_ready(&mut broker, conn(1), ts(1));
+    let mut actions = Vec::new();
+    assert_eq!(broker.final_commands_charge(conn(1), &a), Some(bytes));
+    broker.publish_final_commands(conn(1), first, &a, ts(2), &mut actions);
+    assert_eq!(broker.final_commands_charge(conn(1), &a), Some(FRAME_HEADER_LEN));
+    assert_eq!(broker.final_commands_charge(conn(1), &b), Some(bytes));
+    broker.publish_final_commands(conn(1), second, &a, ts(2), &mut actions);
+    assert_eq!(broker.connection_budget_remaining(conn(1)), 0);
+    broker.publish_final_commands(conn(1), third, &b, ts(3), &mut actions);
+    assert!(actions.iter().any(|a| matches!(a, BrokerAction::CloseConn { reason: CloseReason::SlowReader, .. })));
+}
+
+#[test]
 fn final_view_headers_are_charged_through_detach_and_reuse() {
     let other = multipart_view("other");
     let view = multipart_view("tail");
@@ -2662,7 +2753,7 @@ fn final_view_headers_are_charged_through_detach_and_reuse() {
     // The peer already closed the view. FIN drains ordered replies without
     // expanding a final screen just to drop the resulting frames.
     q.push_view_part(stream, &view, 0, 130, &mut budget).unwrap();
-    q.discard_retiring_rows();
+    q.discard_retiring_snapshots(&mut budget);
     assert_eq!(alloc::sync::Arc::strong_count(&view.frames), 1);
     assert!(matches!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::Frame(f) if f.rows.is_empty()));
     assert_eq!(budget.used_bytes(), 0);

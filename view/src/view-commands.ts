@@ -29,7 +29,7 @@ export class CommandFoldController {
   private commandPrompts: readonly CommandLine[] = []
   private pendingLive: CommandRecord[] = []
   private fetchingCommands = false
-  private syncReplyCommands: readonly CommandRecord[] | null = null
+
   private foldList: readonly Fold[] = []
   private readonly foldRows = new Map<string, PackedRow>()
   private readonly foldDrawings = new Map<PackedRow, RowDrawing>()
@@ -154,13 +154,11 @@ export class CommandFoldController {
   beginCommandsFetch(): void {
     this.pendingLive = []
     this.fetchingCommands = true
-    this.syncReplyCommands = null
   }
 
   cancelCommandsFetch(): void {
     this.pendingLive = []
     this.fetchingCommands = false
-    this.syncReplyCommands = null
   }
 
   /**
@@ -170,8 +168,8 @@ export class CommandFoldController {
    * cannot corrupt or resurrect commands.
    */
   applyCommandsSnapshot(commands: readonly CommandRecord[]): void {
-    this.setCommands(commands)
-    this.syncReplyCommands = commands
+    this.replaceCommands(commands)
+    this.onCommands?.(this.commandList)
   }
 
   /**
@@ -180,17 +178,9 @@ export class CommandFoldController {
    * back to reconciling with `pendingLive`.
    */
   finishCommandsFetch(snapshot: readonly CommandRecord[]): void {
-    if (this.syncReplyCommands === snapshot) {
-      this.syncReplyCommands = null
-      return
-    }
-    this.syncReplyCommands = null
-    this.mergeCommands(snapshot)
-  }
-
-  setCommands(commands: readonly CommandRecord[]): void {
-    this.replaceCommands(commands)
-    this.onCommands?.(this.commandList)
+    // Any delivered snapshot completes the fetch, including a newer reader's
+    // reply. Only promise-only sources still need reconciliation.
+    if (this.fetchingCommands) this.mergeCommands(snapshot)
   }
 
   /** Commit before any end callbacks. A view that saw the same records needs no notification. */

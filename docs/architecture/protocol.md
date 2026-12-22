@@ -99,6 +99,19 @@ headroom). `truncated` is `true` exactly when the broker stopped short of the re
 a row left unsent: the client asks again from after the last row it got. Only a reply with `truncated: false`
 means a requested line with no row does not exist, so a view never marks lines absent that were merely cut off.
 
+A correlated `CommandsReply` answers `Commands`. When a process exits with recorded commands,
+the broker also pushes one `CommandsReply` (request ID zero) to each `EVENTS` attachment.
+It carries up to 256 records in order, with coordinates from the final screen, including commands
+whose individual notifications were rate limited. On the ordered Event lane the snapshot follows
+the last view frames. It drains before `Exited` on both raw and ordinary event streams. An empty
+history and a replay closing without a process exit produce no push.
+
+The shard charges one immutable snapshot across recipients. The reactor checks each attachment.
+Each connection reserves the payload once per session plus one frame header per queued recipient.
+The last pull or detach releases the payload. A client-initiated FIN drops unsent screen and
+history snapshots, so the closing write buffer never expands one copy per subscriber. Correlated
+history replies still drain.
+
 ## Flow Control & Backpressure (`crates/apack-core/src/flow.rs`)
 
 `apack-terminal` v2 strictly separates **conflatable visual state** from **ordered byte/event streams**:

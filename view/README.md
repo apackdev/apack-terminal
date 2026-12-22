@@ -77,7 +77,8 @@ npm run build        # dist/, which is what a consumer bundles
   `client.close()` cancels immediately. A view can read the final search count in `onEnded` even if
   an automatic renewal was interrupted. If the final `onFound` unmounts the view, `onEnded` waits
   for the next mount unless the view is disposed. At process exit the view recovers up to 256 commands,
-  including completions during an unmount, with stale screen coordinates cleared.
+  including rate-limited completions and commands finished during an unmount. The broker supplies
+  the final screen's line numbers even if the last history request went unanswered.
   See [view delivery](../docs/architecture/views.md).
 
 - **Dual painter pipeline (`WebGL2AtlasPainter` + `CanvasPainter`).** `TerminalView` defaults to

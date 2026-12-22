@@ -630,6 +630,8 @@ export class TerminalClient {
         }
         return
       }
+      // Only a push can install the broker's final ring. Ignore stray RPC replies.
+      if (msg.kind === 'commandsReply') return
     }
     if (streamId !== CONTROL_STREAM_ID) {
       const st = this.streams.get(streamId)
@@ -1020,12 +1022,6 @@ export class BrokerSessionSource implements TerminalSource {
     latest: SearchSnapshot
     clipped: boolean
   } | null = null
-  /**
-   * `Commands` requests sent and not yet answered. Because the broker enqueues `CommandsReply` on
-   * the same FIFO `Event` lane as `CommandStarted` / `CommandFinished`, delivering only the latest
-   * reply synchronously in wire order lets subscribers atomically replace pre-snapshot state.
-   */
-  private commandsInFlight = 0
   private endedEvent: SessionEvent | null = null
   private _initialStatuses: readonly StatusRecord[] = []
 
@@ -1315,6 +1311,11 @@ export class BrokerSessionSource implements TerminalSource {
   private handleStreamMessage(msg: BrokerMsg, payloadBytes: number, onRawOutput?: AttachOptions['onRawOutput']): void {
     if (this.disposed) return
     switch (msg.kind) {
+      case 'commandsReply':
+        // Ordered after the last frame and before Exited. Install silently so
+        // finalCommands() can reconcile once, even for a late mount.
+        this.replaceCommandHistory(msg.commands, false)
+        break
       case 'output':
       case 'outputDropped':
       case 'throttled':
@@ -1737,6 +1738,11 @@ export class BrokerSessionSource implements TerminalSource {
     }
   }
 
+  private replaceCommandHistory(records: readonly CommandRecord[], moved: boolean): void {
+    this.commandHistory.clear()
+    for (const record of records) this.commandHistory.set(record.id, moved ? withoutCommandLines(record) : record)
+  }
+
   finalCommands(): readonly CommandRecord[] | undefined {
     // Rewound sessions end with StreamClosed, never Exited. A seek may have replaced
     // the entire history, so only restore the ring after a real process exit.
@@ -1746,44 +1752,19 @@ export class BrokerSessionSource implements TerminalSource {
   async commands(): Promise<readonly CommandRecord[]> {
     this.ensureActive()
     const epoch = this.commandEpoch
-    let installed: readonly CommandRecord[] | null = null
-    let tracked = false
-    const release = () => {
-      if (!tracked) return
-      tracked = false
-      this.commandsInFlight -= 1
-    }
-    try {
-      const reply = await this.client.requestOrdered(
-        this.streamId,
-        { kind: 'commands' },
-        (msg) => {
-          release()
-          if (msg.kind !== 'commandsReply') return
-          installed = msg.commands
-          // A Frame can overtake the Event lane. A pre-switch request can
-          // still be the last snapshot before a process exits, but it cannot
-          // supply current coordinates or replace a replay's post-seek state.
-          const moved = epoch !== this.commandEpoch
-          this.commandHistory.clear()
-          for (const record of installed) this.commandHistory.set(record.id, moved ? withoutCommandLines(record) : record)
-          if (!moved && this.commandsInFlight === 0) {
-            this.deliverSearch({ kind: 'commandsSnapshot', commands: installed })
-          }
-        },
-        {
-          onRegister: () => {
-            tracked = true
-            this.commandsInFlight += 1
-          },
-          onWriteError: release,
-        },
-      )
-      if (reply.kind !== 'commandsReply') throw new WireError('InvalidTag', `expected commandsReply, got ${reply.kind}`)
-      return installed ?? reply.commands
-    } finally {
-      release()
-    }
+    const reply = await this.client.requestOrdered(this.streamId, { kind: 'commands' }, (msg) => {
+      if (msg.kind !== 'commandsReply') return
+      // A Frame can overtake the Event lane. A pre-switch request can
+      // still be the last snapshot before a process exits, but it cannot
+      // supply current coordinates or replace a replay's post-seek state.
+      const moved = epoch !== this.commandEpoch
+      this.replaceCommandHistory(msg.commands, moved)
+      // Replies and command events share a FIFO. Publish every current snapshot
+      // before its promise settles, even if another reader is awaiting a reply.
+      if (!moved) this.deliverSearch({ kind: 'commandsSnapshot', commands: msg.commands })
+    })
+    if (reply.kind !== 'commandsReply') throw new WireError('InvalidTag', `expected commandsReply, got ${reply.kind}`)
+    return reply.commands
   }
 
   async commandOutput(commandId: number): Promise<string | null> {

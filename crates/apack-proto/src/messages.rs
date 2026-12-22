@@ -954,7 +954,8 @@ pub enum BrokerMsg {
         /// `true` when total matches reached the cap.
         truncated: bool,
     },
-    /// Reply to `Commands`.
+    /// Reply to `Commands`. A nonempty final ring is also pushed with request ID
+    /// zero on EVENTS streams immediately before process exit.
     CommandsReply {
         /// Snapshot of the session's bounded command ring.
         commands: Vec<CommandRecord>,

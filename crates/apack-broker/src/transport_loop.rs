@@ -1847,12 +1847,23 @@ impl ReactorState {
                 // The bytes are now in the connections' outbound queues, under their budgets.
                 drop(credit);
             }
-            ReactorEvent::PushEvent { conn, stream_id, attachment, priority, msg, credit } => {
+            ReactorEvent::PushEvent { conn, stream_id, attachment, priority, msg, credit, final_commands } => {
                 let active = attachment.is_none_or(|att| {
                     NonZeroStreamId::new(stream_id.raw())
                         .is_some_and(|nz| self.core.is_attachment_active(conn, nz, att))
                 });
                 if active {
+                    // Final frames are already on the Event lane. Keep the authoritative
+                    // snapshot behind them, before Exited can retire this stream.
+                    if let Some(history) = final_commands {
+                        let snapshot = &history.0;
+                        let Some(needed) = self.core.final_commands_charge(conn, snapshot) else { return };
+                        let evicted = self.evict_buffered_stalled_frames(conn, needed);
+                        let mut actions = Vec::new();
+                        self.core.publish_final_commands(conn, stream_id, snapshot, now, &mut actions);
+                        self.finish_evicted_stalled_frames(conn, &evicted);
+                        self.execute_actions(actions, now);
+                    }
                     self.enqueue_message_evicting(conn, stream_id, RequestId::PUSH, priority, msg, now);
                 }
                 drop(credit);
