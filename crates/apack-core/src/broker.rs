@@ -599,27 +599,27 @@ impl BrokerCore {
             }
         }
         for (conn_id, stream_id) in to_close {
-            let Some((attach_confirmed, flushed_raw)) = self.conns.get_mut(&conn_id).and_then(|conn| {
+            let Some((flushed_raw, shed_tail)) = self.conns.get_mut(&conn_id).and_then(|conn| {
                 let mut st = conn.streams.remove(&stream_id)?;
                 if !st.attach_confirmed {
                     if let Some(flow) = st.raw_output.as_mut() {
                         flow.clear_pending(&mut conn.budget);
                     }
                     conn.outbound.remove_stream(stream_id.as_stream_id(), &mut conn.budget);
-                    return Some((false, Vec::new()));
+                    return None;
                 }
-                let chunks =
-                    st.raw_output.as_mut().map(|flow| flow.flush_on_exit(&mut conn.budget)).unwrap_or_default();
+                let tail = st
+                    .raw_output
+                    .as_mut()
+                    .map(|flow| (flow.flush_on_exit(&mut conn.budget), flow.shed_tail))
+                    .unwrap_or_default();
                 // Preserve already-queued `Exited` events and final `Output` chunks; drop only unsent frames.
                 conn.outbound.remove_stream_frames(stream_id.as_stream_id(), &mut conn.budget);
                 conn.closing_streams.insert(stream_id);
-                Some((true, chunks))
+                Some(tail)
             }) else {
                 continue;
             };
-            if !attach_confirmed {
-                continue;
-            }
             for text in flushed_raw {
                 self.enqueue_message(
                     conn_id,
@@ -627,6 +627,17 @@ impl BrokerCore {
                     RequestId::PUSH,
                     OutboundPriority::RawOutput,
                     BrokerMsg::Output { text },
+                    now,
+                    actions,
+                );
+            }
+            if shed_tail != 0 {
+                self.enqueue_message(
+                    conn_id,
+                    stream_id.as_stream_id(),
+                    RequestId::PUSH,
+                    OutboundPriority::RawOutput,
+                    BrokerMsg::OutputDropped { bytes: shed_tail.min(apack_proto::MAX_WIRE_U64) },
                     now,
                     actions,
                 );
@@ -993,6 +1004,23 @@ impl BrokerCore {
         attachment_id: StreamAttachmentId,
     ) -> bool {
         self.stream_attachment(conn, stream_id) == Some(attachment_id)
+    }
+
+    /// Record the shard's single loss report for this attachment. Pending bytes still
+    /// belong before the gap, so defer the notice until the exit flush.
+    pub fn record_raw_tail_loss(
+        &mut self,
+        conn: ConnId,
+        stream_id: NonZeroStreamId,
+        attachment_id: StreamAttachmentId,
+        bytes: u64,
+    ) {
+        if let Some(st) = self.conns.get_mut(&conn).and_then(|c| c.streams.get_mut(&stream_id))
+            && st.attachment_id == attachment_id
+            && let Some(flow) = &mut st.raw_output
+        {
+            flow.shed_tail = bytes;
+        }
     }
 
     /// Rolls back a newly inserted stream attachment if the reactor could not dispatch `Attach` to a shard.

@@ -279,6 +279,8 @@ pub struct RawOutputFlow {
     pending_budget_charged: usize,
     throttled_since: Option<TimestampMs>,
     total_throttled_us: u64,
+    /// Missing suffix, published only after flushing the retained prefix on exit.
+    pub(crate) shed_tail: u64,
 }
 
 impl RawOutputFlow {
@@ -306,6 +308,7 @@ impl RawOutputFlow {
             pending_budget_charged: 0,
             throttled_since: None,
             total_throttled_us: 0,
+            shed_tail: 0,
         }
     }
 
@@ -359,10 +362,12 @@ impl RawOutputFlow {
             }
         }
         if self.utf8_tail_len != 0 {
-            self.utf8_tail_len = 0;
             if self.backpressure_pty || self.credit_bytes > 0 {
                 chunks.push(String::from("\u{FFFD}"));
+            } else {
+                self.shed_tail = self.shed_tail.saturating_add(self.utf8_tail_len as u64);
             }
+            self.utf8_tail_len = 0;
         }
         chunks
     }

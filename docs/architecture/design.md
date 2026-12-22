@@ -123,6 +123,11 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     `CwdChanged`, `Progress`, `ProgramStatus` per id) are coalesced to the latest per VT feed, and bursty
     ones (`Bell`, `Notification`, `Clipboard`) are limited to `MAX_BURST_EVENTS_PER_WINDOW = 32` per kind per
     second, the rest counted in `SessionSummary::dropped_events`.
+    Exit drains keep reading to unblock the child. At either high-water mark the shard can shed
+    intermediate pushes. It counts the missing raw suffix from each attachment's starting offset,
+    and refreshes a watch whose baseline the reader missed, even if its timer already fired.
+    The final search updates and completion of a running command precede `Exited` and bypass
+    shedding only once the machine has stopped. Per-connection budgets still apply.
   - **Windows:** `shard_windows.rs` (`ConPtyBridge`) bridges blocking ConPTY pipe I/O into the shard's
     bounded command channel, using a two-phase `Option<ExitDrainState>` (`None -> Some(ExitDrainState { code, signal, deadline })`)
     so trailing ConPTY bytes flush before `Exited`.

@@ -1458,6 +1458,16 @@ impl<V: VtEngine> SessionMachine<V> {
         }
     }
 
+    /// A shed push advanced our local watch but not the reader's. The next flush (at
+    /// the latest, process exit) must replace its baseline before sending any deltas.
+    pub fn retry_search_on_exit(&mut self, conn: ConnId, stream_id: StreamId) {
+        if let Some(stream) = NonZeroStreamId::new(stream_id.raw())
+            && let Some(watch) = self.searches.get_mut(&(conn, stream))
+        {
+            watch.needs_full_refresh = true;
+        }
+    }
+
     /// Handles session process termination: releases any sync hold, clears pending stdin bytes,
     /// finalizes running command, clears active OSC 7501 statuses, notifies `EVENTS` subscribers
     /// (`Exited`, listing `survivors`: processes of the session still running when a hang-up ended
@@ -1481,9 +1491,9 @@ impl<V: VtEngine> SessionMachine<V> {
         self.flush_deferred_text_waiters(effects);
         if let Some(tid) = self.search_flush_timer.take() {
             self.timers.cancel(tid);
-            // After Exited the view can no longer request the final matches.
-            self.flush_searches(effects);
         }
+        // A shed update can leave a dirty watch even after the timer fired.
+        self.flush_searches(effects);
         self.sync_hold_started = None;
 
         let mut mark_effects = Vec::new();

@@ -940,6 +940,60 @@ fn session_machine_viewport_policies_resizes_and_pty_queue() {
 }
 
 #[test]
+fn exit_repairs_only_the_watch_that_missed_its_timer_push() {
+    let mut sess = SessionMachine::new(
+        sid(1),
+        StubVt::new(40, 4),
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let mut fx = Vec::new();
+    let stream = nz_stream(1);
+    for id in 1..=2 {
+        let key = (conn(id), stream);
+        sess.attach_stream(key, att_for(key), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
+        sess.handle_stream_msg(
+            key,
+            att_for(key),
+            RequestId::from_raw(1),
+            ClientMsg::SetSearch { query: "new-line".into(), case_sensitive: true },
+            &mut fx,
+        );
+    }
+    fx.clear();
+    sess.on_pty_output(b"SCROLL", ts(1), wall(1), &mut fx);
+    sess.poll_timers(ts(1 + SEARCH_COALESCE_MS), &mut fx);
+    assert_eq!(
+        fx.iter()
+            .filter(|e| matches!(e, SessionEffect::Send {
+        msg: BrokerMsg::SearchDelta { added, .. }, ..
+    } if added.len() == 1))
+            .count(),
+        2
+    );
+
+    // The timer is gone and there is no further output. Only reader 2 lost its delta.
+    sess.retry_search_on_exit(conn(2), stream.as_stream_id());
+    fx.clear();
+    sess.on_process_exit(Some(0), None, vec![], wall(500), &mut fx);
+    let updates: Vec<_> = fx
+        .iter()
+        .filter_map(|effect| match effect {
+            SessionEffect::Send { conn, msg: BrokerMsg::SearchMatches { matches, .. }, .. } => {
+                Some((*conn, matches.len()))
+            }
+            SessionEffect::Send { msg: BrokerMsg::SearchDelta { .. }, .. } => {
+                panic!("cannot repair a gap with a delta")
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updates, vec![(conn(2), 1)]);
+    assert!(matches!(fx.first(), Some(SessionEffect::Send { msg: BrokerMsg::SearchMatches { .. }, .. })));
+}
+
+#[test]
 fn session_machine_marks_search_waiters_command_output_and_exit() {
     let mut vt = StubVt::new(40, 4);
     vt.next_events = vec![

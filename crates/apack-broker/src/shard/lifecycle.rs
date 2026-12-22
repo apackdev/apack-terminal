@@ -403,7 +403,7 @@ impl ShardRunner {
         // Apply exit effects while `sess` is still in `self.sessions` (after WAL seal/shutdown and
         // descendant teardown) so final dirty views flush strictly before `Exited` / `Waited`.
         self.apply_effects(session_id, effects);
-        self.sessions.remove(&session_id);
+        self.remove_session_and_report_raw_loss(session_id);
         self.load.store(self.sessions.len(), Ordering::Relaxed);
         self.emit(ReactorEvent::SessionEnded { session: session_id });
     }
@@ -484,7 +484,21 @@ impl ShardRunner {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.apply_effects(session_id, exit_effects);
         }));
-        self.sessions.remove(&session_id);
+        self.remove_session_and_report_raw_loss(session_id);
+    }
+
+    /// The reactor records the missed tail before `SessionEnded` unregisters the streams.
+    /// It can then flush each stream's own pending output ahead of its loss notice.
+    pub(super) fn remove_session_and_report_raw_loss(&mut self, session_id: SessionId) {
+        let Some(sess) = self.sessions.remove(&session_id) else {
+            return;
+        };
+        for (attachment_id, ((conn, stream_id), start)) in sess.raw.active {
+            let bytes = sess.raw.shed.saturating_sub(start);
+            if bytes != 0 {
+                self.emit(ReactorEvent::RawOutputDropped { conn, stream_id, attachment_id, bytes });
+            }
+        }
     }
 
     pub(super) fn run_tier2(&mut self, now: TimestampMs) {

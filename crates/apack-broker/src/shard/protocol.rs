@@ -223,6 +223,17 @@ pub enum ReactorEvent {
         /// In-flight credit for `bytes`, released when the reactor drops the event.
         credit: InflightCredit,
     },
+    /// One coalesced loss notice per affected raw subscriber, before `SessionEnded`.
+    RawOutputDropped {
+        /// Destination connection.
+        conn: ConnId,
+        /// Bound raw-output stream.
+        stream_id: NonZeroStreamId,
+        /// Only the original attachment missed these bytes.
+        attachment_id: StreamAttachmentId,
+        /// Unpublished raw PTY bytes at the end of this subscription.
+        bytes: u64,
+    },
     /// Enqueue an unsolicited push event (`req_id == PUSH`) a session raised for one subscriber.
     PushEvent {
         /// Destination connection.

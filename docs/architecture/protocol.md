@@ -113,6 +113,11 @@ means a requested line with no row does not exist, so a view never marks lines a
    - Clients grant byte credits via `OutputCredit { bytes }` (capped at `MAX_RAW_OUTPUT_CREDIT = 4 MiB`).
    - Overload is explicitly surfaced via `Throttled` / `OutputDropped` rather than silently discarding bytes
      or unbounded buffering.
+   - During exit the broker must keep draining the PTY. If the session or shard hits its in-flight
+     limit, raw delivery ends at the first gap. Each affected attachment receives one
+     `OutputDropped` for its missing suffix, after any retained output and before `StreamClosed`.
+     The count excludes bytes before attachment. It includes any incomplete UTF-8 tail that a
+     best-effort reader had no credit to receive.
    - The TypeScript client requires an `onRawOutput` consumer at attach time, before a read can
      deliver both the reply and output. It grants 64 KiB by default and returns the actual UTF-8 byte
      length after each synchronous callback, including a throwing callback. Drop and throttle reports

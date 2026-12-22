@@ -1824,6 +1824,9 @@ impl ReactorState {
             ReactorEvent::FinalView { conn, stream_id, attachment_id, view } => {
                 self.publish_final_view(conn, stream_id, attachment_id, &view, now);
             }
+            ReactorEvent::RawOutputDropped { conn, stream_id, attachment_id, bytes } => {
+                self.core.record_raw_tail_loss(conn, stream_id, attachment_id, bytes);
+            }
             ReactorEvent::PublishRawOutput { session, bytes, credit } => {
                 let len = bytes.len();
                 // Scale per confirmed `RAW_OUTPUT` stream on each connection by worst-case 3x
@@ -4247,6 +4250,42 @@ mod reactor_unit_tests {
             matches!(state.conns[&conn].stalled_frames.get(&att_bg), Some(StalledFrame::Buffered { .. })),
             "paused DeferredResync (`!can_pub`) must NOT evict sibling Buffered(Pacer) frame"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_tail_notice_follows_buffered_bytes_on_the_original_attachment() {
+        let (_tmp, sock, mut state, _mb) = make_test_reactor(65_536);
+        let now = TimestampMs::from_millis(20);
+        let session = SessionId::new(1).unwrap();
+        let mut actions = Vec::new();
+        state.core.register_session(session, SessionLifetime::Kept, false, &mut actions);
+        let (conn, _, _, _peer) =
+            attach_conn_stream(&sock, &mut state, session, FrameCredit { max_frames: 0, max_bytes: 0 });
+        let stream_id = NonZeroStreamId::new(2).unwrap();
+        let mut wire = Vec::new();
+        ClientMsg::Attach {
+            session,
+            stream_id,
+            flags: SubFlags::from_bits(SubFlags::RAW_OUTPUT | SubFlags::BACKPRESSURE_PTY).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 0, max_bytes: 0 },
+        }
+        .encode_to_frame(StreamId::CONTROL, RequestId::from_raw(3), &mut wire)
+        .unwrap();
+        state.core.feed_bytes(conn, &wire, now, &mut actions);
+        let attachment_id = state.core.stream_attachment(conn, stream_id).unwrap();
+        assert!(state.core.confirm_attach(conn, stream_id, attachment_id));
+        state.core.publish_raw_output(session, b"prefix", now, &mut actions);
+        state.handle_shard_event(ReactorEvent::RawOutputDropped { conn, stream_id, attachment_id, bytes: 7 });
+        assert!(state.core.pop_outbound(conn).is_none());
+        // Inspect the reactor's queue before execute_actions writes it to the socket.
+        state.core.unregister_session(session, "session ended", now, &mut actions);
+        assert_eq!(state.core.pop_outbound(conn).unwrap().msg, BrokerMsg::Output { text: "prefix".into() });
+        assert_eq!(state.core.pop_outbound(conn).unwrap().msg, BrokerMsg::OutputDropped { bytes: 7 });
+        assert!(matches!(state.core.pop_outbound(conn).unwrap().msg, BrokerMsg::StreamClosed { .. }));
+        assert!(state.core.pop_outbound(conn).is_none());
     }
 
     #[cfg(unix)]

@@ -84,8 +84,18 @@ impl ShardRunner {
                     };
                     if req_id == RequestId::PUSH && hold.is_none() {
                         // Unsolicited: charged against the session's in-flight credit like raw output.
-                        // Terminal lifecycle events (`Exited` / `StreamClosed`) are never shed.
-                        let must_deliver = matches!(msg, BrokerMsg::Exited { .. } | BrokerMsg::StreamClosed { .. });
+                        // Protect the final searches and running command's completion only once the
+                        // machine is dead. During the drain a child can still generate arbitrarily
+                        // many command events, so those must obey the same cap as other pushes.
+                        let must_deliver = match msg {
+                            BrokerMsg::Exited { .. } | BrokerMsg::StreamClosed { .. } => true,
+                            BrokerMsg::SearchMatches { .. }
+                            | BrokerMsg::SearchDelta { .. }
+                            | BrokerMsg::CommandFinished(_) => {
+                                self.sessions.get(&session_id).is_some_and(|s| !s.machine.is_alive())
+                            }
+                            _ => false,
+                        };
                         match self.charge_inflight(session_id, estimate_encoded_bytes(&msg), must_deliver) {
                             ChargeInflight::Charged(credit) => self.emit(ReactorEvent::PushEvent {
                                 conn,
@@ -95,7 +105,15 @@ impl ShardRunner {
                                 msg,
                                 credit,
                             }),
-                            ChargeInflight::Shed => {}
+                            ChargeInflight::Shed => {
+                                // The watch has advanced but the client missed its update. A
+                                // later delta alone cannot restore the client's search state.
+                                if matches!(msg, BrokerMsg::SearchDelta { .. } | BrokerMsg::SearchMatches { .. })
+                                    && let Some(sess) = self.sessions.get_mut(&session_id)
+                                {
+                                    sess.machine.retry_search_on_exit(conn, stream_id);
+                                }
+                            }
                             ChargeInflight::NoSession => self.emit(ReactorEvent::SendMsg {
                                 conn,
                                 stream_id,
@@ -565,12 +583,18 @@ impl ShardRunner {
     /// raw-output subscribers, in the order they were read.
     pub(super) fn publish_pty_output(&mut self, session_id: SessionId, bytes: &[u8]) {
         self.total_pty_bytes = self.total_pty_bytes.saturating_add(bytes.len() as u64);
-        let has_raw_subs = self.sessions.get(&session_id).is_some_and(|s| !s.raw_output_subs.is_empty());
-        if has_raw_subs
-            && !bytes.is_empty()
+        let Some(sess) = self.sessions.get(&session_id) else {
+            return;
+        };
+        if sess.raw.active.is_empty() || bytes.is_empty() {
+            return;
+        }
+        if sess.raw.shed == 0
             && let ChargeInflight::Charged(credit) = self.charge_inflight(session_id, bytes.len(), false)
         {
             self.emit(ReactorEvent::PublishRawOutput { session: session_id, bytes: bytes.to_vec(), credit });
+        } else if let Some(sess) = self.sessions.get_mut(&session_id) {
+            sess.raw.shed = sess.raw.shed.saturating_add(bytes.len() as u64);
         }
     }
 

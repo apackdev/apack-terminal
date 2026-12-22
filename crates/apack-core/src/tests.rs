@@ -2345,6 +2345,10 @@ fn pr2_unauth_conn_does_not_pin_attached_unpin_survives_and_backpressure_flushes
     assert!(broker.pop_outbound(conn(2)).is_none(), "credit == 0 keeps output buffered in pending_utf8");
 
     actions.clear();
+    let att = broker.stream_attachment(conn(2), nz_stream(1)).unwrap();
+    broker.record_raw_tail_loss(conn(2), nz_stream(1), att, 6);
+    // A stale notification must not overwrite a later attachment's accounting.
+    broker.record_raw_tail_loss(conn(2), nz_stream(1), StreamAttachmentId::new(att.get() + 1).unwrap(), 99);
     broker.unregister_session(sid(10), "session ended", ts(9), &mut actions);
     let mut drained = Vec::new();
     while let Some(m) = broker.pop_outbound(conn(2)) {
@@ -2355,6 +2359,7 @@ fn pr2_unauth_conn_does_not_pin_attached_unpin_survives_and_backpressure_flushes
         vec![
             BrokerMsg::Output { text: String::from("FINAL_BUFFERED_OUTPUT") },
             BrokerMsg::Output { text: String::from("\u{FFFD}") },
+            BrokerMsg::OutputDropped { bytes: 6 },
             BrokerMsg::StreamClosed { reason: String::from("session ended") },
         ],
         "pending BACKPRESSURE_PTY bytes must flush as Output strictly before StreamClosed"
@@ -2372,6 +2377,7 @@ fn pr2_unauth_conn_does_not_pin_attached_unpin_survives_and_backpressure_flushes
     let mut be_zero = RawOutputFlow::with_limits(0, false, 64, 4);
     let _ = be_zero.ingest(&[0xE2, 0x82], ts(1), &mut budget);
     assert!(be_zero.flush_on_exit(&mut budget).is_empty(), "best-effort with 0 credit must not emit U+FFFD on exit");
+    assert_eq!(be_zero.shed_tail, 2);
     let mut be_credit = RawOutputFlow::with_limits(4, false, 64, 4);
     let _ = be_credit.ingest(&[0xE2, 0x82], ts(1), &mut budget);
     assert_eq!(be_credit.flush_on_exit(&mut budget), vec!["\u{FFFD}"]);

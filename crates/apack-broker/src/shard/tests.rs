@@ -126,7 +126,7 @@ mod win_shard_tests {
                 pty_inflight: Arc::new(AtomicUsize::new(0)),
                 ending: None,
                 view_slot_free: HashSet::new(),
-                raw_output_subs: HashSet::new(),
+                raw: Default::default(),
                 image_scanner: None,
                 image_worker: None,
                 image_ticket: 0,
@@ -438,7 +438,7 @@ mod image_source_shard_tests {
                 pty_inflight: Arc::new(AtomicUsize::new(0)),
                 ending: None,
                 view_slot_free: HashSet::new(),
-                raw_output_subs: HashSet::new(),
+                raw: Default::default(),
                 image_scanner,
                 image_worker,
                 image_ticket: 0,
@@ -495,6 +495,187 @@ mod image_source_shard_tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    fn attach_raw(runner: &mut ShardRunner, sid: SessionId, conn: ConnId, att: StreamAttachmentId, extra_flags: u8) {
+        use apack_proto::types::SubFlags;
+        runner.handle_attach(
+            sid,
+            conn,
+            RequestId::from_raw(1),
+            NonZeroStreamId::new(1).unwrap(),
+            att,
+            SubFlags::from_bits(SubFlags::RAW_OUTPUT | extra_flags).unwrap(),
+            None,
+            false,
+            None,
+        );
+    }
+
+    #[test]
+    fn final_state_under_pressure() {
+        use super::super::protocol::{PTY_INFLIGHT_SESSION_HIGH_WATER, PTY_INFLIGHT_SHARD_HIGH_WATER};
+        use apack_proto::types::SubFlags;
+
+        // Hold real raw output in the reactor channel, either on the exiting session or
+        // on enough sessions on other connections to fill the shared shard allowance.
+        for limit in [0, PTY_INFLIGHT_SESSION_HIGH_WATER, PTY_INFLIGHT_SHARD_HIGH_WATER] {
+            for early in [false, true] {
+                let (mut runner, rx) = make_test_runner();
+                let sid = SessionId::new(1).unwrap();
+                insert_image_session(&mut runner, sid, false);
+                let conn = ConnId::new(1).unwrap();
+                let stream = NonZeroStreamId::new(1).unwrap();
+                let att = StreamAttachmentId::new(1).unwrap();
+                attach_raw(&mut runner, sid, conn, att, SubFlags::VIEW | SubFlags::EVENTS);
+                let mut effects = vec![];
+                runner.sessions.get_mut(&sid).unwrap().machine.handle_stream_msg(
+                    (conn, stream),
+                    att,
+                    RequestId::from_raw(2),
+                    apack_proto::messages::ClientMsg::SetSearch { query: "needle".into(), case_sensitive: true },
+                    &mut effects,
+                );
+                runner.apply_effects(sid, effects);
+                ingest_over_turns(&mut runner, sid, b"\x1b]133;A\x07\x1b]133;C\x07needle");
+                while rx.try_recv().is_ok() {}
+
+                let chunk = vec![0; 64 * 1024];
+                for n in 0..limit / PTY_INFLIGHT_SESSION_HIGH_WATER {
+                    let source = if limit == PTY_INFLIGHT_SHARD_HIGH_WATER {
+                        let id = n as u64 + 2;
+                        let other = SessionId::new(id).unwrap();
+                        insert_image_session(&mut runner, other, false);
+                        attach_raw(
+                            &mut runner,
+                            other,
+                            ConnId::new(id).unwrap(),
+                            StreamAttachmentId::new(id).unwrap(),
+                            0,
+                        );
+                        other
+                    } else {
+                        sid
+                    };
+                    for _ in 0..PTY_INFLIGHT_SESSION_HIGH_WATER / chunk.len() {
+                        ingest_over_turns(&mut runner, source, &chunk);
+                    }
+                }
+                assert_eq!(runner.pty_inflight.load(Ordering::Acquire), limit);
+                runner.end_session(sid, End::Kill);
+                ingest_over_turns(&mut runner, sid, b" final");
+                let drain = || {
+                    let mut seen = Vec::new();
+                    for ev in rx.try_iter() {
+                        match ev {
+                            ReactorEvent::PublishRawOutput { session, bytes, .. }
+                                if session == sid && bytes == b" final" =>
+                            {
+                                seen.push("raw")
+                            }
+                            ReactorEvent::RawOutputDropped { conn: c, stream_id, attachment_id, bytes } => {
+                                assert_eq!((c, stream_id, attachment_id, bytes), (conn, stream, att, 6));
+                                seen.push("drop");
+                            }
+                            ReactorEvent::PushEvent { msg: BrokerMsg::SearchDelta { added, .. }, .. } => {
+                                assert_eq!(added.len(), 1);
+                                seen.push("delta");
+                            }
+                            ReactorEvent::PushEvent { msg: BrokerMsg::SearchMatches { matches, .. }, .. } => {
+                                assert_eq!(matches.len(), 1);
+                                seen.push("matches");
+                            }
+                            ReactorEvent::PushEvent { msg: BrokerMsg::CommandFinished(_), .. } => seen.push("finished"),
+                            ReactorEvent::PushEvent { msg: BrokerMsg::Exited { .. }, .. } => seen.push("exited"),
+                            ReactorEvent::FinalView { view, .. } => {
+                                assert_eq!(view.frames()[0].rows[0].text, "needle final");
+                                seen.push("frame");
+                            }
+                            ReactorEvent::SessionEnded { .. } => seen.push("ended"),
+                            _ => {}
+                        }
+                    }
+                    seen
+                };
+                let mut seen = Vec::new();
+                if early {
+                    // A search update already shed at its timer needs a full replacement even
+                    // if the reactor drains every credit before the actual exit.
+                    let mut effects = Vec::new();
+                    runner
+                        .sessions
+                        .get_mut(&sid)
+                        .unwrap()
+                        .machine
+                        .poll_timers(now_monotonic_ms().saturating_add(5000), &mut effects);
+                    runner.apply_effects(sid, effects);
+                    seen = drain();
+                    assert_eq!(runner.pty_inflight.load(Ordering::Acquire), 0);
+                    if limit != 0 {
+                        assert!(seen.is_empty(), "still shedding before exit: {seen:?}");
+                    }
+                }
+                runner.finish_and_remove_session(sid, Some(0), None);
+                seen.extend(drain());
+                let expected = if limit == 0 {
+                    ["raw", "delta", "finished", "frame", "exited", "ended"]
+                } else {
+                    [if early { "matches" } else { "delta" }, "finished", "frame", "exited", "drop", "ended"]
+                };
+                assert_eq!(seen, expected, "limit={limit} early={early}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_loss_under_pressure_is_one_tail_per_attachment() {
+        use super::super::protocol::PTY_INFLIGHT_SESSION_HIGH_WATER;
+        let (mut runner, rx) = make_test_runner();
+        let sid = SessionId::new(1).unwrap();
+        insert_image_session(&mut runner, sid, false);
+        let stream = NonZeroStreamId::new(1).unwrap();
+        let first = ConnId::new(1).unwrap();
+        let second = ConnId::new(2).unwrap();
+        let att = |id| StreamAttachmentId::new(id).unwrap();
+        attach_raw(&mut runner, sid, first, att(1), 0);
+        attach_raw(&mut runner, sid, second, att(2), 0);
+        runner.publish_pty_output(sid, &vec![0; PTY_INFLIGHT_SESSION_HIGH_WATER]);
+        runner.sessions.get_mut(&sid).unwrap().reaped_exit = Some((Some(0), None));
+        runner.publish_pty_output(sid, b"missing");
+        runner.detach(sid, second, stream, att(2));
+        attach_raw(&mut runner, sid, second, att(3), 0);
+        for ev in rx.try_iter() {
+            match ev {
+                ReactorEvent::PublishRawOutput { bytes, .. } => {
+                    assert_eq!(bytes.len(), PTY_INFLIGHT_SESSION_HIGH_WATER)
+                }
+                ReactorEvent::RawOutputDropped { .. } => panic!("premature notice"),
+                _ => {}
+            }
+        }
+        // On natural exit try_reap_session takes reaped_exit before draining the PTY tail.
+        // The credit is now free too. Resuming here could join an incomplete UTF-8
+        // prefix to bytes after the gap. Keep counting instead, even on a forced drop.
+        assert_eq!(runner.pty_inflight.load(Ordering::Acquire), 0);
+        runner.sessions.get_mut(&sid).unwrap().reaped_exit.take();
+        assert!(!runner.sessions[&sid].is_draining_exit());
+        runner.publish_pty_output(sid, b"x");
+        runner.publish_pty_output(sid, b"yz");
+        attach_raw(&mut runner, sid, ConnId::new(3).unwrap(), att(4), 0);
+        runner.force_drop_session(sid);
+        let mut losses = Vec::new();
+        for ev in rx.try_iter() {
+            match ev {
+                ReactorEvent::RawOutputDropped { conn, stream_id, attachment_id, bytes } => {
+                    losses.push((conn, stream_id, attachment_id, bytes));
+                }
+                ReactorEvent::PublishRawOutput { .. } => panic!("resumed inside a dropped tail"),
+                _ => {}
+            }
+        }
+        assert_eq!(losses.len(), 2);
+        assert!(losses.contains(&(first, stream, att(1), 10)));
+        assert!(losses.contains(&(second, stream, att(3), 3)));
+    }
+
     #[test]
     fn shard_image_sources_cover_file_query_refusals_ordering_and_cancel() {
         // 1. `should_forward_probe_reply` truth table.
@@ -529,7 +710,7 @@ mod image_source_shard_tests {
         while let Ok(ev) = rrx.try_recv() {
             assert!(
                 !matches!(ev, ReactorEvent::PublishRawOutput { .. }),
-                "must not publish raw output when raw_output_subs is empty"
+                "must not publish raw output when no raw subscribers are active"
             );
         }
 
@@ -743,13 +924,14 @@ mod image_source_shard_tests {
         let (fg_tx, fg_rx) = mpsc::sync_channel::<FgVerifyReq>(1);
         runner.fg_tx = Some(fg_tx);
         // Dispatch slot-a immediately via OSC 7501 -> enters fg_tx (capacity 1, now FULL!).
-        runner.ingest_pty_bytes(sid, b"\x1b]7501;id=slot-a:state=working:app=app-a\x07");
+        ingest_over_turns(&mut runner, sid, b"\x1b]7501;id=slot-a:state=working:app=app-a\x07");
         assert!(runner.fg_inflight.contains(&sid));
 
         // While sid is in flight, emit root "" + "slot-b" (updated twice) + "slot-c" + an ephemeral
         // "slot-gone" that is immediately cleared: NONE of the live slots overwrite each other, and
         // "slot-gone" must NOT be dispatched!
-        runner.ingest_pty_bytes(
+        ingest_over_turns(
+            &mut runner,
             sid,
             b"\x1b]7501;state=working:app=claude\x07\
               \x1b]7501;id=slot-b:state=working:app=old\x07\
@@ -762,7 +944,7 @@ mod image_source_shard_tests {
         // Second session while fg_tx is FULL must stay in fg_pending (NEVER degrade to Confirmed::Unknown)!
         let sid2 = SessionId::new(11).unwrap();
         insert_image_session(&mut runner, sid2, false);
-        runner.ingest_pty_bytes(sid2, b"\x1b]7501;state=working:app=codex\x07");
+        ingest_over_turns(&mut runner, sid2, b"\x1b]7501;state=working:app=codex\x07");
         assert!(runner.fg_pending.contains(&sid2), "Full fg_tx must retain pending session instead of faking Unknown");
         assert!(runner.mailbox.lock().unwrap().is_empty(), "Full fg_tx must NOT queue fallback Unknown");
 
@@ -825,7 +1007,7 @@ mod image_source_shard_tests {
 
         // Disconnected / absent fg_tx resolves via mailbox fallback (from_worker: false) so waits never deadlock!
         drop(fg_rx2);
-        runner.ingest_pty_bytes(sid, b"\x1b]7501;state=working:app=sh\x07");
+        ingest_over_turns(&mut runner, sid, b"\x1b]7501;state=working:app=sh\x07");
         let fb = runner.mailbox.lock().unwrap().pop_front().expect("disconnected fg_tx queues fallback").0;
         assert!(matches!(
             fb,
@@ -892,21 +1074,14 @@ mod image_source_shard_tests {
         // 3. PublishRawOutput in-flight backpressure pauses PTY at high-water and resumes via PtyInflightDrained / Tier 2 (`H6`):
         while rrx.try_recv().is_ok() {}
         // Small chunk below high-water must NOT pause PTY!
-        runner.ingest_pty_bytes(sid, b"small");
+        ingest_over_turns(&mut runner, sid, b"small");
         assert!(!runner.sessions[&sid].paused_by_pty_inflight, "small chunk must not pause PTY");
         // Dropping each event releases any in-flight credit it carries.
         while rrx.try_recv().is_ok() {}
-        // High-water chunk during termination must NOT pause PTY (prevents ttydrain deadlock)!
-        runner.sessions.get_mut(&sid).unwrap().ending = Some(Ending::new(End::HangUp, Instant::now()));
-        let big_chunk = vec![b'X'; protocol::PTY_INFLIGHT_SESSION_HIGH_WATER];
-        ingest_over_turns(&mut runner, sid, &big_chunk);
-        assert!(!runner.sessions[&sid].paused_by_pty_inflight, "terminating session must not pause PTY");
-        // Dropping each event releases any in-flight credit it carries.
-        while rrx.try_recv().is_ok() {}
-        runner.sessions.get_mut(&sid).unwrap().ending = None;
 
         // Live session hitting high-water pauses PTY, stays paused under PtyInflightDrained & Tier 2 while still >= high-water,
         // and resumes once counters drop below cap!
+        let big_chunk = vec![b'X'; protocol::PTY_INFLIGHT_SESSION_HIGH_WATER];
         ingest_over_turns(&mut runner, sid, &big_chunk);
         assert!(runner.sessions[&sid].paused_by_pty_inflight, "must pause PTY at raw high-water");
         assert!(runner.sessions[&sid].is_pty_paused());
@@ -932,6 +1107,21 @@ mod image_source_shard_tests {
         runner.sessions.get_mut(&sid).unwrap().paused_by_pty_inflight = true;
         runner.run_tier2(TimestampMs::from_millis(10));
         assert!(!runner.sessions[&sid].paused_by_pty_inflight, "Tier 2 must unpause drained raw inflight");
+
+        // Ending is irreversible. A high-water chunk now must NOT pause the PTY
+        // (prevents ttydrain deadlock), and the shed suffix lasts through teardown.
+        runner.end_session(sid, End::HangUp);
+        ingest_over_turns(&mut runner, sid, &big_chunk);
+        assert!(!runner.sessions[&sid].paused_by_pty_inflight, "terminating session must not pause PTY");
+        assert_ne!(runner.sessions[&sid].raw.shed, 0);
+
+        // Once all affected attachments leave, a fresh subscriber can receive an
+        // uninterrupted tail if the pressure has cleared.
+        while rrx.try_recv().is_ok() {}
+        runner.detach(sid, conn, st, a2);
+        attach_raw(&mut runner, sid, conn, StreamAttachmentId::new(3).unwrap(), 0);
+        ingest_over_turns(&mut runner, sid, b"tail");
+        assert!(rrx.try_iter().any(|e| matches!(e, ReactorEvent::PublishRawOutput { bytes, .. } if bytes == b"tail")));
     }
 
     #[test]
@@ -2434,13 +2624,13 @@ mod image_source_shard_tests {
         let sess = &runner.sessions[&sid];
         assert_eq!(sess.machine.attachment_of((conn, stream_id)), Some(attachment_id));
         assert!(sess.view_slot_free.contains(&attachment_id));
-        assert!(sess.raw_output_subs.contains(&attachment_id));
+        assert!(sess.raw.active.contains_key(&attachment_id));
 
         runner.handle_cmd(ShardCmd::Detach { session_id: sid, conn, stream_id, attachment_id }, None);
         let sess = &runner.sessions[&sid];
         assert_eq!(sess.machine.attachment_of((conn, stream_id)), None);
         assert!(!sess.view_slot_free.contains(&attachment_id));
-        assert!(!sess.raw_output_subs.contains(&attachment_id));
+        assert!(!sess.raw.active.contains_key(&attachment_id));
     }
 
     /// Audit M1: a `Detach` (priority lane) that overtakes its own still-queued `Attach` (client
@@ -3254,7 +3444,7 @@ mod image_source_shard_tests {
             insert_image_session(&mut runner, sid, true);
             let rec = tempfile::tempdir().unwrap();
             record_session(&mut runner, sid, rec.path(), WalConfig::default());
-            runner.sessions.get_mut(&sid).unwrap().raw_output_subs.insert(StreamAttachmentId::new(1).unwrap());
+            attach_raw(&mut runner, sid, ConnId::new(1).unwrap(), StreamAttachmentId::new(1).unwrap(), 0);
             let input = format!("\x1b_Ga=T,f=32,s=2,v=2,i=7,t=f;{b64}{suffix}");
             ingest_over_turns(&mut runner, sid, input.as_bytes());
             assert!(runner.sessions[&sid].pending_image.is_some());
@@ -4547,7 +4737,7 @@ mod image_source_shard_tests {
             pty_inflight: Arc::new(AtomicUsize::new(0)),
             ending: None,
             view_slot_free: HashSet::new(),
-            raw_output_subs: HashSet::new(),
+            raw: Default::default(),
             image_scanner: None,
             image_worker: None,
             image_ticket: 0,
@@ -5291,7 +5481,7 @@ mod image_source_shard_tests {
         );
         assert!(runner.sessions[&sid].machine.attachment_of((conn, stream_id)).is_none());
         assert!(runner.sessions[&sid].view_slot_free.is_empty());
-        assert!(runner.sessions[&sid].raw_output_subs.is_empty());
+        assert!(runner.sessions[&sid].raw.active.is_empty());
 
         let mut saw_attached = false;
         while let Ok(ev) = rrx.try_recv() {

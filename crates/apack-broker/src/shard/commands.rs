@@ -253,7 +253,7 @@ impl ShardRunner {
             pty_inflight: Arc::new(AtomicUsize::new(0)),
             ending: None,
             view_slot_free: HashSet::new(),
-            raw_output_subs: HashSet::new(),
+            raw: Default::default(),
             image_scanner,
             image_worker,
             image_ticket: 0,
@@ -422,7 +422,7 @@ impl ShardRunner {
                 pty_inflight: Arc::new(AtomicUsize::new(0)),
                 ending: None,
                 view_slot_free: HashSet::new(),
-                raw_output_subs: HashSet::new(),
+                raw: Default::default(),
                 image_scanner: None,
                 image_worker: None,
                 image_ticket: 0,
@@ -651,7 +651,7 @@ impl ShardRunner {
                     sess.view_slot_free.insert(attachment_id);
                 }
                 if flags.contains(SubFlags::RAW_OUTPUT) {
-                    sess.raw_output_subs.insert(attachment_id);
+                    sess.raw.active.insert(attachment_id, ((conn, stream_id), sess.raw.shed));
                 }
             }
             let meta = sess.machine.vt().meta();

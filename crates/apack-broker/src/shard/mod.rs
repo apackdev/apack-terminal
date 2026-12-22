@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use apack_core::flow::OutboundPriority;
 use apack_core::lease::ConnId;
-use apack_core::session::{SessionMachine, StreamAttachmentId};
+use apack_core::session::{SessionMachine, StreamAttachmentId, StreamKey};
 use apack_core::status::confirm_foreground_app;
 use apack_core::time::TimestampMs;
 use apack_os::image_sources::{Scanner as ImageScanner, Worker as ImageWorker};
@@ -249,6 +249,16 @@ pub(crate) struct ExitDrainState {
     pub(crate) deadline: Instant,
 }
 
+/// Raw chunks fan out to every active attachment at once. Once an exiting session has to
+/// shed a chunk, count the remaining tail in constant space rather than sending notices
+/// per chunk or splicing later output onto a possibly incomplete UTF-8 sequence.
+#[derive(Default)]
+struct RawSubscribers {
+    /// The offset at attach excludes bytes shed before the subscription began.
+    active: HashMap<StreamAttachmentId, (StreamKey, u64)>,
+    shed: u64,
+}
+
 pub(crate) struct LiveSession {
     pub(crate) machine: SessionMachine<GhosttyEngine>,
     pub(crate) pty: Option<LivePty>,
@@ -287,8 +297,7 @@ pub(crate) struct LiveSession {
     pub(crate) ending: Option<Ending>,
     /// View attachments currently ready to accept the next `FrameUpdate` (1-slot lossless handshake).
     view_slot_free: HashSet<StreamAttachmentId>,
-    /// Active `SUB_RAW_OUTPUT` subscriber attachments (avoids sending `PublishRawOutput` when empty).
-    raw_output_subs: HashSet<StreamAttachmentId>,
+    raw: RawSubscribers,
     /// Streaming Kitty graphics APC scanner when `SpawnSpec::image_files` is enabled.
     image_scanner: Option<ImageScanner>,
     /// Per-session off-shard single-flight worker with quiet timeout & stuck-mount circuit breaker.
@@ -939,7 +948,7 @@ impl ShardRunner {
         let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
         for id in ids {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.force_drop_session(id)));
-            self.sessions.remove(&id);
+            self.remove_session_and_report_raw_loss(id);
             self.emit(ReactorEvent::SessionEnded { session: id });
         }
         // Again, now the sessions are gone: ending one stores the session count.
@@ -1017,7 +1026,10 @@ impl ShardRunner {
         let mut effects = Vec::new();
         if let Some(sess) = self.sessions.get_mut(&session_id) {
             sess.view_slot_free.remove(&attachment_id);
-            sess.raw_output_subs.remove(&attachment_id);
+            sess.raw.active.remove(&attachment_id);
+            if sess.raw.active.is_empty() {
+                sess.raw.shed = 0;
+            }
             if sess.machine.attachment_of(key) == Some(attachment_id) {
                 sess.machine.detach_stream(key, &mut effects);
                 self.apply_effects(session_id, effects);
