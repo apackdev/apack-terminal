@@ -509,7 +509,7 @@ export class TerminalView {
     if (live()) this.fetchCommands()
     if (live() && this.frame) this.renderer.syncFrameImages(this.frame)
     if (live()) this.renderer.wantPicturesInView()
-    if (!this.emitIfCurrent(gen, () => this.search.resume(this.ended))) return
+    if (live() && !this.emitIfCurrent(gen, () => this.search.resume(false))) return
     if (!this.emitIfCurrent(gen, () => this.followingMayHaveChanged())) return
     this.blink.resetCursor()
     this.schedule()
@@ -552,15 +552,15 @@ export class TerminalView {
         this.schedule()
         break
       case 'exited':
-        if (!this.ended) {
-          this.ended = true
-          this.options.onEnded?.(event.signal ?? (event.exitCode !== null ? `exited (${event.exitCode})` : undefined))
-        }
-        break
       case 'streamClosed':
         if (!this.ended) {
           this.ended = true
-          this.options.onEnded?.(event.reason)
+          // Make the final count available to onEnded even if a renewal is
+          // still awaiting rejection or the last frame arrived during mount.
+          if (!this.emitIfCurrent(gen, () => this.search.resume(true))) return
+          this.options.onEnded?.(event.kind === 'streamClosed'
+            ? event.reason
+            : event.signal ?? (event.exitCode !== null ? `exited (${event.exitCode})` : undefined))
         }
         break
       default:
@@ -588,6 +588,7 @@ export class TerminalView {
     const gen = this.listenGen
     // Phase 1: Pure internal state commit (zero synchronous host callbacks).
     const moved = frame.epoch !== this.store.epoch
+    const firstFrame = this.store.epoch < 0
     const after = moved ? this.viewport.acrossReset() : undefined
     const near = moved || this.viewport.following ? frame.firstActiveLine : this.viewport.top
     const { reset, changed } = this.store.apply(frame, near)
@@ -606,13 +607,14 @@ export class TerminalView {
       this.recolour()
     }
     let selectionCleared = false
+    let notifyCommands = false
     let searchCleared = false
     if (reset) {
       this.commandsSeq += 1
       this.renderer.resetForEpoch()
       this.pointer.resetHover(false)
       selectionCleared = this.selection.resetSilent()
-      this.commandFolds.clearCommandsSilent()
+      notifyCommands = this.commandFolds.resetForFrameSilent(firstFrame, frame.epoch, this.source.initialCommandEpoch)
       searchCleared = this.search.resetForEpochSilent()
     } else {
       for (const line of changed) this.renderer.deleteDrawing(line)
@@ -627,7 +629,7 @@ export class TerminalView {
           this.options.onSelectionChange?.(false)
         })) return
       }
-      if (!this.emitIfCurrent(gen, () => this.options.onCommands?.(this.commandFolds.commands))) return
+      if (notifyCommands && !this.emitIfCurrent(gen, () => this.options.onCommands?.(this.commandFolds.commands))) return
       if (searchCleared && !this.emitIfCurrent(gen, () => this.options.onFound?.(this.search.found))) return
       if (!this.ended) this.fetchCommands()
       if (!this.isCurrent(gen)) return

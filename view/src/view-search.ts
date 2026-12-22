@@ -30,6 +30,7 @@ export class SearchController {
   private pausedAt = -1
   private deferred: { pending?: boolean; cleared?: boolean } | null = {}
   private lastReply: SearchSnapshot | null = null
+  private renewAfterReply = false
   private matchVersion = 0
   /** Wire-ordered reply snapshot delivered via `onSearchMatches(..., true)` during `'syncing'`. */
   private syncReplySnapshot: SearchSnapshot | null = null
@@ -49,6 +50,9 @@ export class SearchController {
   }
 
   find(needle: string, options: { matchCase?: boolean } = {}): Promise<number> {
+    // Even an explicit repeat starts a new search. Only an automatic renewal
+    // may recover the previous watch if the session ends before the reply.
+    this.lastReply = null
     return this.install(needle, options.matchCase ?? false, true)
   }
 
@@ -67,11 +71,13 @@ export class SearchController {
       this.host.onFound(this.found)
       if (this.host.isDisposed() || this.deferred || asked !== this.finding) return
     }
-    if (!ended) this.resync()
-    else if (this.lastReply) {
-      const final = this.host.source.finalSearchFor?.(this.lastReply)
-      if (final || deferred?.pending) this.finishReply(final ?? this.lastReply)
-    }
+    if (!ended) return this.resync()
+    const final = this.lastReply && this.host.source.finalSearchFor?.(this.lastReply)
+    if (final) this.finishReply(final)
+    else if (deferred?.pending && this.lastReply) this.finishReply(this.lastReply)
+    // An unanswered replacement or a refused renewal has no final result.
+    // Clear the previous count before onEnded, ahead of the promise rejection.
+    else if (this.state === 'syncing' && this.host.source.finalSearchFor) this.replace([], false)
   }
 
   /**
@@ -82,6 +88,12 @@ export class SearchController {
   resync(): void {
     // A remount can replay buffered frames before the terminal event. Let resume() decide once.
     if (this.deferred || this.state === 'idle' || this.needle === '' || this.host.isDisposed()) return
+    if (this.state === 'syncing') {
+      // Coalesce renewals until the pending reply has installed its identity.
+      // Superseding it could discard the last watch the broker ever answers.
+      this.renewAfterReply = true
+      return
+    }
     void this.install(this.needle, this.matchCase, false)
   }
 
@@ -93,9 +105,7 @@ export class SearchController {
   private async install(needle: string, matchCase: boolean, reveal: boolean): Promise<number> {
     if (this.host.isDisposed()) return 0
     const asked = (this.finding += 1)
-    // A new query supersedes the paused reply, but a buffered frame may
-    // still change the epoch and a cleared count may still need reporting.
-    this.lastReply = null
+    this.renewAfterReply = false
     if (this.deferred) this.deferred.pending = false
     if (needle === '') {
       this.needle = ''
@@ -115,7 +125,10 @@ export class SearchController {
     this.syncReplySnapshot = null
     this.inFlightNonEmpty += 1
     try {
-      const snapshot = await this.host.source.setSearch(needle, this.matchCase)
+      const snapshot = await this.host.source.setSearch(needle, this.matchCase, (reply) => {
+        // Remember the identity only. The sink or promise still owns visible delivery.
+        if (asked === this.finding && !this.host.isDisposed()) this.lastReply = reply
+      })
       if (this.host.isDisposed() || asked !== this.finding) return this.matches.length
       const alreadyCommitted = this.syncReplySnapshot === snapshot
       this.syncReplySnapshot = null
@@ -123,6 +136,11 @@ export class SearchController {
       this.state = 'active'
       this.lastReply = snapshot
       const final = this.host.source.finalSearchFor?.(snapshot)
+      if (this.renewAfterReply) {
+        if (final) return this.finishReply(final)
+        this.resync()
+        return this.matches.length
+      }
       const count = this.finishReply(final ?? snapshot, alreadyCommitted && !final)
       // A fallback reply can synchronously unmount the view or start another search via onFound.
       if (reveal && !this.deferred && count > 0 && !this.host.isDisposed() && asked === this.finding && asked !== this.pausedAt) {
@@ -131,6 +149,11 @@ export class SearchController {
       return count
     } catch {
       if (!this.host.isDisposed() && asked === this.finding) {
+        const final = !reveal && this.lastReply && this.host.source.finalSearchFor?.(this.lastReply)
+        if (final) {
+          this.state = 'active'
+          return this.finishReply(final)
+        }
         this.needle = ''
         this.state = 'idle'
         // Emit wire teardown BEFORE `this.clear()` invokes `host.onFound()` (wire-before-callback law).
@@ -138,7 +161,7 @@ export class SearchController {
           this.brokerWatchActive = false
           void this.host.source.setSearch('', false).catch(() => {})
         }
-        this.clear()
+        if (this.hasMatches || this.moreMatches) this.clear()
       }
       return 0
     } finally {
@@ -158,7 +181,7 @@ export class SearchController {
     }
     if (!matchesEpoch) {
       // The old matches belong to the previous needle. A live epoch change renews the watch.
-      this.clear()
+      this.replace([], false)
       return 0
     }
     this.commitSnapshot(snapshot)
@@ -198,7 +221,11 @@ export class SearchController {
   applySnapshot(snapshot: SearchSnapshot, isReply = false): void {
     if (this.state === 'syncing') {
       if (!isReply && this.syncReplySnapshot === null) return
-      if (isReply) this.syncReplySnapshot = snapshot
+      if (isReply) {
+        // A frame in the same read can start a renewal before the promise settles.
+        this.lastReply = snapshot
+        this.syncReplySnapshot = snapshot
+      }
     }
     this.commitSnapshot(snapshot)
   }

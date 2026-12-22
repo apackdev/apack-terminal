@@ -25,6 +25,8 @@ import {
 class SyncPipe {
   readonly sent: Array<{ readonly streamId: number; readonly reqId: number; readonly msg: ClientMsg }> = []
   closed = false
+  writes = 0
+  closeCalls = 0
   statuses: readonly StatusRecord[] = []
   afterAttach: readonly BrokerMsg[] = []
   hook?: (streamId: number, reqId: number, msg: ClientMsg) => void
@@ -35,6 +37,7 @@ class SyncPipe {
 
   readonly stream: ByteStream = {
     write: (bytes) => {
+      this.writes++
       if (this.closed) return
       for (const f of this.decoder.push(bytes)) {
         if (f.kind === 'fin') continue
@@ -67,6 +70,7 @@ class SyncPipe {
       return () => this.closeHandlers.delete(cb)
     },
     close: () => {
+      this.closeCalls++
       if (this.closed) return
       this.closed = true
       for (const cb of [...this.closeHandlers]) cb()
@@ -113,6 +117,29 @@ function cat(...parts: Uint8Array[]): Uint8Array {
 const noSearch = { onSearchMatches: () => {}, onSearchDelta: () => {} }
 
 describe('TerminalClient attachment', () => {
+  it('reports only the installed reply while detached and isolates observer errors', async () => {
+    const pipe = new SyncPipe()
+    const errors: unknown[] = []
+    const client = await TerminalClient.connect(pipe.stream, { onCallbackError: (error) => errors.push(error) })
+    const source = await client.attachSession(1)
+    const seen: unknown[] = []
+    const failure = new Error('observer')
+    const observe = (reply: unknown) => { seen.push(reply); throw failure }
+    const first = source.setSearch('first', false, observe)
+    const last = source.setSearch('last', false, observe)
+    for (const { reqId, msg } of pipe.sent) {
+      if (msg.kind === 'setSearch') pipe.push(source.streamId, reqId, {
+        kind: 'searchMatches', epoch: 1, matches: [], truncated: false,
+      })
+    }
+    expect(seen).toHaveLength(1)
+    expect(errors).toEqual([failure])
+    expect(seen[0]).toBe(await last)
+    expect(seen[0]).not.toBe(await first)
+    expect(client.isClosed).toBe(false)
+    client.close()
+  })
+
   it('requires a raw consumer and positive credit before sending Attach', async () => {
     const pipe = new SyncPipe()
     const client = await TerminalClient.connect(pipe.stream)
@@ -377,6 +404,135 @@ describe('TerminalClient attachment', () => {
 })
 
 describe('TerminalClient dispatch on a synchronous transport', () => {
+  it.each(['EOF', 'EPIPE', 'EOF then EPIPE'])('drains decoded frames and replies when output credit hits %s', async (failure) => {
+    const pipe = new SyncPipe()
+    const client = await TerminalClient.connect(pipe.stream)
+    const seen: string[] = []
+    const other = await client.attachSession(2)
+    let lateRequest: Promise<unknown> | undefined
+    const source = await client.attachSession(1, {
+      flags: SubFlags.RAW_OUTPUT | SubFlags.EVENTS,
+      onRawOutput(e) {
+        if (e.kind !== 'output') return
+        seen.push(e.text)
+        if (e.text === 'b') {
+          // No new requests or input may enter the queue while it drains.
+          lateRequest = client.listSessions().catch((error: unknown) => error)
+          pipe.push(other.streamId, PUSH_REQ_ID, { kind: 'bell' })
+        }
+      },
+    })
+    source.subscribe({ ...noSearch, onFrame() {}, onEvent: (e) => seen.push(e.kind) })
+    other.subscribe({
+      ...noSearch,
+      onFrame: () => seen.push('frame'),
+      onCommandsSnapshot: () => seen.push('reply'),
+      onEvent: (e) => seen.push('other-' + e.kind),
+    })
+    const unanswered = client.listSessions().catch((error: unknown) => error)
+    const commands = other.commands().catch((error: unknown) => error)
+    const req = pipe.sent.at(-1)!.reqId
+    const writes = pipe.writes
+    pipe.hook = (_id, _req, msg) => {
+      if (msg.kind !== 'outputCredit') return
+      // A separate read that arrived before the write failed must follow the current one.
+      pipe.push(other.streamId, PUSH_REQ_ID, { kind: 'title', title: 'last' })
+      if (failure !== 'EPIPE') pipe.stream.close()
+      if (failure !== 'EOF') throw new Error('EPIPE')
+    }
+    const push = (msg: BrokerMsg) => encodeBrokerFrame(source.streamId, PUSH_REQ_ID, msg)
+    pipe.raw(cat(
+      push({ kind: 'output', text: 'a' }),
+      push({ kind: 'output', text: 'b' }),
+      encodeBrokerFrame(other.streamId, req, { kind: 'commandsReply', commands: [] }),
+      push({ kind: 'exited', exitCode: 0, signal: null, survivors: [] }),
+      frameBytes(other.streamId, 1),
+      push({ kind: 'output', text: 'tail' }),
+      push({ kind: 'streamClosed', reason: 'ended' }),
+    ))
+    expect(seen).toEqual(['a', 'b', 'reply', 'exited', 'frame', 'tail', 'streamClosed', 'other-title', 'other-streamClosed'])
+    expect(await commands).toEqual([])
+    expect(await unanswered).toBeInstanceOf(DisconnectedError)
+    expect(await lateRequest).toBeInstanceOf(DisconnectedError)
+    expect(client.isClosed).toBe(true)
+    client.close()
+    expect(pipe.writes).toBe(writes + 1)
+    expect(pipe.closeCalls).toBe(1)
+  })
+
+  it('drains output preceding a coalesced FIN without writing new credit or RPCs', async () => {
+    const pipe = new SyncPipe()
+    const client = await TerminalClient.connect(pipe.stream)
+    const seen: string[] = []
+    let request: Promise<unknown> | undefined
+    const source = await client.attachSession(1, {
+      flags: SubFlags.RAW_OUTPUT,
+      onRawOutput(e) {
+        if (e.kind !== 'output') return
+        seen.push(e.text)
+        if (e.text === 'a') request = client.listSessions().catch((error: unknown) => error)
+      },
+    })
+    source.subscribe({ ...noSearch, onFrame() {}, onEvent: (e) => seen.push(e.kind) })
+    const writes = pipe.writes
+    pipe.raw(cat(
+      encodeBrokerFrame(source.streamId, PUSH_REQ_ID, { kind: 'output', text: 'a' }),
+      encodeBrokerFrame(source.streamId, PUSH_REQ_ID, { kind: 'output', text: 'b' }),
+      FIN_FRAME,
+    ))
+    expect(seen).toEqual(['a', 'b', 'streamClosed'])
+    expect(await request).toBeInstanceOf(DisconnectedError)
+    client.close()
+    expect(pipe.writes).toBe(writes)
+    expect(pipe.closeCalls).toBe(1)
+  })
+
+  it('lets an explicit close cancel the remaining decoded frames immediately', async () => {
+    const pipe = new SyncPipe()
+    const client = await TerminalClient.connect(pipe.stream)
+    const seen: string[] = []
+    const source = await client.attachSession(1, {
+      flags: SubFlags.RAW_OUTPUT,
+      onRawOutput(e) {
+        if (e.kind !== 'output') return
+        seen.push(e.text)
+        if (e.text === 'b') client.close()
+      },
+    })
+    source.subscribe({ ...noSearch, onFrame() {}, onEvent: (e) => seen.push(e.kind) })
+    pipe.hook = (_id, _req, msg) => { if (msg.kind === 'outputCredit') pipe.stream.close() }
+    const writes = pipe.writes
+    pipe.raw(cat(...['a', 'b', 'c'].map((text) => encodeBrokerFrame(source.streamId, PUSH_REQ_ID, { kind: 'output', text }))))
+    expect(seen).toEqual(['a', 'b', 'streamClosed'])
+    expect(pipe.writes).toBe(writes + 1)
+    expect(pipe.closeCalls).toBe(1)
+  })
+
+  it('honors a reentrant RPC reply received before its write threw', async () => {
+    const pipe = new SyncPipe()
+    const client = await TerminalClient.connect(pipe.stream)
+    const source = await client.attachSession(1)
+    const seen: string[] = []
+    let answer: Promise<unknown> | undefined
+    pipe.hook = (id, req, msg) => {
+      if (msg.kind !== 'commands') return
+      pipe.push(id, req, { kind: 'commandsReply', commands: [] })
+      throw new Error('EPIPE')
+    }
+    source.subscribe({
+      ...noSearch, onFrame() {},
+      onEvent(e) {
+        seen.push(e.kind)
+        if (e.kind === 'bell') answer = source.commands().catch((error: unknown) => error)
+      },
+      onCommandsSnapshot: () => seen.push('reply'),
+    })
+    pipe.push(source.streamId, PUSH_REQ_ID, { kind: 'bell' })
+    expect(await answer).toEqual([])
+    expect(seen).toEqual(['bell', 'reply', 'streamClosed'])
+    expect(pipe.closeCalls).toBe(1)
+  })
+
   it('delivers every frame of a broker that answers each FrameAck with the next frame, without recursing', async () => {
     const pipe = new SyncPipe()
     const errors: unknown[] = []

@@ -124,13 +124,21 @@ export class CommandFoldController {
     return drawing
   }
 
-  clearCommandsSilent(): void {
-    this.commandList = []
+  /** Resets indexes before callbacks. Returns whether to publish a changed command list. */
+  resetForFrameSilent(firstFrame: boolean, epoch: number, initialCommandEpoch?: number): boolean {
+    this.cancelCommandsFetch()
+    if (firstFrame && this.commandList.length > 0) {
+      // A command may be all we receive before exit. Keep its history, but
+      // never point a prompt at a line on a different screen.
+      if (initialCommandEpoch === undefined || initialCommandEpoch === epoch) return false
+      if (!this.commandList.some((c) => c.promptLine !== null || c.outputLine !== null || c.endLine !== null)) return false
+      this.commandList = this.commandList.map((c) => ({ ...c, promptLine: null, outputLine: null, endLine: null }))
+    } else {
+      this.commandList = []
+    }
     this.commandStarts = []
     this.commandPrompts = []
-    this.pendingLive = []
-    this.fetchingCommands = false
-    this.syncReplyCommands = null
+    return true
   }
 
   beginCommandsFetch(): void {

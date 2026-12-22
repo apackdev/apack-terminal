@@ -72,6 +72,11 @@ npm run build        # dist/, which is what a consumer bundles
 
 ## Key Properties
 
+- **Ordered shutdown.** The client drains already decoded messages after transport loss. An explicit
+  `client.close()` cancels immediately. A view can read the final search count in `onEnded` even if
+  an automatic renewal was interrupted. A late first mount retains buffered command records and
+  clears line numbers that belong to an earlier screen. See [view delivery](../docs/architecture/views.md).
+
 - **Dual painter pipeline (`WebGL2AtlasPainter` + `CanvasPainter`).** `TerminalView` defaults to
   `CanvasPainter`; pass `painter: (f) => createPainter(f)` to prefer `WebGL2AtlasPainter` (`preferWebGL !== false`),
   which renders runs through a premultiplied RGBA8 shelf-packed glyph atlas, single-pass shader-driven

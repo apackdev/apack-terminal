@@ -133,6 +133,8 @@ interface PendingRpc {
   readonly reject: (err: Error) => void
   /** Runs when the reply is dispatched, in wire order with every other frame, before the promise settles. */
   readonly onReply?: (msg: BrokerMsg) => void
+  /** A synchronous transport may return a reply and then throw before dispatch gets to it. */
+  writeFailure?: { readonly error: Error; readonly notify?: () => void }
 }
 
 interface AttachedStream {
@@ -141,9 +143,9 @@ interface AttachedStream {
   onClosed(reason: string, drain: boolean): void
 }
 
-/** One broker frame waiting in a client's dispatch queue: decoded, or framed but undecodable. */
+/** Broker frames and the end of the transport in receive order. */
 type InboxItem =
-  | { readonly kind: 'fin' }
+  | { readonly kind: 'closed'; readonly reason: string }
   | { readonly kind: 'msg'; readonly streamId: number; readonly reqId: number; readonly msg: BrokerMsg; readonly payloadBytes: number }
   | { readonly kind: 'undecodable'; readonly streamId: number; readonly reqId: number; readonly error: Error }
 
@@ -188,6 +190,7 @@ export class TerminalClient {
   private nextReqId = 1
   private nextStreamId = 1
   private closed = false
+  private transportEnded = false
   /**
    * Decoded frames in wire order, dispatched one at a time. A chunk that arrives while a frame is being
    * dispatched (a synchronous transport answering a write made from a callback) is appended here and
@@ -306,7 +309,7 @@ export class TerminalClient {
 
     const unsubClose = stream.onClose(() => {
       if (instance) {
-        instance.handleClosed('transport closed')
+        instance.endTransport('transport closed')
       } else {
         failEarly(new DisconnectedError('transport closed during handshake'))
       }
@@ -423,7 +426,7 @@ export class TerminalClient {
   }
 
   get isClosed(): boolean {
-    return this.closed
+    return this.closed || this.transportEnded
   }
 
   private allocReqId(): number {
@@ -445,24 +448,33 @@ export class TerminalClient {
   }
 
   private safeCloseStream(): void {
-    safeCloseTransport(this.stream)
+    if (!this.transportEnded) safeCloseTransport(this.stream)
+  }
+
+  // Returning credit can synchronously signal EOF or fail during dispatch. Stop I/O
+  // now, but let frames already received settle their RPCs and streams in wire order.
+  private endTransport(reason: string, closeTransport = false): void {
+    if (this.isClosed) return
+    this.transportEnded = true
+    if (closeTransport) safeCloseTransport(this.stream)
+    this.inbox.push({ kind: 'closed', reason })
+    this.pump()
   }
 
   private writeEncoded(bytes: Uint8Array): boolean {
-    if (this.closed) return false
+    if (this.isClosed) return false
     try {
       this.stream.write(bytes)
       return true
     } catch (err) {
-      this.handleClosed(err instanceof Error ? err.message : String(err))
-      this.safeCloseStream()
+      this.endTransport(err instanceof Error ? err.message : String(err), true)
       return false
     }
   }
 
   /** Sends a fire-and-forget frame (`reqId = 0`). */
   sendPush(streamId: number, msg: ClientMsg): void {
-    if (this.closed) return
+    if (this.isClosed) return
     // Encode outside the transport try/catch so caller WireErrors surface loudly.
     const bytes = encodeClientFrame(streamId, PUSH_REQ_ID, msg)
     this.writeEncoded(bytes)
@@ -483,7 +495,7 @@ export class TerminalClient {
     onReply?: (msg: BrokerMsg) => void,
     hooks?: { readonly onRegister?: () => void; readonly onWriteError?: () => void },
   ): Promise<BrokerMsg> {
-    if (this.closed) return Promise.reject(new DisconnectedError())
+    if (this.isClosed) return Promise.reject(new DisconnectedError())
     let reqId: number
     let bytes: Uint8Array
     try {
@@ -493,32 +505,32 @@ export class TerminalClient {
       return Promise.reject(err instanceof Error ? err : new Error(String(err)))
     }
     return new Promise<BrokerMsg>((resolve, reject) => {
-      this.pending.set(reqId, { streamId, resolve, reject, onReply })
+      const entry: PendingRpc = { streamId, resolve, reject, onReply }
+      this.pending.set(reqId, entry)
       hooks?.onRegister?.()
       try {
         this.stream.write(bytes)
       } catch (err) {
-        if (this.pending.delete(reqId)) hooks?.onWriteError?.()
         const error = err instanceof Error ? err : new Error(String(err))
-        this.handleClosed(error.message)
-        this.safeCloseStream()
-        reject(error)
+        entry.writeFailure = { error, notify: hooks?.onWriteError }
+        this.endTransport(error.message, true)
       }
     })
   }
 
   private onBytes(chunk: Uint8Array): void {
-    if (this.closed) return
+    if (this.isClosed) return
     // Phase 1: wire framing & decode. A framing error is fatal protocol corruption: a chunk is framed whole
     // before any of it is queued, so a corrupt chunk closes the connection without delivering part of it.
     // A frame that is framed but whose payload does not decode is queued in its place, and fails only the
     // stream (or RPC) it belongs to when it is dispatched: the frames around it are still in step.
     const decoded: InboxItem[] = []
+    let fin = false
     try {
       const frames = this.decoder.push(chunk)
       for (const f of frames) {
         if (f.kind === 'fin') {
-          decoded.push({ kind: 'fin' })
+          fin = true
           break
         }
         const { streamId, reqId } = f.header
@@ -540,7 +552,9 @@ export class TerminalClient {
       return
     }
     for (const item of decoded) this.inbox.push(item)
-    this.pump()
+    // A FIN in this read forbids new writes, even from a callback on an earlier frame.
+    if (fin) this.endTransport('broker sent FIN', true)
+    else this.pump()
   }
 
   /**
@@ -562,8 +576,8 @@ export class TerminalClient {
           this.inbox.splice(0, this.inboxHead)
           this.inboxHead = 0
         }
-        if (item.kind === 'fin') {
-          this.handleClosed('broker sent FIN')
+        if (item.kind === 'closed') {
+          this.handleClosed(item.reason)
           break
         }
         try {
@@ -665,7 +679,7 @@ export class TerminalClient {
     if (st === undefined) return
     this.streams.delete(streamId)
     this.rejectPendingForStream(streamId, new DisconnectedError(reason))
-    if (!this.closed) {
+    if (!this.isClosed) {
       void this.request(CONTROL_STREAM_ID, { kind: 'detach', streamId }).catch(() => {})
     }
     st.onMessage({ kind: 'streamClosed', reason }, 0)
@@ -701,7 +715,14 @@ export class TerminalClient {
       }
     }
     const err = new DisconnectedError(reason)
-    for (const entry of pending) entry.reject(err)
+    for (const entry of pending) {
+      entry.reject(entry.writeFailure?.error ?? err)
+      try {
+        entry.writeFailure?.notify?.()
+      } catch (callbackErr) {
+        this.onCallbackError(callbackErr)
+      }
+    }
     for (const st of streams) {
       try {
         st.onClosed(reason, drain)
@@ -714,14 +735,18 @@ export class TerminalClient {
   /** Cleanly ends the connection by writing the universal 4-byte `FIN_FRAME` before closing. */
   close(): void {
     if (this.closed) return
-    try {
-      this.stream.write(encodeFin())
-    } catch {
-      // Transport may already be closed
+    // Block synchronous input during FIN and skip I/O if already draining a remote close.
+    const sendFin = !this.transportEnded
+    this.transportEnded = true
+    if (sendFin) {
+      try {
+        this.stream.write(encodeFin())
+      } catch {
+        // Transport may already be closed
+      }
     }
-    // Explicit local cancellation stops delivery immediately. A remote close follows decoded events.
     this.handleClosed('client closed', false)
-    this.safeCloseStream()
+    if (sendFin) safeCloseTransport(this.stream)
   }
 
   // --- Control-plane RPCs (Stream 0) ---
@@ -844,7 +869,7 @@ export class TerminalClient {
         initialFrameCredit,
       })
       if (reply.kind !== 'attached') throw new WireError('InvalidTag', `expected attached, got ${reply.kind}`)
-      source.setInitialStatuses(reply.statuses)
+      source.setInitialStatuses(reply.statuses, reply.epoch)
       return source
     } catch (err) {
       this.streams.delete(streamId)
@@ -856,7 +881,7 @@ export class TerminalClient {
   detachStream(streamId: number): void {
     if (!this.streams.delete(streamId)) return
     this.rejectPendingForStream(streamId, new DisconnectedError('stream detached'))
-    if (!this.closed) {
+    if (!this.isClosed) {
       void this.request(CONTROL_STREAM_ID, { kind: 'detach', streamId }).catch(() => {})
     }
   }
@@ -946,6 +971,8 @@ export class BrokerSessionSource implements TerminalSource {
   // Attach and the first pushes can share a read. Hold side effects only until the first subscriber.
   // Frame sequence numbers keep them in order even when newer frames supersede buffered frames.
   private handoff: InitialHandoff | null = { events: [], payloadBytes: 0, closeAfterExit: null }
+  private _initialCommandEpoch?: number
+  private previousEpochThrough = -1
   private readonly liveQueue: QueuedDelivery[] = []
   private draining = false
   private lastSeq = 0
@@ -956,13 +983,19 @@ export class BrokerSessionSource implements TerminalSource {
   private everGrantedCredit: boolean
   private disposed = false
   /**
-   * `SetSearch` requests sent and not yet answered. While any is, search pushes belong to a watch being
-   * replaced and are dropped: subscribers see exactly the reply of the latest request and the pushes after it.
+   * Subscribers only see the latest `SetSearch` reply and the pushes after it. Earlier pushes
+   * can still update the final snapshot while the same watch is being renewed.
    */
   private searchesInFlight = 0
   // A closed stream cannot reinstall a watch. Keep one bounded result, never
   // a backlog of pushes or a reference to an unsubscribed view.
-  private watch: { reply: SearchSnapshot; latest: SearchSnapshot; clipped: boolean } | null = null
+  private watch: {
+    query: string
+    caseSensitive: boolean
+    reply: SearchSnapshot
+    latest: SearchSnapshot
+    clipped: boolean
+  } | null = null
   /**
    * `Commands` requests sent and not yet answered. Because the broker enqueues `CommandsReply` on
    * the same FIFO `Event` lane as `CommandStarted` / `CommandFinished`, delivering only the latest
@@ -997,9 +1030,14 @@ export class BrokerSessionSource implements TerminalSource {
     return this._initialStatuses
   }
 
+  get initialCommandEpoch(): number | undefined {
+    return this._initialCommandEpoch
+  }
+
   /** @internal Populated by `TerminalClient.attachSession` from the `Attached` reply. */
-  setInitialStatuses(statuses: readonly StatusRecord[]): void {
+  setInitialStatuses(statuses: readonly StatusRecord[], epoch?: number): void {
     this._initialStatuses = statuses
+    this._initialCommandEpoch = epoch
   }
 
   /** Smoothed frame inter-arrival / ack interval estimate in milliseconds. */
@@ -1095,7 +1133,21 @@ export class BrokerSessionSource implements TerminalSource {
     const frame = this.bufferedFrames[0]
     if (first && (!frame || first.afterSeq < frame.seq)) {
       events.shift()
-      return { kind: 'event', event: first.event }
+      const { event, afterSeq } = first
+      if (event.kind === 'commandStarted' || event.kind === 'commandFinished') {
+        // Events before the first frame belong to the attachment's epoch. A
+        // screen change invalidates line numbers, as in MarksTracker.on_epoch_change.
+        const changedSinceAttach =
+          afterSeq === 0 && frame && this.initialCommandEpoch !== undefined && frame.epoch !== this.initialCommandEpoch
+        if (changedSinceAttach || afterSeq <= this.previousEpochThrough) {
+          const record = { ...event.record, promptLine: null, outputLine: null, endLine: null }
+          return { kind: 'event', event: { ...event, record } }
+        }
+        // A discarded frame can already have established the newer screen for
+        // this command. The surviving full sync will be the view's first frame.
+        if (frame && afterSeq > 0) this._initialCommandEpoch = frame.epoch
+      }
+      return { kind: 'event', event }
     }
     if (frame) {
       this.bufferedFrames.shift()
@@ -1107,7 +1159,9 @@ export class BrokerSessionSource implements TerminalSource {
 
   private pushBufferedFrame(frame: FrameUpdate): void {
     const last = this.bufferedFrames.at(-1)
-    if (frame.fullSync || (last !== undefined && last.epoch !== frame.epoch)) {
+    const epochChanged = last !== undefined && last.epoch !== frame.epoch
+    if (epochChanged && this.handoff) this.previousEpochThrough = last.seq
+    if (frame.fullSync || epochChanged) {
       this.bufferedFrames.length = 0
       this.bufferedFrames.push(frame)
     } else if (this.bufferedFrames.length >= MAX_BUFFERED_FRAMES) {
@@ -1267,27 +1321,23 @@ export class BrokerSessionSource implements TerminalSource {
         break
       }
       case 'searchMatches':
-        if (this.searchesInFlight === 0) {
-          this.deliverSearch({
-            kind: 'searchMatches',
-            snapshot: { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated },
-            isReply: false,
-          })
-        }
+        this.deliverSearch({
+          kind: 'searchMatches',
+          snapshot: { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated },
+          isReply: false,
+        })
         break
       case 'searchDelta':
-        if (this.searchesInFlight === 0) {
-          this.deliverSearch({
-            kind: 'searchDelta',
-            patch: {
-              epoch: msg.epoch,
-              fromLine: msg.fromLine,
-              toLine: msg.toLine,
-              added: msg.added,
-              truncated: msg.truncated,
-            },
-          })
-        }
+        this.deliverSearch({
+          kind: 'searchDelta',
+          patch: {
+            epoch: msg.epoch,
+            fromLine: msg.fromLine,
+            toLine: msg.toLine,
+            added: msg.added,
+            truncated: msg.truncated,
+          },
+        })
         break
       case 'title':
       case 'bell':
@@ -1367,6 +1417,9 @@ export class BrokerSessionSource implements TerminalSource {
       }
       watch.latest = { epoch: patch.epoch, matches, truncated: patch.truncated || watch.clipped }
     }
+    // While renewing the same watch, keep its last pushes for a possible exit. Live
+    // subscribers still see only the latest reply and the pushes that follow it.
+    if (item.kind !== 'commandsSnapshot' && this.searchesInFlight > 0) return
     if (this.subs.size === 0 && !this.draining) return
     this.liveQueue.push(item)
     if (!this.draining) this.drainBuffered()
@@ -1592,9 +1645,9 @@ export class BrokerSessionSource implements TerminalSource {
    * Installs (or clears, with `''`) the stream's `SearchWatch`. The reply is also delivered to subscribers'
    * `onSearchMatches`, in wire order, before any push that follows it, and the promise resolves with that
    * same snapshot object. Pushes that arrive while a request is unanswered belong to the watch it replaces
-   * and are dropped, as is the reply to a request a later one has already superseded.
+   * and stay private, as does the reply to a request a later one has already superseded.
    */
-  async setSearch(query: string, caseSensitive: boolean): Promise<SearchSnapshot> {
+  async setSearch(query: string, caseSensitive: boolean, onInstalled?: (reply: SearchSnapshot) => void): Promise<SearchSnapshot> {
     this.ensureActive()
     let installed: SearchSnapshot | null = null
     let tracked = false
@@ -1609,15 +1662,29 @@ export class BrokerSessionSource implements TerminalSource {
         { kind: 'setSearch', query, caseSensitive },
         (msg) => {
           release()
-          if (msg.kind !== 'searchMatches') return
+          if (msg.kind !== 'searchMatches') {
+            // An explicit refusal invalidates the old result. A stream that ends
+            // without replying instead leaves its last successful watch intact.
+            if (this.searchesInFlight === 0) this.watch = null
+            return
+          }
           installed = { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated }
           if (this.searchesInFlight === 0) {
-            this.watch = query ? { reply: installed, latest: installed, clipped: false } : null
+            this.watch = query ? { query, caseSensitive, reply: installed, latest: installed, clipped: false } : null
             this.deliverSearch({ kind: 'searchMatches', snapshot: installed, isReply: true })
+            // A detached caller has no sink to observe this reply before the next frame.
+            try {
+              onInstalled?.(installed)
+            } catch (error) {
+              this.onCallbackError(error)
+            }
           }
         },
         {
           onRegister: () => {
+            if (this.watch && (this.watch.query !== query || this.watch.caseSensitive !== caseSensitive)) {
+              this.watch = null
+            }
             tracked = true
             this.searchesInFlight += 1
           },

@@ -162,6 +162,9 @@ export interface TerminalSource {
   /** Word-selection delimiters advertised by the broker in `HelloOk`. */
   readonly wordDelimiters: string
 
+  /** Screen epoch of command coordinates delivered before the view's first frame, if known. */
+  readonly initialCommandEpoch?: number | undefined
+
   /** Registers the view's frame/search/event sink and starts delivery. Returns an unsubscribe fn. */
   subscribe(
     sink: SourceSink,
@@ -203,8 +206,12 @@ export interface TerminalSource {
    * request and the pushes after it: pushes that arrive while a request is unanswered belong to the watch
    * it replaces. A source that cannot keep this order may leave the sink out, and the view applies the
    * reply when the promise resolves (losing any push between the two).
+   *
+   * Sources supporting finalSearchFor can report the installed reply identity synchronously
+   * through onInstalled even while no sink is attached. This lets a view recover the watch
+   * when remount and exit both precede the promise continuation.
    */
-  setSearch(query: string, caseSensitive: boolean): Promise<SearchSnapshot>
+  setSearch(query: string, caseSensitive: boolean, onInstalled?: (reply: SearchSnapshot) => void): Promise<SearchSnapshot>
 
   /** Last result of this exact watch after the stream ends, including pushes missed while detached. */
   finalSearchFor?(reply: SearchSnapshot): SearchSnapshot | undefined

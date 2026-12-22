@@ -33,6 +33,8 @@ async function viewOverBroker(
   answer: (streamId: number, reqId: number, query: string) => Uint8Array[],
   options: Partial<ViewOptions> = {},
   mount = true,
+  initialFrame = true,
+  holdCommands = false,
 ) {
   const decoder = new FrameDecoder()
   const handlers = new Set<(chunk: Uint8Array) => void>()
@@ -44,7 +46,7 @@ async function viewOverBroker(
     } else if (msg.kind === 'attach') {
       send(CONTROL_STREAM_ID, reqId, { kind: 'attached', session: msg.session, streamId: msg.streamId, epoch: 1, size: { cols: 20, rows: 4 }, firstActiveLine: 0, scrollbackLines: 0, foreground: null, statuses: [] })
     } else if (msg.kind === 'commands') {
-      send(streamId, reqId, { kind: 'commandsReply', commands: [] })
+      if (!holdCommands) send(streamId, reqId, { kind: 'commandsReply', commands: [] })
     } else if (msg.kind === 'images') {
       send(streamId, reqId, { kind: 'imagesReply', imagesGen: 0, placements: [] })
     } else if (msg.kind === 'key' || msg.kind === 'text' || msg.kind === 'paste') {
@@ -76,7 +78,7 @@ async function viewOverBroker(
   const host = document.createElement('div')
   document.body.appendChild(host)
   if (mount) view.mount(host)
-  send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: brokerFrame(1) })
+  if (initialFrame) send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: brokerFrame(1) })
   return { view, totals, host, source, send }
 }
 
@@ -628,6 +630,250 @@ describe('search: resync when pushes may have been missed', () => {
       [258, 0],
       [514, 0],
     ])
+  })
+})
+
+describe('the last screen before exit', () => {
+  const exit = { kind: 'exited', exitCode: 0, signal: null, survivors: [] } as const
+  const initial = { kind: 'searchMatches', epoch: 1, matches: [span(0, 0, 6)], truncated: false } as const
+  const record = {
+    id: 1, command: 'echo hi', cwd: null, promptLine: 0, outputLine: 1, startedMs: 1,
+    endLine: 1, finishedMs: 2, outcome: { kind: 'exited', code: 0 },
+  } as const
+
+  function answerFirstSearch() {
+    let replied = false
+    return (id: number, req: number) => {
+      if (replied) return []
+      replied = true
+      return [encodeBrokerFrame(id, req, initial)]
+    }
+  }
+
+  it.each(['mounted', 'hidden', 'remount', 'late', 'unsettled'])(
+    'keeps the final watch without revealing it when the epoch changes (%s)',
+    async (mode) => {
+      for (const frameFirst of [true, false]) {
+        let countAtExit: number | undefined
+        const { view, host, totals, source, send } = await viewOverBroker(answerFirstSearch(), {
+          onEnded: () => { countAtExit = view.found.total },
+        })
+        try {
+          if (mode === 'hidden') view.setVisible(false)
+          const pending = view.find('needle', { matchCase: true })
+          if (mode !== 'unsettled') await pending
+          if (mode === 'late' || mode === 'remount') view.unmount()
+          const screen = () => send(source.streamId, PUSH_REQ_ID, {
+            kind: 'frame',
+            frame: { ...brokerFrame(2), epoch: 2, firstActiveLine: 10, scrollbackLines: 10, rows: [row(10, 'live')] },
+          })
+          if (frameFirst) screen()
+          send(source.streamId, PUSH_REQ_ID, {
+            ...initial, epoch: 2, matches: [span(1, 0, 6), span(2, 0, 6)],
+          })
+          if (!frameFirst) screen()
+          if (mode === 'remount') view.mount(host)
+          // A renewal has no reply when the broker is already closing. Its watch still
+          // owns the last patch, which removes one of the matches in history.
+          send(source.streamId, PUSH_REQ_ID, {
+            kind: 'searchDelta', epoch: 2, fromLine: 2, toLine: 3, added: [], truncated: false,
+          })
+          send(source.streamId, PUSH_REQ_ID, exit)
+          if (mode === 'late') view.mount(host)
+          await pending
+          await settled()
+          expect(view.store.epoch).toBe(2)
+          expect(countAtExit).toBe(1)
+          expect(view.found.total).toBe(1)
+          expect(view.viewport.following).toBe(true)
+          view.unmount()
+          view.mount(host)
+          expect(totals).toEqual([1, 0, 1])
+        } finally {
+          view.dispose()
+        }
+      }
+    },
+  )
+
+  it('keeps the last accepted watch when another remount overlaps a pending renewal', async () => {
+    let countAtExit: number | undefined
+    const requests: number[] = []
+    const { view, host, totals, source, send } = await viewOverBroker((id, req) => {
+      requests.push(req)
+      return requests.length === 1 ? [encodeBrokerFrame(id, req, initial)] : []
+    }, { onEnded: () => { countAtExit = view.found.total } })
+    try {
+      await view.find('needle')
+      for (let i = 0; i < 2; i++) {
+        view.unmount()
+        view.mount(host)
+      }
+      send(source.streamId, requests[1]!, { ...initial, matches: [span(0, 0, 6), span(1, 0, 6)] })
+      send(source.streamId, PUSH_REQ_ID, exit)
+      await settled()
+      expect([countAtExit, view.found.total]).toEqual([2, 2])
+      expect(totals).toEqual([1, 2])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it.each(['initial', 'renewal'])('restores a detached %s reply before onEnded in the same turn', async (kind) => {
+    let countAtExit: number | undefined
+    const requests: number[] = []
+    const { view, host, totals, source, send } = await viewOverBroker((id, req) => {
+      requests.push(req)
+      return requests.length === 1 ? [encodeBrokerFrame(id, req, initial)] : []
+    }, { onEnded: () => { countAtExit = view.found.total } }, kind === 'renewal')
+    try {
+      const pending = view.find('needle')
+      if (kind === 'renewal') {
+        await pending
+        view.unmount()
+        view.mount(host)
+        view.unmount()
+        send(source.streamId, requests[1]!, { ...initial, matches: [span(0, 0, 6), span(1, 0, 6)] })
+      }
+      // No microtask between the detached reply, remount and exit.
+      view.mount(host)
+      send(source.streamId, PUSH_REQ_ID, exit)
+      const expected = kind === 'renewal' ? 2 : 1
+      await pending
+      await settled()
+      expect([countAtExit, view.found.total]).toEqual([expected, expected])
+      expect(totals).toEqual(kind === 'renewal' ? [1, 2] : [1])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it('retains the watch when mounting between its reply and promise settlement', async () => {
+    const { view, host, totals, source, send } = await viewOverBroker(answerFirstSearch(), {}, false)
+    try {
+      const pending = view.find('needle')
+      view.mount(host)
+      send(source.streamId, PUSH_REQ_ID, { ...initial, epoch: 2 })
+      send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: { ...brokerFrame(2), epoch: 2 } })
+      send(source.streamId, PUSH_REQ_ID, exit)
+      await pending
+      await settled()
+      expect(view.found.total).toBe(1)
+      expect(totals).toEqual([1])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it('does not revive a watch whose renewal was explicitly refused before exit', async () => {
+    let requests = 0
+    let countAtExit: number | undefined
+    const { view, host, totals, source, send } = await viewOverBroker((id, req) => [
+      encodeBrokerFrame(id, req, ++requests === 1
+        ? initial
+        : { kind: 'error', code: 'resourceLimit', message: 'too many watches' }),
+    ], { onEnded: () => { countAtExit = view.found.total } })
+    try {
+      await view.find('needle')
+      view.unmount()
+      view.mount(host)
+      send(source.streamId, PUSH_REQ_ID, exit)
+      await settled()
+      expect(countAtExit).toBe(0)
+      expect(totals).toEqual([1, 0])
+      expect(view.found.total).toBe(0)
+      view.unmount()
+      view.mount(host)
+      expect(view.found.total).toBe(0)
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it.each([['needle', true], ['needle', false], ['other', true]] as const)(
+    'does not revive the previous watch after an explicit rejected find(%s, %s)',
+    async (query, matchCase) => {
+      let countAtExit: number | undefined
+      const { view, host, totals, source, send } = await viewOverBroker(answerFirstSearch(), {
+        onEnded: () => { countAtExit = view.found.total },
+      })
+      try {
+        await view.find('needle', { matchCase: true })
+        const pending = view.find(query, { matchCase })
+        send(source.streamId, PUSH_REQ_ID, initial)
+        send(source.streamId, PUSH_REQ_ID, exit)
+        expect(await pending).toBe(0)
+        expect(countAtExit).toBe(0)
+        expect(totals).toEqual([1, 0])
+        view.unmount()
+        view.mount(host)
+        expect(view.found.total).toBe(0)
+      } finally {
+        view.dispose()
+      }
+    },
+  )
+
+  it.each(['early', 'late'])('keeps a finished command through the final full sync (%s mount)', async (mount) => {
+    const seen: number[] = []
+    const { view, host, source, send } = await viewOverBroker(() => [], {
+      onCommands: (commands) => seen.push(commands.length),
+    }, mount === 'early')
+    try {
+      send(source.streamId, PUSH_REQ_ID, {
+        kind: 'commandStarted', record: { ...record, endLine: null, finishedMs: null, outcome: { kind: 'running' } },
+      })
+      send(source.streamId, PUSH_REQ_ID, { kind: 'commandFinished', record })
+      send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: brokerFrame(2) })
+      send(source.streamId, PUSH_REQ_ID, exit)
+      if (mount === 'late') view.mount(host)
+      await settled()
+      expect(view.commands).toEqual([record])
+      expect(seen.slice(seen.indexOf(1))).toEqual([1, 1])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it.each([['early', 1], ['early', 2], ['late', 1], ['late', 2]] as const)(
+    'checks the first frame against the epoch of a pending command (%s mount, epoch %i)',
+    async (mount, epoch) => {
+      const seen: Array<number | null> = []
+      const { view, host, source, send } = await viewOverBroker(() => [], {
+        onCommands: (commands) => seen.push(commands[0]?.promptLine ?? null),
+      }, mount === 'early', false, true)
+      try {
+        send(source.streamId, PUSH_REQ_ID, { kind: 'commandFinished', record })
+        send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: { ...brokerFrame(1), epoch } })
+        send(source.streamId, PUSH_REQ_ID, exit)
+        if (mount === 'late') view.mount(host)
+        await settled()
+        const expected = epoch === 1 ? record : { ...record, promptLine: null, outputLine: null, endLine: null }
+        expect(view.commands).toEqual([expected])
+        expect(view.commandAt(0)).toEqual(epoch === 1 ? record : null)
+        expect(seen).toEqual(epoch === 1 ? [0] : mount === 'early' ? [0, null] : [null])
+      } finally {
+        view.dispose()
+      }
+    },
+  )
+
+  it.each([true, false])('invalidates only command lines before a buffered epoch change (initial frame %s)', async (initialFrame) => {
+    const { view, host, source, send } = await viewOverBroker(() => [], {}, false, initialFrame, true)
+    try {
+      send(source.streamId, PUSH_REQ_ID, { kind: 'commandFinished', record })
+      send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: { ...brokerFrame(2), epoch: 2 } })
+      send(source.streamId, PUSH_REQ_ID, { kind: 'commandFinished', record: { ...record, id: 2 } })
+      send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: { ...brokerFrame(3), epoch: 2 } })
+      send(source.streamId, PUSH_REQ_ID, exit)
+      view.mount(host)
+      expect(view.commands).toEqual([
+        { ...record, promptLine: null, outputLine: null, endLine: null },
+        { ...record, id: 2 },
+      ])
+    } finally {
+      view.dispose()
+    }
   })
 })
 
