@@ -1341,3 +1341,243 @@ describe('input on a synchronous transport', () => {
     })
   }
 })
+
+describe('search ownership on a shared stream', () => {
+  const one = { kind: 'searchMatches', epoch: 1, matches: [span(0, 0, 1)], truncated: false } as const
+  const two = { ...one, matches: [span(0, 0, 1), span(0, 7, 1)] }
+  const delta = { kind: 'searchDelta', epoch: 1, fromLine: 0, toLine: 1, added: two.matches, truncated: false } as const
+  const exit = { kind: 'exited', exitCode: 0, signal: null, survivors: [] } as const
+
+  it.each(['live', 'exit', 'retired', 'repeat', 'peer view'])(
+    'never restores an older private reply after the latest request (%s)', async (mode) => {
+      const ids: number[] = []
+      const trace: string[] = []
+      const { view, source, push } = await viewOverBroker((_id, req) => { ids.push(req); return [] }, {
+        onFound: ({ total }) => trace.push('found ' + total),
+        onEnded: () => trace.push('ended ' + view.found.total),
+      })
+      const peer = mode === 'peer view' ? new TerminalView(source, {
+        font: { family: 'monospace', size: 14 }, theme, painter: () => new RecordingPainter(), mac: true,
+      }) : null
+      try {
+        peer?.mount(document.createElement('div'))
+        const first = view.find('first')
+        const second = peer ? peer.find('second') : source.setSearch(mode === 'repeat' ? 'first' : 'second', false)
+        const id = source.streamId
+        const earlier = encodeBrokerFrame(id, ids[0]!, one)
+        const later = encodeBrokerFrame(id, ids[1]!, mode === 'retired'
+          ? { kind: 'error', code: 'noSuchStream', message: 'retired' }
+          : two)
+        const replies = mode === 'retired' ? [later, earlier] : [earlier, later]
+        if (mode !== 'live') replies.push(encodeBrokerFrame(id, PUSH_REQ_ID, exit))
+        push(concat(...replies))
+        if (mode === 'retired') await expect(second).rejects.toMatchObject({ code: 'noSuchStream' })
+        else await second
+        await first
+        expect(trace).toEqual(mode === 'retired' ? ['ended 0'] : mode === 'live' ? ['found 2'] : ['found 2', 'ended 2'])
+        expect(view.found.total).toBe(mode === 'retired' ? 0 : 2)
+        if (peer) expect(peer.found.total).toBe(2)
+      } finally {
+        peer?.dispose()
+        view.dispose()
+      }
+    },
+  )
+
+  it.each(['live', 'exit'] as const)('recovers a peer search and its missed delta on %s remount', async mode => {
+    const queries: string[] = []
+    let atExit: number | undefined
+    const { view, source, host, send } = await viewOverBroker((id, req, query) => {
+      queries.push(query)
+      return [encodeBrokerFrame(id, req, one)]
+    }, { onEnded: () => { atExit = view.found.total } })
+    try {
+      await view.find('first')
+      view.unmount()
+      await source.setSearch('second', false)
+      send(source.streamId, PUSH_REQ_ID, delta)
+      if (mode === 'exit') send(source.streamId, PUSH_REQ_ID, exit)
+      view.mount(host)
+      await settled()
+      expect(queries).toEqual(['first', 'second'])
+      expect(view.found.total).toBe(2)
+      expect(atExit).toBe(mode === 'exit' ? 2 : undefined)
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it.each(['before', 'after', 'nested before', 'nested after'])('follows a peer replacement when its update arrives %s the new frame', async order => {
+    let next: Promise<unknown> | undefined
+    const changes = (id: number) => {
+      const frame = encodeBrokerFrame(id, PUSH_REQ_ID, { kind: 'frame', frame: { ...brokerFrame(2), epoch: 2 } })
+      const update = encodeBrokerFrame(id, PUSH_REQ_ID, { ...two, epoch: 2 })
+      return order.endsWith('before') ? concat(update, frame) : concat(frame, update)
+    }
+    const nested = order.startsWith('nested')
+    const { view, source, push } = await viewOverBroker((id, req, query) => {
+      if (query === 'first') return [encodeBrokerFrame(id, req, one)]
+      const reply = encodeBrokerFrame(id, req, two)
+      return [nested ? concat(reply, changes(id)) : reply]
+    }, {
+      onFound: found => { if (found.total === 1 && !next) next = source.setSearch('second', false) },
+    })
+    try {
+      await view.find('first')
+      await next
+      if (!nested) push(changes(source.streamId))
+      expect(view.found.total).toBe(2)
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it.each([false, true])('does not peek past a buffered event during peer remount (replace again %s)', async again => {
+    const three = { ...two, matches: [...two.matches, span(1, 0, 1)] }
+    const trace: number[] = []
+    const { view, source, host, send } = await viewOverBroker((id, req, query) => {
+      if (query === 'a') return []
+      if (query === 'c') return [encodeBrokerFrame(id, req, one)]
+      return [concat(encodeBrokerFrame(id, req, two), encodeBrokerFrame(id, PUSH_REQ_ID, three))]
+    }, {
+      onFound: found => trace.push(found.total),
+      onEvent: event => {
+        if (event.kind !== 'title') return
+        void source.setSearch('b', false)
+        view.unmount()
+        view.mount(host)
+        if (again) void source.setSearch('c', false)
+      },
+    }, false)
+    try {
+      send(source.streamId, PUSH_REQ_ID, { kind: 'title', title: 'ready' })
+      void view.find('a')
+      view.mount(host)
+      await settled()
+      expect(trace).toEqual(again ? [1] : [2, 3])
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it.each(['repeat', 'oversize', 'clear', 'retired', 'refused'])(
+    'keeps pushes of an abandoned watch private after another reader’s %s', async (mode) => {
+      let count = 0
+      const trace: number[] = []
+      const { view, source, send, totals } = await viewOverBroker((id, req) => {
+        if (++count === 1) return [encodeBrokerFrame(id, req, one)]
+        if (mode !== 'retired' && mode !== 'refused') return []
+        const code = mode === 'retired' ? 'noSuchStream' : 'resourceLimit'
+        return [encodeBrokerFrame(id, req, { kind: 'error', code, message: 'refused' })]
+      }, { onEnded: () => trace.push(view.found.total) })
+      const peer = new TerminalView(source, {
+        font: { family: 'monospace', size: 14 }, theme, painter: () => new RecordingPainter(), mac: true,
+        onEnded: () => trace.push(peer.found.total),
+      })
+      try {
+        peer.mount(document.createElement('div'))
+        await view.find('first')
+        const replacement = peer.find(mode === 'oversize' ? 'x'.repeat(4097) : mode === 'clear' ? '' : 'first')
+        await settled()
+        send(source.streamId, PUSH_REQ_ID, two)
+        send(source.streamId, PUSH_REQ_ID, delta)
+        send(source.streamId, PUSH_REQ_ID, exit)
+        await replacement
+        expect(totals).toEqual([1, 0])
+        expect(trace).toEqual([0, 0])
+      } finally {
+        peer.dispose()
+        view.dispose()
+      }
+    },
+  )
+
+  it.each(['reply', 'rejection'])('does not clear or renew a stale query after its private %s', async (mode) => {
+    const queries: string[] = []
+    let pending = 0
+    const { view, source, send } = await viewOverBroker((id, req, query) => {
+      queries.push(query)
+      if (query === 'first') {
+        pending = req
+        return []
+      }
+      if (query === 'second') return [concat(
+        encodeBrokerFrame(id, pending, mode === 'reply' ? one : { kind: 'error', code: 'busy', message: 'busy' }),
+        encodeBrokerFrame(id, req, one),
+        encodeBrokerFrame(id, PUSH_REQ_ID, delta),
+      )]
+      return [encodeBrokerFrame(id, req, one)]
+    })
+    try {
+      await view.find('initial')
+      await Promise.all([view.find('first'), source.setSearch('second', false)])
+      expect(queries).toEqual(['initial', 'first', 'second'])
+      expect(view.found.total).toBe(2)
+      send(source.streamId, PUSH_REQ_ID, { kind: 'frame', frame: { ...brokerFrame(2), epoch: 2 } })
+      expect(queries.slice(3)).not.toContain('first')
+    } finally {
+      view.dispose()
+    }
+  })
+
+  it.each(['reply', 'delta'])('checks ownership again between subscribers of a %s', async (mode) => {
+    const { view, source, send } = await viewOverBroker((id, req, query) =>
+      [encodeBrokerFrame(id, req, query === 'first' ? one : two)])
+    const seen: number[] = []
+    let next: ReturnType<typeof source.setSearch> | undefined
+    const replace = () => { next ??= source.setSearch('second', false) }
+    const a = source.subscribe({
+      onFrame: () => {},
+      onSearchMatches: () => { if (mode === 'reply') replace() },
+      onSearchDelta: replace,
+    })
+    const b = source.subscribe({
+      onFrame: () => {},
+      onSearchMatches: (result) => seen.push(result.matches.length),
+      onSearchDelta: () => seen.push(-1),
+    })
+    try {
+      const first = source.setSearch('first', false)
+      if (mode === 'delta') send(source.streamId, PUSH_REQ_ID, delta)
+      expect((await first).matches).toEqual(one.matches)
+      expect((await next)?.matches).toEqual(two.matches)
+      expect(seen).toEqual(mode === 'reply' ? [2] : [1, 2])
+    } finally {
+      a()
+      b()
+      view.dispose()
+    }
+  })
+
+  it.each(['repeat', 'oversize', 'FIN', 'different', 'accepted'])(
+    'drops buffered replies and deltas superseded during the first handoff (%s)', async (mode) => {
+      const searches: Promise<number>[] = []
+      const trace: string[] = []
+      let count = 0
+      const { view, source, host, send } = await viewOverBroker((id, req) => {
+        if (++count > 1) return mode === 'accepted' ? [encodeBrokerFrame(id, req, one)] : []
+        const replies = [encodeBrokerFrame(id, req, one), encodeBrokerFrame(id, PUSH_REQ_ID, delta)]
+        if (mode === 'FIN') replies.push(encodeBrokerFrame(id, PUSH_REQ_ID, exit), FIN_FRAME)
+        return [concat(...replies)]
+      }, {
+        onEvent: (event) => {
+          if (event.kind !== 'title') return
+          const replacement = mode === 'oversize' ? 'x'.repeat(4097) : mode === 'different' ? 'second' : 'first'
+          searches.push(view.find(event.title === 'first' ? 'first' : replacement))
+        },
+        onFound: ({ total }) => trace.push('found ' + total),
+        onEnded: () => trace.push('ended ' + view.found.total),
+      }, false)
+      try {
+        send(source.streamId, PUSH_REQ_ID, { kind: 'title', title: 'first' })
+        send(source.streamId, PUSH_REQ_ID, { kind: 'title', title: 'second' })
+        view.mount(host)
+        if (mode !== 'FIN') send(source.streamId, PUSH_REQ_ID, exit)
+        await Promise.all(searches)
+        expect(trace).toEqual(mode === 'accepted' ? ['found 1', 'ended 1'] : ['ended 0'])
+      } finally {
+        view.dispose()
+      }
+    },
+  )
+})

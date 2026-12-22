@@ -31,12 +31,35 @@ export class SearchController {
   private pausedAt = -1
   private deferred: { pending?: boolean; cleared?: boolean } | null = {}
   private lastReply: SearchSnapshot | null = null
+  private owner?: symbol
   private renewAfterReply = false
   private matchVersion = 0
   /** Wire-ordered reply snapshot delivered via `onSearchMatches(..., true)` during `'syncing'`. */
   private syncReplySnapshot: SearchSnapshot | null = null
 
   constructor(private readonly host: SearchHost) {}
+
+  // A peer can replace the stream's watch without calling this view's find().
+  // This view still receives live results, but cannot renew or clear the old query.
+  private get searchStatus() {
+    return this.owner && this.host.source.searchStatus?.(this.owner)
+  }
+
+  private ownsSearch(): boolean {
+    return this.searchStatus?.current !== false
+  }
+
+  private followPeer(): boolean {
+    const status = this.searchStatus
+    if (!status || status.current || this.state === 'idle') return false
+    // We may have missed the entire replacement while unmounted. Resume from
+    // the stream's accumulated result before accepting any more deltas.
+    this.state = 'active'
+    this.syncReplySnapshot = null
+    if (status.latest) this.finishReply(status.latest)
+    else this.replace([], false)
+    return true
+  }
 
   get version(): number {
     return this.matchVersion
@@ -73,6 +96,7 @@ export class SearchController {
       if (this.host.isDisposed() || this.deferred || asked !== this.finding) return
     }
     if (!ended) return this.resync()
+    if (this.followPeer()) return
     const final = this.lastReply && this.host.source.finalSearchFor?.(this.lastReply)
     if (final) this.finishReply(final)
     else if (deferred?.pending && this.lastReply) this.finishReply(this.lastReply)
@@ -89,6 +113,7 @@ export class SearchController {
   resync(): void {
     // A remount can replay buffered frames before the terminal event. Let resume() decide once.
     if (this.deferred || this.state === 'idle' || this.needle === '' || this.host.isDisposed()) return
+    if (this.followPeer()) return
     if (this.state === 'syncing') {
       // Coalesce renewals until the pending reply has installed its identity.
       // Superseding it could discard the last watch the broker ever answers.
@@ -106,6 +131,7 @@ export class SearchController {
   private async install(needle: string, matchCase: boolean, reveal: boolean): Promise<number> {
     if (this.host.isDisposed()) return 0
     const asked = (this.finding += 1)
+    this.owner = undefined
     this.renewAfterReply = false
     if (this.deferred) this.deferred.pending = false
     if (needle === '') {
@@ -126,11 +152,14 @@ export class SearchController {
     this.syncReplySnapshot = null
     this.inFlightNonEmpty += 1
     try {
+      // A synchronous reply can let a peer replace us before setSearch returns.
+      const owner = Symbol()
+      this.owner = owner
       const snapshot = await this.host.source.setSearch(needle, this.matchCase, (reply) => {
         // Remember the identity only. The sink or promise still owns visible delivery.
         if (asked === this.finding && !this.host.isDisposed()) this.lastReply = reply
-      })
-      if (this.host.isDisposed() || asked !== this.finding) return this.matches.length
+      }, { owner, renew: this.lastReply ?? undefined })
+      if (this.host.isDisposed() || asked !== this.finding || !this.ownsSearch()) return this.matches.length
       const alreadyCommitted = this.syncReplySnapshot === snapshot
       this.syncReplySnapshot = null
       this.brokerWatchActive = true
@@ -144,12 +173,13 @@ export class SearchController {
       }
       const count = this.finishReply(final ?? snapshot, alreadyCommitted && !final)
       // A fallback reply can synchronously unmount the view or start another search via onFound.
-      if (reveal && !this.deferred && count > 0 && !this.host.isDisposed() && asked === this.finding && asked !== this.pausedAt) {
+      if (reveal && !this.deferred && count > 0 && !this.host.isDisposed()
+        && asked === this.finding && asked !== this.pausedAt && this.ownsSearch()) {
         this.reveal()
       }
       return count
     } catch (error) {
-      if (!this.host.isDisposed() && asked === this.finding) {
+      if (!this.host.isDisposed() && asked === this.finding && this.ownsSearch()) {
         if (!reveal && this.lastReply && this.host.source.finalSearchFor) {
           const final = this.host.source.finalSearchFor(this.lastReply)
           if (final) {
@@ -225,11 +255,14 @@ export class SearchController {
   }
 
   applySnapshot(snapshot: SearchSnapshot, isReply = false): void {
+    if (isReply && this.state !== 'idle') {
+      this.lastReply = snapshot
+      if (!this.ownsSearch()) this.state = 'active'
+    }
     if (this.state === 'syncing') {
       if (!isReply && this.syncReplySnapshot === null) return
       if (isReply) {
         // A frame in the same read can start a renewal before the promise settles.
-        this.lastReply = snapshot
         this.syncReplySnapshot = snapshot
       }
     }

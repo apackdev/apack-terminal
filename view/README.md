@@ -73,6 +73,12 @@ npm run build        # dist/, which is what a consumer bundles
 
 ## Key Properties
 
+- **One search per stream.** Views sharing a source share its search. A new `find` or
+  `source.setSearch` supersedes the previous request, even for the same text. The old
+  `setSearch` promise still settles for its caller. Its result cannot overwrite the current
+  highlights or the count reported at exit. For independent searches, call `attachSession`
+  separately for each view.
+
 - **Ordered shutdown.** The client drains already decoded messages after transport loss. An explicit
   `client.close()` cancels immediately. A view can read the final search count in `onEnded` even if
   an automatic renewal was interrupted. If the final `onFound` unmounts the view, `onEnded` waits

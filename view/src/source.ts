@@ -114,6 +114,12 @@ export interface SearchSnapshot {
   readonly truncated: boolean
 }
 
+/** Identifies a view's search before a synchronous transport can deliver its first reply. */
+export interface SearchRegistration {
+  readonly owner: symbol
+  readonly renew?: SearchSnapshot | undefined
+}
+
 /** Incremental match replacement pushed when dirty lines change within the same epoch. */
 export interface SearchPatch {
   readonly epoch: number
@@ -211,8 +217,22 @@ export interface TerminalSource {
    * Sources supporting finalSearchFor can report the installed reply identity synchronously
    * through onInstalled even while no sink is attached. This lets a view recover the watch
    * when remount and exit both precede the promise continuation.
+   * Only an automatic renewal passes the previously installed reply as `renew`.
+   * Explicit requests replace the watch even when repeating the same query.
    */
-  setSearch(query: string, caseSensitive: boolean, onInstalled?: (reply: SearchSnapshot) => void): Promise<SearchSnapshot>
+  setSearch(
+    query: string, caseSensitive: boolean, onInstalled?: (reply: SearchSnapshot) => void,
+    registration?: SearchRegistration,
+  ): Promise<SearchSnapshot>
+
+  /**
+   * Shared sources recognize the owner passed to setSearch before any I/O.
+   * A superseded view can catch up after remount without overwriting another reader's watch.
+   */
+  searchStatus?(owner: symbol): {
+    readonly current: boolean
+    readonly latest: SearchSnapshot | undefined
+  }
 
   /** Last result of this exact watch after the stream ends, including pushes missed while detached. */
   finalSearchFor?(reply: SearchSnapshot): SearchSnapshot | undefined

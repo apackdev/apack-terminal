@@ -151,17 +151,32 @@ to force Canvas 2D).
 - **Incremental Search (`view/src/broker/client.ts`, `view/src/view-search.ts`):** Subscribes to broker-side
   `SearchMatches` / `SearchDelta` updates (coalesced at `150 ms` on the shard) while preserving the active needle
   across screen epoch changes. Queries spanning hard breaks refresh the whole match set.
-  Exit flushes any pending changes to the watch. The `SetSearch` reply reaches the view through the same ordered path as the
-  pushes. Only the latest registered request can install a watch, even if its error arrives before
-  an older reply. Live subscribers see that request's reply and the pushes that follow it. Updates to
-  the previous watch stay private. A live view renews the watch after an epoch reset or remount.
+  Each stream has one watch. A replacement from another view or a direct `source.setSearch`
+  call supersedes the previous request on that stream, even for the same query. To search
+  independently, attach a separate stream to the session.
+
+  A caller still receives its own reply or error. Only the current request may publish a result,
+  reveal a match, clear the watch or renew it after an epoch change. A late promise must never
+  undo a newer reply or its deltas, including after `onEnded`. Sources that deliver replies
+  only through promises still work. A source with multiple callers can implement
+  `searchStatus` to check the owner supplied to `setSearch` and return the latest delivered
+  result. The view registers its owner before writing, since a synchronous reply can start
+  a replacement before `setSearch` returns. A superseded view can catch up on remount
+  without seeing results still waiting in the delivery queue. Wrappers that forward
+  `searchStatus` must also forward the optional arguments to `setSearch`.
+
+  The broker source delivers replies and pushes in the same queue. A synchronous callback can
+  start a replacement while the initial event buffer drains or between two subscribers. Check
+  ownership again before each delivery, so an already queued result stays private once replaced.
+  Exit flushes pending changes to the watch. A live view renews it after an epoch reset or remount.
   Multiple renewals during a pending search wait for its reply and then issue at most one request,
   so the last successful reply remains available if the session exits. The broker source folds updates into its last result
   (at most 2,000 matches) even without subscribers or during an automatic renewal. If the session
   ends before the renewal replies, the view recovers the result by the original reply's identity
   before calling `onEnded`. The optional `setSearch` observer records that identity as soon as the
-  reply arrives, even if the view is detached and the promise has yet to settle. Recovery requires
-  the same query, case option and final screen epoch.
+  reply arrives, even if the view is detached and the promise has yet to settle. Only an
+  automatic renewal passes that reply back as `renew`. Recovery also requires the same
+  query, case option and final screen epoch.
   A renewal can reach the broker after the stream has retired. Its `NoSuchStream` control reply
   can arrive ahead of the remaining match updates and terminal event. Preserve the watch through
   that event. An explicit search (including a repeat), a clear or an actual refusal such as

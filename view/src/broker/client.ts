@@ -48,6 +48,7 @@ import {
   type PointerInput,
   type SearchPatch,
   type SearchSnapshot,
+  type SearchRegistration,
   type SessionEvent,
   type SignalKind,
   type SignalScope,
@@ -973,11 +974,19 @@ interface InitialHandoff {
   closeAfterExit: SessionEvent | null
 }
 
+interface SearchRequest {
+  pending: boolean
+  readonly owner: symbol | undefined
+}
+
+type SearchDelivery =
+  | { readonly kind: 'searchMatches'; readonly snapshot: SearchSnapshot; readonly isReply: boolean }
+  | { readonly kind: 'searchDelta'; readonly patch: SearchPatch }
+
 type QueuedDelivery =
   | { readonly kind: 'frame'; readonly frame: FrameUpdate }
   | { readonly kind: 'raw'; readonly event: RawOutputEvent; readonly bytes: number; readonly consume: (event: RawOutputEvent) => void }
-  | { readonly kind: 'searchMatches'; readonly snapshot: SearchSnapshot; readonly isReply: boolean }
-  | { readonly kind: 'searchDelta'; readonly patch: SearchPatch }
+  | (SearchDelivery & { readonly request: SearchRequest | undefined })
   | { readonly kind: 'commandsSnapshot'; readonly commands: readonly CommandRecord[] }
   | { readonly kind: 'event'; readonly event: SessionEvent }
   | { readonly kind: 'exited'; readonly event: SessionEvent; readonly terminal: boolean }
@@ -1012,16 +1021,18 @@ export class BrokerSessionSource implements TerminalSource {
    * Subscribers only see the latest `SetSearch` reply and the pushes after it. Earlier pushes
    * can still update the final snapshot while the same watch is being renewed.
    */
-  private pendingSearch?: symbol
+  private searchRequest?: SearchRequest
   // A closed stream cannot reinstall a watch. Keep one bounded result, never
   // a backlog of pushes or a reference to an unsubscribed view.
+  // Before the first registered request (undefined), pass through unsolicited
+  // pushes. After a replacement or clear (null), they belong to an old watch.
   private watch: {
     query: string
     caseSensitive: boolean
     reply: SearchSnapshot
-    latest: SearchSnapshot
+    latest: SearchSnapshot | undefined
     clipped: boolean
-  } | null = null
+  } | null | undefined
   private endedEvent: SessionEvent | null = null
   private _initialStatuses: readonly StatusRecord[] = []
 
@@ -1241,10 +1252,15 @@ export class BrokerSessionSource implements TerminalSource {
             }
             break
           case 'searchMatches':
-            this.forEachActiveSub((sub) => sub.sink.onSearchMatches(item.snapshot, item.isReply))
-            break
           case 'searchDelta':
-            this.forEachActiveSub((sub) => sub.sink.onSearchDelta(item.patch))
+            if (item.request !== this.searchRequest) break
+            this.accumulateSearch(item)
+            this.forEachActiveSub((sub) => {
+              // A buffered event or an earlier subscriber can start another search.
+              if (item.request !== this.searchRequest) return
+              if (item.kind === 'searchMatches') sub.sink.onSearchMatches(item.snapshot, item.isReply)
+              else sub.sink.onSearchDelta(item.patch)
+            })
             break
           case 'commandsSnapshot':
             this.forEachActiveSub((sub) => sub.sink.onCommandsSnapshot?.(item.commands))
@@ -1435,16 +1451,18 @@ export class BrokerSessionSource implements TerminalSource {
     return undefined
   }
 
-  /** Keep the active watch current even if nobody is listening for its pushes. */
-  private deliverSearch(
-    item: Extract<QueuedDelivery, { kind: 'searchMatches' | 'searchDelta' | 'commandsSnapshot' }>,
-  ): void {
-    if (this.disposed) return
+  searchStatus(owner: symbol) {
+    return { current: this.searchRequest?.owner === owner, latest: this.watch?.latest }
+  }
+
+  // Recovery can run inside an earlier event callback. Advance the snapshot
+  // at delivery, so a remount cannot see replies still queued behind that event.
+  private accumulateSearch(item: SearchDelivery): void {
     const watch = this.watch
     if (watch && item.kind === 'searchMatches') {
       watch.latest = item.snapshot
       watch.clipped = false
-    } else if (watch && item.kind === 'searchDelta' && item.patch.epoch === watch.latest.epoch) {
+    } else if (watch?.latest && item.kind === 'searchDelta' && item.patch.epoch === watch.latest.epoch) {
       const patch = item.patch
       let matches = watch.latest.matches
       if (patch.fromLine < patch.toLine || patch.added.length > 0) {
@@ -1454,11 +1472,24 @@ export class BrokerSessionSource implements TerminalSource {
       }
       watch.latest = { epoch: patch.epoch, matches, truncated: patch.truncated || watch.clipped }
     }
-    // While renewing the same watch, keep its last pushes for a possible exit. Live
-    // subscribers still see only the latest reply and the pushes that follow it.
-    if (item.kind !== 'commandsSnapshot' && this.pendingSearch) return
-    if (this.subs.size === 0 && !this.draining) return
-    this.liveQueue.push(item)
+  }
+
+  private deliverSearch(item: SearchDelivery | Extract<QueuedDelivery, { kind: 'commandsSnapshot' }>): void {
+    if (this.disposed) return
+    const detached = this.subs.size === 0 && !this.draining
+    if (item.kind === 'commandsSnapshot') {
+      if (detached) return
+      this.liveQueue.push(item)
+    } else {
+      // Preserve private updates for a detached view or an interrupted renewal.
+      // A clear reply still goes to subscribers, even though it leaves no watch.
+      const push = item.kind === 'searchDelta' || !item.isReply
+      if (detached || (push && (this.searchRequest?.pending || this.watch === null))) {
+        this.accumulateSearch(item)
+        return
+      }
+      this.liveQueue.push({ ...item, request: this.searchRequest })
+    }
     if (!this.draining) this.drainBuffered()
   }
 
@@ -1684,24 +1715,26 @@ export class BrokerSessionSource implements TerminalSource {
    * same snapshot object. Pushes that arrive while a request is unanswered belong to the watch it replaces
    * and stay private, as does the reply to a request a later one has already superseded.
    */
-  async setSearch(query: string, caseSensitive: boolean, onInstalled?: (reply: SearchSnapshot) => void): Promise<SearchSnapshot> {
-    this.ensureActive()
-    let installed: SearchSnapshot | null = null
-    // Supersede any earlier request before encoding or checking the transport.
-    // Even a locally rejected replacement can race an already decoded reply.
-    const request = Symbol()
-    this.pendingSearch = request
-    const release = () => {
-      if (this.pendingSearch !== request) return false
-      this.pendingSearch = undefined
-      return true
+  async setSearch(
+    query: string, caseSensitive: boolean, onInstalled?: (reply: SearchSnapshot) => void,
+    registration?: SearchRegistration,
+  ): Promise<SearchSnapshot> {
+    // Register before encoding or writing. Even a failed replacement supersedes
+    // the old request, and a synchronous write can install another one.
+    const request: SearchRequest = { pending: true, owner: registration?.owner }
+    this.searchRequest = request
+    if (this.watch && (this.watch.reply !== registration?.renew || this.watch.query !== query || this.watch.caseSensitive !== caseSensitive)) {
+      this.watch = null
     }
+    let installed: SearchSnapshot | null = null
     try {
+      this.ensureActive()
       const reply = await this.client.requestOrdered(
         this.streamId,
         { kind: 'setSearch', query, caseSensitive },
         (msg) => {
-          const current = release()
+          request.pending = false
+          const current = request === this.searchRequest
           if (msg.kind !== 'searchMatches') {
             // NoSuchStream can overtake the retired stream's queued search updates.
             // Keep their watch until exit. A refused search still invalidates it.
@@ -1711,30 +1744,26 @@ export class BrokerSessionSource implements TerminalSource {
           }
           installed = { epoch: msg.epoch, matches: msg.matches, truncated: msg.truncated }
           if (current) {
-            this.watch = query ? { query, caseSensitive, reply: installed, latest: installed, clipped: false } : null
+            this.watch = query ? { query, caseSensitive, reply: installed, latest: undefined, clipped: false } : null
             this.deliverSearch({ kind: 'searchMatches', snapshot: installed, isReply: true })
             // A detached caller has no sink to observe this reply before the next frame.
             try {
-              onInstalled?.(installed)
+              if (request === this.searchRequest) onInstalled?.(installed)
             } catch (error) {
               this.onCallbackError(error)
             }
           }
         },
         {
-          onRegister: () => {
-            if (this.watch && (this.watch.query !== query || this.watch.caseSensitive !== caseSensitive)) {
-              this.watch = null
-            }
-          },
-          onWriteError: release,
+          onRegister: () => { this.watch ??= null },
+          onWriteError: () => { request.pending = false },
         },
       )
       if (reply.kind !== 'searchMatches') throw new WireError('InvalidTag', `expected searchMatches, got ${reply.kind}`)
       // `onReply` ran before the promise settled, so `installed` is the snapshot subscribers were given.
       return installed as unknown as SearchSnapshot
     } finally {
-      release()
+      request.pending = false
     }
   }
 
