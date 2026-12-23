@@ -1,6 +1,7 @@
 //! [`GhosttyEngine`] implementing [`apack_core::vt::VtEngine`] on unmodified `ghostty-vt-rs-sys`.
 
 mod alloc;
+mod anchors;
 mod callbacks;
 mod ffi_queries;
 mod render;
@@ -775,13 +776,14 @@ pub(super) struct KittyTransfers {
 
 /// `libghostty-vt` terminal emulator implementing [`VtEngine`].
 ///
-/// Field safety: `Drop` explicitly frees `active_top`, `render_rows`, `render_state`, and
+/// Field safety: `Drop` explicitly frees `anchors`, `active_top`, `render_rows`, `render_state`, and
 /// `handle` strictly BEFORE Rust drops the `callbacks` [`CallbackBox`] and `alloc` fields.
 pub struct GhosttyEngine {
     handle: sys::Terminal,
     render_state: sys::RenderState,
     render_rows: sys::RenderStateRowIterator,
     active_top: sys::TrackedGridRef,
+    anchors: anchors::Anchors,
     encoders: InputEncoders,
     image_store: Arc<Mutex<ImageStore>>,
     /// Synced from the screen's Kitty storage when read (`ensure_images_synced`), not per feed.
@@ -934,6 +936,7 @@ impl GhosttyEngine {
             render_state,
             render_rows,
             active_top,
+            anchors: anchors::Anchors::default(),
             encoders,
             image_store,
             image_cache: RefCell::new(ImageSyncCache::default()),
@@ -1172,6 +1175,7 @@ impl GhosttyEngine {
 
 impl Drop for GhosttyEngine {
     fn drop(&mut self) {
+        self.anchors.clear();
         // SAFETY: free every dependent C handle strictly BEFORE freeing `self.handle`, which in
         // turn runs BEFORE Rust drops `self.callbacks` (`CallbackBox`).
         unsafe {

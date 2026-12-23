@@ -96,7 +96,8 @@ npm run build        # dist/, which is what a consumer bundles
   `CanvasPainter`; pass `painter: (f) => createPainter(f)` to prefer `WebGL2AtlasPainter` (`preferWebGL !== false`),
   which renders runs through a premultiplied RGBA8 shelf-packed glyph atlas, single-pass shader-driven
   dotted/dashed/curly underlines, instanced quads, and a bounded 64 MiB GPU texture LRU for Kitty images —
-  falling back cleanly to `CanvasPainter` when WebGL2 is unavailable or disabled (`preferWebGL: false`).
+  falling back cleanly to `CanvasPainter` when WebGL2 is unavailable or disabled (`preferWebGL: false`), and
+  for as long as the browser has taken the WebGL context away, as it does once a page has too many.
 - **Adaptive BDP backpressure.** A view acknowledges each rendered frame with `FrameAck { seq, credit: { maxFrames, maxBytes } }`,
   computing adaptive byte credits from EWMA RTT and sending `maxFrames = 0` when hidden so off-screen or slow
   tabs never accumulate stale frames.

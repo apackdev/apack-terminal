@@ -308,3 +308,56 @@ fn an_empty_auth_key_is_a_startup_error() {
     #[cfg(unix)]
     assert!(!tmp.path().join("empty-key.sock").exists(), "a refused serve binds nothing");
 }
+
+/// A broker started by a program that ignores `SIGCHLD` inherits that through `exec`, and Linux would then
+/// reap its shells before it could ask how they ended.
+#[cfg(unix)]
+#[test]
+fn a_broker_started_with_sigchld_ignored_still_reports_how_a_shell_exited() {
+    use apack_proto::messages::{BrokerMsg, SpawnSpec};
+    use apack_proto::types::{CellPx, FrameCredit, GridSize, NonZeroStreamId, ResizePolicy, SubFlags};
+    let tmp = tempdir().expect("tempdir");
+    let sock = tmp.path().join("p/sigchld.sock").to_string_lossy().into_owned();
+    let _serve = KillOnDrop::new(
+        Command::new("/usr/bin/perl")
+            .args(["-e", "$SIG{CHLD} = 'IGNORE'; exec @ARGV or die $!", env!("CARGO_BIN_EXE_apack-terminal")])
+            .args(["serve", "--socket", &sock, "--shards", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn serve"),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut client = loop {
+        match BrokerClient::connect(&sock, &AuthConfig::None, "sigchld") {
+            Ok(client) => break client,
+            Err(err) => assert!(std::time::Instant::now() < deadline, "the broker never answered: {err}"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let spec = SpawnSpec {
+        argv: ["/bin/sh", "-c", "sleep 0.5; exit 7"].map(String::from).to_vec(),
+        cwd: None,
+        env: Vec::new(),
+        size: GridSize::new(80, 24).unwrap(),
+        cell_px: CellPx { width: 8, height: 16 },
+        scrollback_limit: 100,
+        marks_key: None,
+        resize_policy: ResizePolicy::LatestActive,
+        record_dir: None,
+        restore_from: None,
+        image_files: false,
+        kept: false,
+    };
+    let (session, _) = client.spawn(spec).unwrap();
+    let stream = NonZeroStreamId::new(1).unwrap();
+    let events = SubFlags::from_bits(SubFlags::EVENTS).unwrap();
+    client.attach(session, stream, events, None, 0, FrameCredit { max_frames: 1, max_bytes: 65_536 }).unwrap();
+    let ended = loop {
+        if let BrokerMsg::Exited { exit_code, signal, .. } = client.recv_frame().unwrap().msg {
+            break (exit_code, signal);
+        }
+    };
+    assert_eq!(ended, (Some(7), None));
+}

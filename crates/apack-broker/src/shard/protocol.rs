@@ -15,11 +15,13 @@ use apack_os::image_sources::Loaded;
 use apack_os::pty_poller::PtyWaker;
 use apack_proto::messages::{BrokerMsg, ClientMsg, FrameUpdate, SessionSummary, SpawnSpec};
 use apack_proto::types::{
-    Confirmed, NonZeroStreamId, RequestId, SessionId, SignalKind, SignalScope, SignalTarget, StreamId, SubFlags,
-    ViewportHint, WaitCondition,
+    Confirmed, ErrorCode, NonZeroStreamId, RequestId, SessionId, SignalKind, SignalScope, SignalTarget, StreamId,
+    SubFlags, ViewportHint, WaitCondition,
 };
 use apack_vt_ghostty::ImageStore;
 use apack_wal::{RecordingRegistry, WalConfig, WalReaper};
+
+use super::opening::OpenedRecording;
 
 // One in-flight byte credit covers everything a session's PTY output makes the shard send the
 // Control Reactor without a client asking for it: raw output chunks and push events alike. The
@@ -498,6 +500,13 @@ pub enum ShardCmd {
         /// Completed load result, or `None` when timed out / circuit-breaker tripped.
         loaded: Option<Loaded>,
     },
+    /// The recordings a `Spawn` or `Rewind` names are open (or could not be), off the shard.
+    RecordingOpened {
+        /// The session they were opened for.
+        session_id: SessionId,
+        /// What was opened, or the error to answer the request with.
+        opened: Result<OpenedRecording, (ErrorCode, String)>,
+    },
     /// Gracefully tear down all sessions and exit the shard thread.
     Shutdown,
     /// Panics the shard thread (tests of the shard-failure path only).
@@ -579,6 +588,7 @@ impl ShardCmd {
             | Self::TeardownSession { .. }
             | Self::ForegroundVerified { .. }
             | Self::ImageSourceLoaded { .. }
+            | Self::RecordingOpened { .. }
             | Self::Shutdown => Lane::Priority,
             #[cfg(test)]
             Self::PanicForTest => Lane::Priority,

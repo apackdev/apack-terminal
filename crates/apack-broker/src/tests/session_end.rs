@@ -453,6 +453,35 @@ fn audit_h4_a_shell_exiting_by_itself_takes_nothing_with_it() {
     let _ = handle.shutdown();
 }
 
+/// A job the shell leaves running can hold the terminal open, so no EOF follows the shell's exit: the
+/// broker says it when it happens all the same, and not at its next timeout.
+#[test]
+fn a_shells_own_exit_is_reported_at_once_while_a_job_holds_the_terminal_open() {
+    let tmp = tempdir().unwrap();
+    let mut cfg = BrokerConfig::for_socket(unique_endpoint(tmp.path(), "exit-now"));
+    cfg.shard_count = 1;
+    // Nothing else is due before the shard's own 5 s timeout.
+    cfg.idle_compress_after = Duration::from_secs(60);
+    let mut handle = BrokerServer::bind(cfg).unwrap().spawn().unwrap();
+    let mut client = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "exit-now").unwrap();
+    let script = "trap '' HUP; sleep 8 & printf ready; read -r go; exit 7";
+    let (session, _) = client.spawn(sh_spec(script.into())).unwrap();
+    assert_eq!(client.wait(session, WaitCondition::Text("ready".into()), 5_000).unwrap(), WaitOutcome::Met);
+    attach_events(&mut client, session);
+    let stream = NonZeroStreamId::new(1).unwrap().as_stream_id();
+    let began = std::time::Instant::now();
+    client.send_raw(stream, RequestId::PUSH, &ClientMsg::Write { data: b"go\n".to_vec() }).unwrap();
+    let code = loop {
+        if let BrokerMsg::Exited { exit_code, .. } = client.recv_frame().unwrap().msg {
+            break exit_code;
+        }
+    };
+    let took = began.elapsed();
+    assert_eq!(code, Some(7));
+    assert!(took < Duration::from_secs(4), "the exit was reported {took:?} after it was asked for");
+    handle.shutdown().unwrap();
+}
+
 /// Audit LOW (shard-thread panic): a panic fails that shard alone. Its sessions are torn down and
 /// reported ended, new sessions are placed on other shards, and every command still routed to it
 /// is refused instead of left unanswered, until it is shut down.

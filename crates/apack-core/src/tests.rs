@@ -3112,15 +3112,15 @@ fn l6_unkeyed_prompt_restart_clears_stale_pending_command() {
 
     let mut tracker = MarksTracker::new(MarksMode::Claimed);
     let mut effects = Vec::new();
-    tracker.on_osc633("E;stale-cmd", 0, WallMs::from_millis(10), &mut effects);
+    tracker.on_osc633("E;stale-cmd", Some(crate::vt::AnchorId(0)), WallMs::from_millis(10), &mut effects);
     // New prompt arrives before any `C` started the pending command -> must clear `pending_command`.
-    tracker.on_osc133("A", 1, WallMs::from_millis(20), &mut effects);
+    tracker.on_osc133("A", Some(crate::vt::AnchorId(1)), WallMs::from_millis(20), &mut effects);
     effects.clear();
-    tracker.on_osc133("C", 1, WallMs::from_millis(30), &mut effects);
+    tracker.on_osc133("C", Some(crate::vt::AnchorId(1)), WallMs::from_millis(30), &mut effects);
     let started = effects
         .iter()
         .find_map(|e| match e {
-            MarkEffect::CommandStarted(rec) => Some(rec),
+            MarkEffect::CommandStarted(started) => Some(&started.record),
             _ => None,
         })
         .expect("expected CommandStarted");

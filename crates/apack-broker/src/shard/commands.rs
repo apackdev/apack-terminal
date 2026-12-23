@@ -1,7 +1,6 @@
 //! Session creation, rewind/seek, kill/signal/owns, and stream attachment commands.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -24,15 +23,14 @@ use apack_proto::types::{
     ViewportHint,
 };
 use apack_vt_ghostty::{GhosttyConfig, GhosttyEngine};
-use apack_wal::{WalReader, WalWorker, WalWriter};
+use apack_wal::{WalWorker, WalWriter};
 
 use crate::config::AUTH_KEY_ENV;
-use crate::{fill_random, now_unix_ms};
+use crate::now_unix_ms;
 
+use super::opening::{RewoundRecording, SpawnRecordings};
 use super::protocol::ShardCmdPermit;
-use super::replay::{
-    build_keyframe_engine, maybe_rollover_wal, read_moment, replaying_machine, restore_machine_from_dir,
-};
+use super::replay::{build_keyframe_engine, maybe_rollover_wal, read_moment, replaying_machine, restore_machine};
 use super::{DEFAULT_SCROLLBACK_LINES, End, LivePty, LiveSession, ReactorEvent, ShardRunner};
 
 impl ShardRunner {
@@ -54,6 +52,23 @@ impl ShardRunner {
             self.send_error(conn, StreamId::CONTROL, req_id, ErrorCode::Busy, "broker is shutting down", permit);
             return;
         }
+        if spec.restore_from.is_some() || spec.record_dir.is_some() {
+            self.open_for_spawn(session_id, conn, req_id, Box::new(spec), permit);
+        } else {
+            self.start_session(session_id, conn, req_id, spec, SpawnRecordings::default(), permit);
+        }
+    }
+
+    /// Starts the session `spec` asks for, once the recordings it names are open.
+    pub(super) fn start_session(
+        &mut self,
+        session_id: SessionId,
+        conn: ConnId,
+        req_id: RequestId,
+        spec: SpawnSpec,
+        recordings: SpawnRecordings,
+        permit: Option<Arc<ShardCmdPermit>>,
+    ) {
         let scrollback_lines = resolve_scrollback_lines(spec.scrollback_limit);
         let mut vt_cfg = GhosttyConfig::new(spec.size);
         vt_cfg.cell_px = spec.cell_px;
@@ -78,11 +93,10 @@ impl ShardRunner {
         // Optional dual-layer restoration BEFORE spawning the live shell: the keyframe now, its
         // records replayed by the shard within the session's VT budget, the shell's output after them.
         let mut replay = None;
-        if let Some(restore_dir) = &spec.restore_from {
-            match restore_machine_from_dir(
+        if let Some(slice) = recordings.restored {
+            match restore_machine(
                 &mut machine,
-                Path::new(restore_dir),
-                &self.shared.wal_registry,
+                slice,
                 &self.shared.engine_abi_hash,
                 &self.shared.image_store,
                 scrollback_lines,
@@ -90,7 +104,7 @@ impl ShardRunner {
                 spec.size,
                 spec.cell_px,
             ) {
-                Ok(pending) => replay = pending,
+                Ok(pending) => replay = Some(pending),
                 Err(err) => {
                     self.emit(ReactorEvent::SpawnOrRewindFailed);
                     self.send_error(
@@ -107,37 +121,9 @@ impl ShardRunner {
         }
 
         // Optional segmented WAL recording setup.
-        let created_ms = now_unix_ms();
-        let wal = if let Some(record_dir) = &spec.record_dir {
-            let mut uuid = [0u8; 16];
-            if let Err(err) = fill_random(&mut uuid) {
-                self.emit(ReactorEvent::SpawnOrRewindFailed);
-                self.send_error(conn, StreamId::CONTROL, req_id, ErrorCode::Pty, &err, permit);
-                return;
-            }
-            match WalWriter::open_or_create(
-                record_dir,
-                uuid,
-                created_ms,
-                self.shared.wal_config,
-                self.shared.wal_registry.clone(),
-            ) {
-                Ok(writer) => Some(self.spawn_wal(writer)),
-                Err(err) => {
-                    self.emit(ReactorEvent::SpawnOrRewindFailed);
-                    self.send_error(
-                        conn,
-                        StreamId::CONTROL,
-                        req_id,
-                        ErrorCode::Pty,
-                        &format!("recording failed: {err}"),
-                        permit,
-                    );
-                    return;
-                }
-            }
-        } else {
-            None
+        let (wal, created_ms) = match recordings.writer {
+            Some((writer, opened_ms)) => (Some(self.spawn_wal(writer)), opened_ms),
+            None => (None, now_unix_ms()),
         };
 
         // Spawn OS PTY process. Never leak `AUTH_KEY_ENV` or `spec.marks_key` into child env!
@@ -166,29 +152,38 @@ impl ShardRunner {
             }
         };
 
-        // Register PTY with shard multiplexer; kill & reap child if registration fails.
+        // Wake the shard when the shell exits. PTY EOF does not always follow it: a job it left running
+        // can hold the terminal open, and ConPTY stays open for as long as the broker holds it.
+        let wake = self.self_wake.clone();
+        let watched: Result<apack_os::pty::PtyMaster, (apack_os::pty::PtyMaster, ErrorCode, String)> =
+            match spawned.on_leader_exit(move || wake.wake()) {
+                Ok(()) => Ok(spawned.master),
+                Err(err) => Err((spawned.master, err.error_code(), err.to_string())),
+            };
+
+        // Register PTY with shard multiplexer; kill & reap child if it, or the watch above, fails.
         // Keep `master` alive until the child is terminated on Windows (so `ClosePseudoConsole`
         // never blocks on a live child), and drop `master` BEFORE `child.wait()` on all platforms
         // so macOS/BSD `ttydrain()` releases any child waiting for unread master bytes (`L5`).
         #[cfg(unix)]
-        let live_pty: Result<LivePty, (apack_os::pty::PtyMaster, ErrorCode, String)> = {
+        let live_pty = watched.and_then(|master| {
             let token = PollToken(session_id.get());
-            match self.poller.register(token, spawned.master.fd(), Interest::READ) {
+            match self.poller.register(token, master.fd(), Interest::READ) {
                 Ok(()) => {
                     self.token_to_session.insert(token, session_id);
-                    Ok(LivePty::Unix { master: spawned.master, token, eof: false, write_broken: false })
+                    Ok(LivePty::Unix { master, token, eof: false, write_broken: false })
                 }
-                Err(err) => Err((spawned.master, ErrorCode::Pty, err.to_string())),
+                Err(err) => Err((master, ErrorCode::Pty, err.to_string())),
             }
-        };
+        });
 
         #[cfg(windows)]
-        let live_pty: Result<LivePty, (apack_os::pty::PtyMaster, ErrorCode, String)> = {
+        let live_pty = watched.and_then(|master| {
             let wake = self.self_wake.clone();
-            ConPtyBridge::start_returning_master(spawned.master, move || wake.wake())
+            ConPtyBridge::start_returning_master(master, move || wake.wake())
                 .map(|bridge| LivePty::Windows { bridge, eof: false, write_broken: false })
                 .map_err(|(master, err)| (master, err.error_code(), err.to_string()))
-        };
+        });
 
         let live_pty = match live_pty {
             Ok(pty) => pty,
@@ -309,7 +304,7 @@ impl ShardRunner {
         session_id: SessionId,
         conn: ConnId,
         req_id: RequestId,
-        record_dir: &str,
+        record_dir: String,
         at_ms: Option<u64>,
         permit: Option<Arc<ShardCmdPermit>>,
     ) {
@@ -318,64 +313,20 @@ impl ShardRunner {
             self.send_error(conn, StreamId::CONTROL, req_id, ErrorCode::Busy, "broker is shutting down", permit);
             return;
         }
-        let reader = match WalReader::open(record_dir, &self.shared.wal_registry) {
-            Ok(r) => r,
-            Err(err) => {
-                self.emit(ReactorEvent::SpawnOrRewindFailed);
-                self.send_error(
-                    conn,
-                    StreamId::CONTROL,
-                    req_id,
-                    ErrorCode::Pty,
-                    &format!("rewind failed: {err}"),
-                    permit,
-                );
-                return;
-            }
-        };
-        let Some((first_ms, last_ms)) = reader.span() else {
-            self.emit(ReactorEvent::SpawnOrRewindFailed);
-            self.send_error(
-                conn,
-                StreamId::CONTROL,
-                req_id,
-                ErrorCode::Malformed,
-                "recording contains no segments",
-                permit,
-            );
-            return;
-        };
-        let target_ms = at_ms.map_or(last_ms, |t| first_ms.saturating_add(t).min(last_ms));
+        self.open_for_rewind(session_id, conn, req_id, record_dir, at_ms, permit);
+    }
+
+    /// Starts the rewound session that shows `recording`, once it is open.
+    pub(super) fn start_rewound(
+        &mut self,
+        session_id: SessionId,
+        conn: ConnId,
+        req_id: RequestId,
+        recording: RewoundRecording,
+        permit: Option<Arc<ShardCmdPermit>>,
+    ) {
+        let RewoundRecording { reader, slice, first_ms, last_ms, target_ms } = recording;
         let duration_ms = last_ms.saturating_sub(first_ms);
-
-        let (slice, target_ms) = match read_moment(&reader, target_ms, &self.shared.image_store) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                self.emit(ReactorEvent::SpawnOrRewindFailed);
-                self.send_error(
-                    conn,
-                    StreamId::CONTROL,
-                    req_id,
-                    ErrorCode::Malformed,
-                    "recording has no seek slice",
-                    permit,
-                );
-                return;
-            }
-            Err(err) => {
-                self.emit(ReactorEvent::SpawnOrRewindFailed);
-                self.send_error(
-                    conn,
-                    StreamId::CONTROL,
-                    req_id,
-                    ErrorCode::Pty,
-                    &format!("rewind read failed: {err}"),
-                    permit,
-                );
-                return;
-            }
-        };
-
         let fresh_engine = match build_keyframe_engine(
             &slice,
             &self.shared.engine_abi_hash,

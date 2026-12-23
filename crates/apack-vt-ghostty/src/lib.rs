@@ -13,6 +13,8 @@ pub mod placeholders;
 pub mod rows;
 
 #[cfg(test)]
+mod command_tests;
+#[cfg(test)]
 mod tests;
 
 pub use engine::{GhosttyConfig, GhosttyEngine, NAMED_PROBE_ABANDON, NamedImageProbe, VtFeatures, features};

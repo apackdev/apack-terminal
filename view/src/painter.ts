@@ -89,12 +89,17 @@ export interface Scene {
  * draws another way — on the GPU, say — gives a view its own, and a view does not know which it holds.
  */
 export interface Painter {
+  /**
+   * What it draws on now. A painter whose canvas can no longer be drawn on puts another in its place on
+   * the page, so this is asked for when it is needed, not kept.
+   */
   readonly canvas: HTMLCanvasElement
   /** One cell as last measured: by `resize` for the display it names, and by `setFont` */
   readonly metrics: Metrics
   /**
    * The view is `columns` by `rows` cells, on a display with `pixelRatio` device pixels to a CSS pixel.
-   * `gutter` is a strip of that many pixels left of the first column, which rows are not drawn in.
+   * `gutter` is a strip of that many pixels left of the first column, which rows are not drawn in. It is
+   * drawn as `snapped` makes it, so the columns after it start on a device pixel.
    */
   resize(columns: number, rows: number, pixelRatio: number, gutter?: number): void
   /** Draws in another typeface from here on, with cells measured for it */
@@ -122,6 +127,11 @@ export function css(color: number, alpha = 1): string {
 /** The CSS font shorthand for a character of this weight and slant */
 export function fontOf(font: Font, bold: boolean, italic: boolean): string {
   return `${italic ? 'italic ' : ''}${bold ? 'bold ' : ''}${font.size}px ${font.family}`
+}
+
+/** `length` CSS pixels, rounded to a whole number of device pixels */
+export function snapped(length: number, pixelRatio: number): number {
+  return Math.round(length * pixelRatio) / pixelRatio
 }
 
 /**

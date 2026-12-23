@@ -82,7 +82,8 @@ export interface PointerHost {
   readonly store: RowStore
   readonly viewport: Viewport
   readonly selection: Selection
-  readonly gutter: number
+  /** The gutter as it is drawn. */
+  gutter(): number
   readonly mac: boolean
   readonly detectors: readonly Detector[]
   readonly clock: Clock
@@ -276,7 +277,7 @@ export class PointerController {
   private pointIn(point: Point): { x: number; y: number } {
     const box = this.cachedBox ?? this.refreshBox()
     return {
-      x: (point.clientX - box.left) / box.scaleX - this.host.gutter,
+      x: (point.clientX - box.left) / box.scaleX - this.host.gutter(),
       y: (point.clientY - box.top) / box.scaleY,
     }
   }

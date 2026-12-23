@@ -962,7 +962,7 @@ interface Subscription {
   pendingEnded: SessionEvent | null
 }
 
-/** A screen change invalidates command coordinates, as in MarksTracker.on_epoch_change. */
+/** Line numbers count from the top of one screen, so a screen change makes the ones a view holds name other rows. */
 function withoutCommandLines(record: CommandRecord): CommandRecord {
   if (record.promptLine === null && record.outputLine === null && record.endLine === null) return record
   return { ...record, promptLine: null, outputLine: null, endLine: null }
@@ -1392,8 +1392,10 @@ export class BrokerSessionSource implements TerminalSource {
       case 'commandFinished':
       case 'cwdChanged':
         if (msg.kind === 'commandStarted' || msg.kind === 'commandFinished') {
-          // A screen change can overtake a queued finish. MarksTracker can add
-          // a new end line, but never restores the old prompt or output lines.
+          // A screen change can overtake a queued finish, whose lines are then the
+          // old screen's. An event carries no epoch, so a finish that names the
+          // start lines this command lost is not trusted with any: the reply to
+          // the request that follows a screen change has the current ones.
           const prior = this.commandHistory.get(msg.record.id)
           if (msg.kind === 'commandFinished' && prior?.outcome.kind === 'running'
             && prior.outputLine === null && (msg.record.outputLine !== null || msg.record.promptLine !== null)) {

@@ -77,6 +77,7 @@ mod win_shard_tests {
             tearing_down_all: false,
             detached_before_attach: HashSet::new(),
             in_flight_spawn: None,
+            openings: Default::default(),
             in_flight_list: None,
         };
         assert!(!runner.drain_windows_ptys(1));
@@ -386,6 +387,7 @@ mod image_source_shard_tests {
             tearing_down_all: false,
             detached_before_attach: HashSet::new(),
             in_flight_spawn: None,
+            openings: Default::default(),
             in_flight_list: None,
         };
         (runner, rrx)
@@ -3143,6 +3145,93 @@ mod image_source_shard_tests {
         );
     }
 
+    /// The shell's exit itself wakes the shard. Its PTY is taken out of the poller here, as if a job it
+    /// left running held the terminal open, so nothing else can.
+    #[cfg(unix)]
+    #[test]
+    fn a_shells_exit_wakes_its_shard_without_an_eof() {
+        let (mut runner, rx) = make_test_runner();
+        let sid = SessionId::new(8).unwrap();
+        let spec = apack_proto::messages::SpawnSpec {
+            argv: ["/bin/sh", "-c", "sleep 0.3; exit 7"].map(String::from).to_vec(),
+            cwd: None,
+            env: Vec::new(),
+            size: GridSize::new(80, 24).unwrap(),
+            cell_px: CellPx { width: 8, height: 16 },
+            scrollback_limit: 100,
+            marks_key: None,
+            resize_policy: ResizePolicy::LatestActive,
+            record_dir: None,
+            restore_from: None,
+            image_files: false,
+            kept: false,
+        };
+        runner.handle_spawn(sid, ConnId::new(1).unwrap(), RequestId::from_raw(1), spec, None);
+        let Some(LivePty::Unix { token, .. }) = runner.sessions[&sid].pty else {
+            panic!("the shell did not start");
+        };
+        runner.poller.deregister(token).unwrap();
+        runner.run_tier2(now_monotonic_ms());
+        assert!(runner.sessions.contains_key(&sid), "it has not exited yet");
+
+        let began = Instant::now();
+        runner.poller.poll(&mut Vec::new(), Some(Duration::from_secs(15))).unwrap();
+        assert!(began.elapsed() < Duration::from_secs(10), "nothing woke the shard");
+        runner.run_tier2(now_monotonic_ms());
+        assert!(!runner.sessions.contains_key(&sid), "the woken shard ends the session");
+        assert!(rx.try_iter().any(|event| matches!(event, ReactorEvent::SessionEnded { session } if session == sid)));
+    }
+
+    /// A leader something else has reaped can never be waited for: its session ends, its status unknown,
+    /// rather than being asked for on every turn from then on.
+    #[test]
+    fn a_shell_that_can_no_longer_be_waited_for_ends_its_session() {
+        #[derive(Debug)]
+        struct ReapedElsewhere;
+        impl portable_pty::ChildKiller for ReapedElsewhere {
+            fn kill(&mut self) -> std::io::Result<()> {
+                panic!("its process ID may be another process's by now");
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(Self)
+            }
+        }
+        impl portable_pty::Child for ReapedElsewhere {
+            fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+                Err(std::io::Error::other("no child processes"))
+            }
+            fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+                Err(std::io::Error::other("no child processes"))
+            }
+            fn process_id(&self) -> Option<u32> {
+                None
+            }
+            #[cfg(windows)]
+            fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+                None
+            }
+        }
+        let (mut runner, rx) = make_test_runner();
+        let (sid, conn) = (SessionId::new(9).unwrap(), ConnId::new(1).unwrap());
+        insert_image_session(&mut runner, sid, false);
+        attach_raw(&mut runner, sid, conn, StreamAttachmentId::new(1).unwrap(), apack_proto::types::SubFlags::EVENTS);
+        let sess = runner.sessions.get_mut(&sid).unwrap();
+        sess.child = Some(Box::new(ReapedElsewhere));
+        sess.killer = Some(Box::new(ReapedElsewhere));
+        runner.run_tier2(now_monotonic_ms());
+        assert!(!runner.sessions.contains_key(&sid));
+        let exits: Vec<_> = rx
+            .try_iter()
+            .filter_map(|event| match event {
+                ReactorEvent::PushEvent { msg: BrokerMsg::Exited { exit_code, signal, .. }, .. } => {
+                    Some((exit_code, signal))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exits, [(None, None)]);
+    }
+
     /// Audit B3: at exit, the PTY's tail is read only once the backlog is fed (so the backlog holds
     /// at most one tail), and a tail the turn has no budget for is fed before the session ends.
     #[cfg(unix)]
@@ -3295,7 +3384,7 @@ mod image_source_shard_tests {
         }
 
         let (sid, conn) = (SessionId::new(50).unwrap(), ConnId::new(1).unwrap());
-        runner.handle_rewind(sid, conn, RequestId::from_raw(1), dir.to_str().unwrap(), Some(0), None);
+        rewind(&mut runner, sid, conn, RequestId::from_raw(1), dir.to_str().unwrap(), Some(0), None);
         assert_eq!(sent_offsets(&rx), vec![0]);
         assert!(runner.sessions[&sid].rewind_reader.is_some());
         let canonical = std::fs::canonicalize(&dir).unwrap();
@@ -3319,6 +3408,254 @@ mod image_source_shard_tests {
             vec![(oldest_left - 1) * 100],
             "a seek into evicted history lands on the oldest keyframe left"
         );
+    }
+
+    /// Runs what the recordings being opened hand back, until every request for one is answered.
+    fn finish_openings(runner: &mut ShardRunner) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while runner.openings.waiting() != 0 {
+            assert!(Instant::now() < deadline, "an opened recording must be handed back");
+            let next = runner.mailbox.lock().unwrap().pop_priority();
+            match next {
+                Some((cmd, permit)) => {
+                    if let ShardCmd::RecordingOpened { opened: Ok(opened), .. } = &cmd {
+                        assert!(format!("{opened:?}").starts_with("OpenedRecording::For"));
+                    }
+                    runner.handle_cmd(cmd, permit);
+                }
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    }
+
+    /// Rewinds the recording in `dir`, waiting for it to be opened.
+    fn rewind(
+        runner: &mut ShardRunner,
+        sid: SessionId,
+        conn: ConnId,
+        req_id: RequestId,
+        dir: &str,
+        at_ms: Option<u64>,
+        permit: Option<Arc<ShardCmdPermit>>,
+    ) {
+        runner.handle_rewind(sid, conn, req_id, dir.to_owned(), at_ms, permit);
+        finish_openings(runner);
+    }
+
+    /// Starts restoring `machine` from the end of the recording in `dir`, as `Spawn { restore_from }` does.
+    #[allow(clippy::too_many_arguments)]
+    fn restore_machine_from_dir(
+        machine: &mut SessionMachine<GhosttyEngine>,
+        dir: &std::path::Path,
+        registry: &RecordingRegistry,
+        abi_hash: &[u8; 32],
+        image_store: &Arc<Mutex<ImageStore>>,
+        scrollback_lines: usize,
+        live_marks_key: Option<apack_proto::types::MarksKey>,
+        target_size: GridSize,
+        target_cell_px: CellPx,
+    ) -> Result<Option<super::super::replay::PendingReplay>, String> {
+        use super::super::replay::{read_latest, restore_machine};
+        let Some(slice) = read_latest(dir, registry, image_store).map_err(|err| err.to_string())? else {
+            return Ok(None);
+        };
+        restore_machine(
+            machine,
+            slice,
+            abi_hash,
+            image_store,
+            scrollback_lines,
+            live_marks_key,
+            target_size,
+            target_cell_px,
+        )
+        .map(Some)
+        .map_err(|err| err.to_string())
+    }
+
+    fn recorded_spec(
+        dir: Option<&std::path::Path>,
+        restore: Option<&std::path::Path>,
+    ) -> apack_proto::messages::SpawnSpec {
+        let argv =
+            if cfg!(windows) { ["cmd.exe", "/C", "ping -n 10 127.0.0.1 >nul"] } else { ["/bin/sh", "-c", "sleep 10"] };
+        let named = |dir: &std::path::Path| dir.to_string_lossy().into_owned();
+        apack_proto::messages::SpawnSpec {
+            argv: argv.map(String::from).to_vec(),
+            cwd: None,
+            env: Vec::new(),
+            size: GridSize::new(80, 24).unwrap(),
+            cell_px: CellPx { width: 8, height: 16 },
+            scrollback_limit: 100,
+            marks_key: None,
+            resize_policy: ResizePolicy::LatestActive,
+            record_dir: dir.map(named),
+            restore_from: restore.map(named),
+            image_files: false,
+            kept: false,
+        }
+    }
+
+    type Answers = Vec<(RequestId, Result<(), ErrorCode>)>;
+
+    /// The errors and starts answered so far for `Spawn`s and `Rewind`s, by request, and how many of
+    /// them the reactor was told have failed.
+    fn answered(rx: &mpsc::Receiver<ReactorEvent>) -> (Answers, usize) {
+        let (mut answers, mut failed) = (Vec::new(), 0);
+        for event in rx.try_iter() {
+            match event {
+                ReactorEvent::SpawnOrRewindFailed => failed += 1,
+                ReactorEvent::SendMsg { req_id, msg: BrokerMsg::Error { code, .. }, .. } => {
+                    answers.push((req_id, Err(code)));
+                }
+                ReactorEvent::SendMsg {
+                    req_id, msg: BrokerMsg::Spawned { .. } | BrokerMsg::Rewound { .. }, ..
+                } => {
+                    answers.push((req_id, Ok(())));
+                }
+                _ => {}
+            }
+        }
+        (answers, failed)
+    }
+
+    /// A recording of one segment in `dir` whose writer has finished with it but not yet let go of it,
+    /// as on a slow disk. Dropping what is returned lets go.
+    fn closing_recording(runner: &ShardRunner, dir: &std::path::Path) -> apack_wal::WriterClaim {
+        let registry = &runner.shared.wal_registry;
+        let mut writer =
+            apack_wal::WalWriter::open_or_create(dir, [3; 16], 1_000, WalConfig::default(), registry.clone()).unwrap();
+        writer.start_segment_with_keyframe(1_000, &blank_keyframe()).unwrap();
+        writer.record_output(1_001, b"KEPT", true).unwrap();
+        writer.seal_active().unwrap();
+        drop(writer);
+        let claim = registry.claim_writer(dir).unwrap();
+        claim.mark_finishing();
+        claim
+    }
+
+    /// A recording still being closed is waited for, but only by the requests that name it: the shard
+    /// goes on running its other sessions meanwhile.
+    #[test]
+    fn a_recording_still_being_closed_holds_up_only_the_requests_that_name_it() {
+        let (mut runner, rx) = make_test_runner();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("rec");
+        let closing = closing_recording(&runner, &dir);
+        let conn = ConnId::new(1).unwrap();
+        let (rewound, restored, bystander) =
+            (SessionId::new(31).unwrap(), SessionId::new(32).unwrap(), SessionId::new(33).unwrap());
+        insert_image_session(&mut runner, bystander, false);
+
+        let began = Instant::now();
+        runner.handle_cmd(
+            ShardCmd::Rewind {
+                session_id: rewound,
+                conn,
+                req_id: RequestId::from_raw(1),
+                record_dir: dir.to_string_lossy().into_owned(),
+                at_ms: None,
+            },
+            None,
+        );
+        runner.handle_cmd(
+            ShardCmd::Spawn {
+                session_id: restored,
+                conn,
+                req_id: RequestId::from_raw(2),
+                spec: Box::new(recorded_spec(Some(&dir), Some(&dir))),
+            },
+            None,
+        );
+        runner.ingest_pty_bytes(bystander, b"STILL_DRAWN");
+        runner.drain_mailbox();
+        assert!(cursor_text(&runner, bystander).contains("STILL_DRAWN"));
+        assert!(began.elapsed() < Duration::from_secs(4), "the shard waited for the recording");
+        assert_eq!(answered(&rx), (Vec::new(), 0), "neither can be answered yet");
+        assert_eq!(runner.openings.waiting(), 2);
+
+        drop(closing);
+        finish_openings(&mut runner);
+        let (mut answers, failed) = answered(&rx);
+        answers.sort_by_key(|(req_id, _)| req_id.raw());
+        assert_eq!(answers, [(RequestId::from_raw(1), Ok(())), (RequestId::from_raw(2), Ok(()))]);
+        assert_eq!(failed, 0);
+        finish_replays(&mut runner);
+        for sid in [rewound, restored] {
+            assert!(cursor_text(&runner, sid).contains("KEPT"), "{sid:?}");
+        }
+        assert!(runner.shared.wal_registry.is_claimed(&dir), "the new shell is recorded");
+        runner.force_drop_session(restored);
+    }
+
+    /// Requests waiting for a recording when the broker shuts down, or the shard fails, are answered
+    /// then, once each, and what is opened for them afterwards is let go of.
+    #[test]
+    fn requests_waiting_for_a_recording_are_refused_when_the_shard_ends() {
+        for shutting_down in [true, false] {
+            let (mut runner, rx) = make_test_runner();
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("rec");
+            let closing = closing_recording(&runner, &dir);
+            let registry = runner.shared.wal_registry.clone();
+            runner.handle_cmd(
+                ShardCmd::Spawn {
+                    session_id: SessionId::new(41).unwrap(),
+                    conn: ConnId::new(1).unwrap(),
+                    req_id: RequestId::from_raw(1),
+                    spec: Box::new(recorded_spec(Some(&dir), None)),
+                },
+                None,
+            );
+            assert_eq!(answered(&rx), (Vec::new(), 0));
+            if shutting_down {
+                runner.handle_cmd(ShardCmd::TeardownAll, None);
+                assert_eq!(answered(&rx), (vec![(RequestId::from_raw(1), Err(ErrorCode::Busy))], 1));
+            }
+            drop(closing);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while runner.mailbox.lock().unwrap().is_empty() {
+                assert!(Instant::now() < deadline, "what was opened is handed back all the same");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(registry.is_claimed(&dir), "it was opened");
+            if shutting_down {
+                runner.drain_mailbox();
+                assert_eq!(answered(&rx), (Vec::new(), 0), "answered only once");
+            } else {
+                runner.mailbox.lock().unwrap().push_back(ShardCmd::Shutdown, None);
+                runner.fail();
+                assert_eq!(answered(&rx), (vec![(RequestId::from_raw(1), Err(ErrorCode::Busy))], 1));
+            }
+            assert!(!registry.is_claimed(&dir), "and let go of");
+            assert!(runner.sessions.is_empty());
+        }
+    }
+
+    /// However many recordings are asked for at once, a shard has a bounded number of threads opening
+    /// them, and every request is answered.
+    #[test]
+    fn recordings_past_the_most_opened_at_once_wait_their_turn() {
+        use super::super::opening::MAX_OPENING;
+        let (mut runner, rx) = make_test_runner();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("rec");
+        let closing = closing_recording(&runner, &dir);
+        let asked = MAX_OPENING as u32 + 3;
+        for n in 1..=asked {
+            let sid = SessionId::new(u64::from(n)).unwrap();
+            let record_dir = dir.to_string_lossy().into_owned();
+            runner.handle_rewind(sid, ConnId::new(1).unwrap(), RequestId::from_raw(n), record_dir, None, None);
+        }
+        assert_eq!(runner.openings.running(), MAX_OPENING);
+        assert_eq!(runner.openings.waiting(), asked as usize);
+        drop(closing);
+        finish_openings(&mut runner);
+        assert_eq!(runner.openings.running(), 0);
+        let (mut answers, failed) = answered(&rx);
+        answers.sort_by_key(|(req_id, _)| req_id.raw());
+        assert_eq!(answers, (1..=asked).map(|n| (RequestId::from_raw(n), Ok(()))).collect::<Vec<_>>());
+        assert_eq!(failed, 0);
     }
 
     /// Runs turns until no session is replaying a recording; returns how many it took.
@@ -3518,7 +3855,8 @@ mod image_source_shard_tests {
             );
 
             let rewound = SessionId::new(81 + 3 * n).unwrap();
-            runner.handle_rewind(
+            rewind(
+                &mut runner,
                 rewound,
                 ConnId::new(1).unwrap(),
                 RequestId::from_raw(1),
@@ -3536,7 +3874,7 @@ mod image_source_shard_tests {
             let restored = SessionId::new(82 + 3 * n).unwrap();
             insert_image_session(&mut runner, restored, false);
             let sess = runner.sessions.get_mut(&restored).unwrap();
-            sess.replay = super::super::replay::restore_machine_from_dir(
+            sess.replay = restore_machine_from_dir(
                 &mut sess.machine,
                 &rec,
                 &runner.shared.wal_registry,
@@ -3613,7 +3951,8 @@ mod image_source_shard_tests {
         assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));
 
         let rewound = SessionId::new(91).unwrap();
-        runner.handle_rewind(
+        rewind(
+            &mut runner,
             rewound,
             ConnId::new(1).unwrap(),
             RequestId::from_raw(1),
@@ -3731,7 +4070,7 @@ mod image_source_shard_tests {
         let restored = SessionId::new(71).unwrap();
         insert_image_session(&mut runner, restored, false);
         let sess = runner.sessions.get_mut(&restored).unwrap();
-        sess.replay = super::super::replay::restore_machine_from_dir(
+        sess.replay = restore_machine_from_dir(
             &mut sess.machine,
             &rec,
             &runner.shared.wal_registry,
@@ -3787,7 +4126,7 @@ mod image_source_shard_tests {
 
         let (a, b) = (ConnId::new(1).unwrap(), ConnId::new(2).unwrap());
         let rewound = SessionId::new(81).unwrap();
-        runner.handle_rewind(rewound, a, RequestId::from_raw(1), rec.to_str().unwrap(), None, None);
+        rewind(&mut runner, rewound, a, RequestId::from_raw(1), rec.to_str().unwrap(), None, None);
         assert!(runner.sessions[&rewound].replay.is_some());
         let missing = SessionId::new(99).unwrap();
         let owns = |session_id, conn, n| ShardCmd::Owns {
@@ -3952,7 +4291,7 @@ mod image_source_shard_tests {
 
         let rewound = SessionId::new(62).unwrap();
         let conn = ConnId::new(1).unwrap();
-        runner.handle_rewind(rewound, conn, RequestId::from_raw(1), rec.to_str().unwrap(), None, None);
+        rewind(&mut runner, rewound, conn, RequestId::from_raw(1), rec.to_str().unwrap(), None, None);
         assert!(runner.sessions[&rewound].replay.is_some(), "a rewind replays in later turns");
         assert_eq!(runner.compute_wait_timeout(crate::now_monotonic_ms()), Duration::ZERO, "which come at once");
         let (turns, in_storm, in_resizes) = drive(&mut runner, rewound);
@@ -3974,7 +4313,7 @@ mod image_source_shard_tests {
         let restored = SessionId::new(63).unwrap();
         insert_image_session(&mut runner, restored, false);
         let sess = runner.sessions.get_mut(&restored).unwrap();
-        sess.replay = super::super::replay::restore_machine_from_dir(
+        sess.replay = restore_machine_from_dir(
             &mut sess.machine,
             &rec,
             &runner.shared.wal_registry,
@@ -4013,7 +4352,7 @@ mod image_source_shard_tests {
         let sess = runner.sessions.get_mut(&recorded).unwrap();
         sess.wal = Some(apack_wal::WalWorker::spawn(writer));
         sess.pending_wal_rollover = true;
-        sess.replay = super::super::replay::restore_machine_from_dir(
+        sess.replay = restore_machine_from_dir(
             &mut sess.machine,
             &rec,
             &runner.shared.wal_registry,
@@ -4042,7 +4381,7 @@ mod image_source_shard_tests {
         assert!(!runner.sessions.contains_key(&recorded), "once replayed, the exited session ends");
         assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));
         let rewound = SessionId::new(65).unwrap();
-        runner.handle_rewind(rewound, conn, RequestId::from_raw(3), rec2.to_str().unwrap(), None, None);
+        rewind(&mut runner, rewound, conn, RequestId::from_raw(3), rec2.to_str().unwrap(), None, None);
         finish_replays(&mut runner);
         assert!(cursor_text(&runner, rewound).contains("AFTER_RESIZES"), "{:?}", cursor_text(&runner, rewound));
     }
@@ -4696,7 +5035,7 @@ mod image_source_shard_tests {
         let engine = apack_vt_ghostty::GhosttyEngine::new(cfg).unwrap();
         let mut machine =
             SessionMachine::new(sid_live, engine, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
-        let pending = super::super::replay::restore_machine_from_dir(
+        let pending = restore_machine_from_dir(
             &mut machine,
             &rec_dir,
             &runner.shared.wal_registry,
@@ -5058,7 +5397,7 @@ mod image_source_shard_tests {
         // 6. Mutant kill for `replay.rs:692`: rewound recording (`then_live: None`) ending inside
         //    an unclosed APC must NOT inject CAN (only live restore does).
         let sid_rew_unclosed = SessionId::new(205).unwrap();
-        runner.handle_rewind(sid_rew_unclosed, conn_ro, RequestId::from_raw(88), rec_dir.to_str().unwrap(), None, None);
+        rewind(&mut runner, sid_rew_unclosed, conn_ro, RequestId::from_raw(88), rec_dir.to_str().unwrap(), None, None);
         let mut t_rew = 1u64;
         while runner.sessions[&sid_rew_unclosed].replay.is_some() {
             t_rew += 1;
@@ -5143,7 +5482,7 @@ mod image_source_shard_tests {
         assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));
 
         let sid_l1_rew = SessionId::new(208).unwrap();
-        runner.handle_rewind(sid_l1_rew, conn_ro, RequestId::from_raw(89), l1_rec.to_str().unwrap(), None, None);
+        rewind(&mut runner, sid_l1_rew, conn_ro, RequestId::from_raw(89), l1_rec.to_str().unwrap(), None, None);
         while runner.sessions[&sid_l1_rew].replay.is_some() {
             t_rew += 1;
             runner.turn = t_rew;
@@ -5224,7 +5563,8 @@ mod image_source_shard_tests {
             "rollover must happen BEFORE ingesting tail so TAIL_IN_NEW_SEGMENT is recorded as Output in the new segment"
         );
         let sid_shed_rew = SessionId::new(213).unwrap();
-        runner.handle_rewind(
+        rewind(
+            &mut runner,
             sid_shed_rew,
             conn_ro,
             RequestId::from_raw(90),
@@ -5534,9 +5874,10 @@ mod image_source_shard_tests {
         let mut events = Vec::new();
         let dl = Instant::now() + Duration::from_secs(3);
         let mut saw_slave_close = false;
+        let mut exit_said = false;
         while Instant::now() < dl && !saw_slave_close {
             events.clear();
-            let _ = runner.poller.poll(&mut events, Some(Duration::from_millis(50)));
+            exit_said |= runner.poller.poll(&mut events, Some(Duration::from_millis(50))).expect("poll");
             saw_slave_close = events.iter().any(|ev| ev.hangup);
             if !saw_slave_close && !events.is_empty() {
                 std::thread::sleep(Duration::from_millis(5));
@@ -5580,7 +5921,7 @@ mod image_source_shard_tests {
         // 3. Poll with `Interest::WRITE` armed on the hung-up paused PTY and feed the real OS event
         //    into `handle_unix_poll_events`.
         events.clear();
-        runner.poller.poll(&mut events, Some(Duration::from_millis(200))).expect("poll hangup");
+        exit_said |= runner.poller.poll(&mut events, Some(Duration::from_millis(200))).expect("poll hangup");
         assert!(events.iter().any(|ev| ev.hangup), "expected ev.hangup with Interest::WRITE armed: {events:?}");
         runner.handle_unix_poll_events(&events);
 
@@ -5599,6 +5940,10 @@ mod image_source_shard_tests {
             );
         }
         events.clear();
+        // The shell's exit wakes the poller too, once, and can be as late as this.
+        if !exit_said {
+            assert!(runner.poller.poll(&mut events, Some(Duration::from_secs(10))).expect("poll exit"), "{events:?}");
+        }
         let t0 = Instant::now();
         runner.poller.poll(&mut events, Some(Duration::from_millis(120))).expect("poll idle");
         let elapsed = t0.elapsed();

@@ -15,8 +15,8 @@ use crate::{KITTY_TRANSFER_MAX_BYTES, MAX_FEED_SLICE_BYTES, MAX_IMAGE_PLACEMENTS
 use super::ffi_queries::{
     copy_kitty_pixels, handle_at_ground, hash_viewport_row, placement_counts, placement_total, query_alt_screen,
     query_graphics, query_image_generation, query_image_generation_by_id, query_images_generation,
-    query_mouse_tracking, query_palette_overrides, query_scrollback_rows, read_placement_u32, read_u16,
-    track_active_top, tracked_screen_row, viewport_row_has_placeholder,
+    query_mouse_tracking, query_palette_overrides, query_scrollback_rows, read_placement_u32, track_active_top,
+    tracked_screen_row, viewport_row_has_placeholder,
 };
 use super::vt_impl::coalesce_feed_events;
 use super::{ApcState, GhosttyEngine, NamedImageProbe};
@@ -49,6 +49,7 @@ impl GhosttyEngine {
         let after_sb = query_scrollback_rows(self.handle);
         if after_alt != self.alt_screen {
             self.alt_screen = after_alt;
+            self.anchors.switch_screen();
             self.scrollback_lines = after_sb;
             self.first_active_line = if after_alt { 0 } else { after_sb };
             let first = self.first_active_line;
@@ -1069,17 +1070,17 @@ impl GhosttyEngine {
                 None
             };
 
-            // Synchronize scroll / alt-screen epoch BEFORE stamping cursor_line on callbacks from this slice!
+            // Synchronize the screen BEFORE anchoring the marks of this slice: an anchor is of the one now showing.
             let mut pending = self.callbacks.with_mut(|cb| std::mem::take(&mut cb.events));
             let mut post_events = Vec::new();
             total_scrolled =
                 total_scrolled.saturating_add(self.update_scroll_and_screen(&mut raw_events, &mut post_events));
-            let cur_y = read_u16(self.handle, sys::TerminalData::CURSOR_Y).unwrap_or(0);
-            let abs_cursor_line = self.first_active_line.saturating_add(u64::from(cur_y));
+            // A slice ends where an OSC does, so its marks all arrived with the cursor where it is now.
+            let mut cursor = None;
             for ev in &mut pending {
                 match ev {
-                    VtEvent::Osc133 { cursor_line, .. } | VtEvent::Osc633 { cursor_line, .. } => {
-                        *cursor_line = abs_cursor_line;
+                    VtEvent::Osc133 { at, .. } | VtEvent::Osc633 { at, .. } => {
+                        *at = *cursor.get_or_insert_with(|| self.anchor_cursor());
                     }
                     VtEvent::SyncOutput(held) => {
                         self.sync_output_held = *held;

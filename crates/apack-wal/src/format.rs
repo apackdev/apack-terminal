@@ -775,6 +775,8 @@ pub fn encode_framed_record(at_ms: u64, record: &WalRecord, out: &mut Vec<u8>) -
 pub struct SegmentScan {
     /// All valid records decoded before footer or torn tail (record 0 is guaranteed `Keyframe`).
     pub records: Vec<TimedRecord>,
+    /// Byte offset of the end of record 0, the keyframe (`0` when there is no valid one).
+    pub keyframe_end: usize,
     /// Byte offset of the end of the last valid record (truncation point on crash recovery).
     pub valid_records_end: usize,
     /// Present iff a valid 72-byte [`SegmentFooter`] terminated the file cleanly and matched all records.
@@ -791,6 +793,7 @@ pub struct SegmentScan {
 pub fn scan_segment(bytes: &[u8]) -> SegmentScan {
     let mut records: Vec<TimedRecord> = Vec::new();
     let mut rest = bytes;
+    let mut keyframe_end = 0;
     let mut footer = None;
     let mut had_torn_tail = false;
 
@@ -823,6 +826,9 @@ pub fn scan_segment(bytes: &[u8]) -> SegmentScan {
                     had_torn_tail = true;
                     break;
                 }
+                if records.is_empty() {
+                    keyframe_end = consumed;
+                }
                 records.push(timed);
                 rest = &rest[consumed..];
             }
@@ -834,7 +840,7 @@ pub fn scan_segment(bytes: &[u8]) -> SegmentScan {
     }
 
     let valid_records_end = bytes.len() - rest.len();
-    SegmentScan { records, valid_records_end, footer, had_torn_tail }
+    SegmentScan { records, keyframe_end, valid_records_end, footer, had_torn_tail }
 }
 
 /// Decodes one framed record from the beginning of `bytes`, returning `(record, bytes_consumed)`.

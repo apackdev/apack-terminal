@@ -193,6 +193,26 @@ const DIR_FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_CLOEXEC;
 const LEAF_FLAGS: libc::c_int = FILE_FLAGS | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 const SUBDIR_FLAGS: libc::c_int = DIR_FLAGS | libc::O_NOFOLLOW;
 
+/// Opens a directory only to go through it, which takes search permission and not read permission.
+#[cfg(target_os = "linux")]
+const SEARCH_ONLY: libc::c_int = libc::O_PATH;
+#[cfg(target_vendor = "apple")]
+const SEARCH_ONLY: libc::c_int = libc::O_SEARCH;
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+const SEARCH_ONLY: libc::c_int = 0;
+
+/// Opens a directory with `open`, given the flags to do it with: `flags`, or if it may not be read (a
+/// `/home` of mode 0711), those and [`SEARCH_ONLY`], as opening a file by its full path would do.
+///
+/// Reading is asked for first because on Linux an `O_PATH` open does not mount an automount point.
+fn open_dir(flags: libc::c_int, open: impl Fn(libc::c_int) -> libc::c_int) -> libc::c_int {
+    let fd = open(flags);
+    if fd == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES) {
+        return open(flags | SEARCH_ONLY);
+    }
+    fd
+}
+
 #[cfg(target_os = "linux")]
 #[repr(C)]
 struct OpenHow {
@@ -251,7 +271,7 @@ fn fd_on_special_filesystem(fd: &OwnedFd, special: &[Device]) -> bool {
 
 fn open_abs_dir(path: &std::ffi::CStr) -> Option<OwnedFd> {
     // SAFETY: `path` is a valid C string; `open` returns a fresh fd or `-1`.
-    let fd = unsafe { libc::open(path.as_ptr(), DIR_FLAGS) };
+    let fd = open_dir(DIR_FLAGS, |flags| unsafe { libc::open(path.as_ptr(), flags) });
     if fd == -1 {
         return None;
     }
@@ -264,10 +284,10 @@ fn open_subdir_at(dirfd: &OwnedFd, name: &[u8]) -> SubdirOpen {
         return SubdirOpen::Failed;
     };
     #[cfg(target_os = "linux")]
-    let fd = open_component_at(dirfd, &c_name, SUBDIR_FLAGS, SUBDIR_RESOLVE);
+    let fd = open_dir(SUBDIR_FLAGS, |flags| open_component_at(dirfd, &c_name, flags, SUBDIR_RESOLVE));
     #[cfg(not(target_os = "linux"))]
     // SAFETY: `dirfd` is an open directory fd and `c_name` is a valid C string.
-    let fd = unsafe { libc::openat(dirfd.as_raw_fd(), c_name.as_ptr(), SUBDIR_FLAGS) };
+    let fd = open_dir(SUBDIR_FLAGS, |flags| unsafe { libc::openat(dirfd.as_raw_fd(), c_name.as_ptr(), flags) });
     if fd != -1 {
         // SAFETY: `fd != -1` is exclusively owned by this call.
         return SubdirOpen::Opened(unsafe { OwnedFd::from_raw_fd(fd) });
@@ -843,6 +863,62 @@ mod tests {
             assert!(!should_fallback_openat(-1, Some(libc::EACCES)));
             assert!(!should_fallback_openat(0, Some(libc::EPERM)));
             assert!(!should_fallback_openat(1, Some(libc::ENOSYS)));
+        }
+    }
+
+    /// Only a directory that may not be read is asked for a second time, and then only to be searched.
+    #[test]
+    fn a_directory_is_opened_to_be_searched_only_when_it_may_not_be_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = std::ffi::CString::new(tmp.path().join("missing").to_str().expect("utf-8")).expect("path");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let opened = open_dir(DIR_FLAGS, |flags| {
+            asked.borrow_mut().push(flags);
+            // SAFETY: `missing` is a NUL-terminated path, and nothing is created.
+            unsafe { libc::open(missing.as_ptr(), flags) }
+        });
+        assert_eq!(opened, -1);
+        assert_eq!(asked.take(), [DIR_FLAGS], "a directory that is not there is not there to be searched");
+        assert_eq!(open_dir(DIR_FLAGS, |flags| flags), DIR_FLAGS, "what the first open answered");
+    }
+
+    /// A file is reached through directories that may be searched but not read, as by its full path,
+    /// links and `..` among them, and not through one that may not be searched.
+    #[test]
+    fn a_file_under_a_directory_that_may_only_be_searched_is_opened() {
+        use std::io::Read;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(tmp.path()).expect("canonical");
+        let (home, me) = (root.join("home"), root.join("home/me"));
+        std::fs::create_dir_all(&me).expect("dirs");
+        std::fs::write(me.join("pic.png"), b"picture").expect("file");
+        std::os::unix::fs::symlink("me", home.join("link")).expect("link");
+        let mode = |dir: &std::path::Path, mode| {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        let read = |path: std::path::PathBuf| {
+            let mut found = String::new();
+            open_file(path.as_os_str().as_bytes())?.read_to_string(&mut found).ok()?;
+            Some(found)
+        };
+        mode(&me, 0o311);
+        mode(&home, 0o311);
+        let opened =
+            ["home/me/pic.png", "home/link/pic.png", "home/me/../me/pic.png"].map(|path| (path, read(root.join(path))));
+        let listed = std::fs::read_dir(&home).is_ok();
+        mode(&home, 0o600);
+        let unsearchable = read(root.join("home/me/pic.png"));
+        // What the directory is removed with.
+        mode(&home, 0o700);
+        mode(&me, 0o700);
+        for (path, found) in opened {
+            assert_eq!(found.as_deref(), Some("picture"), "{path}");
+        }
+        // Root may do either.
+        if !listed {
+            assert_eq!(unsearchable, None);
         }
     }
 

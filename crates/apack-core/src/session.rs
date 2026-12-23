@@ -754,7 +754,7 @@ impl<V: VtEngine> SessionMachine<V> {
 
     /// Returns a snapshot of the bounded shell command history ring.
     pub fn commands(&self) -> Vec<CommandRecord> {
-        self.marks.commands()
+        self.marks.commands(|anchor| self.vt.anchor_pos(anchor))
     }
 
     /// Returns all active OSC 7501 program status records sorted by `id` (for late-attaching clients).
@@ -896,13 +896,9 @@ impl<V: VtEngine> SessionMachine<V> {
             }
             ReplayRecord::Resize { size, cell_px } => {
                 let mut vt_events = Vec::new();
-                let before_epoch = self.vt.meta().epoch;
                 if self.vt.resize(*size, *cell_px, &mut vt_events) {
                     self.current_size = *size;
                     self.current_cell_px = *cell_px;
-                    if self.vt.meta().epoch != before_epoch {
-                        self.marks.on_epoch_change();
-                    }
                 }
             }
             ReplayRecord::Marks { key, last_seq } => {
@@ -923,8 +919,7 @@ impl<V: VtEngine> SessionMachine<V> {
         let mut vt_events = Vec::new();
         let mut mark_effects = Vec::new();
         let mut status_effects = Vec::new();
-        let before_epoch = self.vt.meta().epoch;
-        let mut saw_epoch_event = false;
+        let mut marked = false;
         let fed = feed(&mut self.vt, &mut vt_events);
         self.current_size = self.vt.meta().size;
         for ev in vt_events {
@@ -935,10 +930,6 @@ impl<V: VtEngine> SessionMachine<V> {
                 VtEvent::Cwd(raw) => {
                     let _ = self.marks.on_cwd(&raw);
                 }
-                VtEvent::EpochChanged => {
-                    saw_epoch_event = true;
-                    self.marks.on_epoch_change();
-                }
                 VtEvent::Reset => {
                     self.title.clear();
                     mark_effects.clear();
@@ -948,17 +939,19 @@ impl<V: VtEngine> SessionMachine<V> {
                         self.statuses.clear_active_on_command_finished(&mut status_effects);
                     }
                 }
-                VtEvent::Osc133 { payload, cursor_line } => {
+                VtEvent::Osc133 { payload, at } => {
+                    marked = true;
                     mark_effects.clear();
-                    self.marks.on_osc133(&payload, cursor_line, at_ms, &mut mark_effects);
+                    self.marks.on_osc133(&payload, at, at_ms, &mut mark_effects);
                     if mark_effects.iter().any(|m| matches!(m, MarkEffect::CommandFinished(_))) {
                         status_effects.clear();
                         self.statuses.clear_active_on_command_finished(&mut status_effects);
                     }
                 }
-                VtEvent::Osc633 { payload, cursor_line } => {
+                VtEvent::Osc633 { payload, at } => {
+                    marked = true;
                     mark_effects.clear();
-                    self.marks.on_osc633(&payload, cursor_line, at_ms, &mut mark_effects);
+                    self.marks.on_osc633(&payload, at, at_ms, &mut mark_effects);
                     if mark_effects.iter().any(|m| matches!(m, MarkEffect::CommandFinished(_))) {
                         status_effects.clear();
                         self.statuses.clear_active_on_command_finished(&mut status_effects);
@@ -973,13 +966,14 @@ impl<V: VtEngine> SessionMachine<V> {
                 | VtEvent::Notification { .. }
                 | VtEvent::Progress { .. }
                 | VtEvent::SyncOutput(_)
+                | VtEvent::EpochChanged
                 | VtEvent::DeviceResponse(_) => {}
             }
         }
         status_effects.clear();
         self.statuses.flush_descendant_apps(&mut status_effects);
-        if !saw_epoch_event && self.vt.meta().epoch != before_epoch {
-            self.marks.on_epoch_change();
+        if marked {
+            self.vt.retain_anchors(&self.marks.anchors());
         }
         fed
     }
@@ -1240,7 +1234,7 @@ impl<V: VtEngine> SessionMachine<V> {
         }
 
         // Process VT side-effect events in stream order, coalescing VerifyForeground per status ID.
-        let mut saw_epoch_event = false;
+        let mut marked = false;
         let mut pending_verify: BTreeMap<String, (u64, String)> = BTreeMap::new();
         // State-replacing events are held for the length of this feed and only the latest of each
         // is sent (`TurnEvents`); bursty ones are rate- and byte-limited (`BurstLimiter`).
@@ -1297,10 +1291,8 @@ impl<V: VtEngine> SessionMachine<V> {
                         self.timers.cancel(timer);
                     }
                 }
-                VtEvent::EpochChanged => {
-                    saw_epoch_event = true;
-                    self.marks.on_epoch_change();
-                }
+                // A command's places move with their text, so a new epoch takes nothing from them.
+                VtEvent::EpochChanged => {}
                 VtEvent::Reset => {
                     if !self.title.is_empty() {
                         self.title.clear();
@@ -1313,14 +1305,16 @@ impl<V: VtEngine> SessionMachine<V> {
                         self.broadcast_event(BrokerMsg::CwdChanged { cwd: String::new() }, effects);
                     }
                 }
-                VtEvent::Osc133 { payload, cursor_line } => {
+                VtEvent::Osc133 { payload, at } => {
+                    marked = true;
                     let mut mark_effects = Vec::new();
-                    self.marks.on_osc133(&payload, cursor_line, wall, &mut mark_effects);
+                    self.marks.on_osc133(&payload, at, wall, &mut mark_effects);
                     self.apply_mark_effects(mark_effects, Some(&mut pending_verify), Some(now), effects);
                 }
-                VtEvent::Osc633 { payload, cursor_line } => {
+                VtEvent::Osc633 { payload, at } => {
+                    marked = true;
                     let mut mark_effects = Vec::new();
-                    self.marks.on_osc633(&payload, cursor_line, wall, &mut mark_effects);
+                    self.marks.on_osc633(&payload, at, wall, &mut mark_effects);
                     self.apply_mark_effects(mark_effects, Some(&mut pending_verify), Some(now), effects);
                 }
                 VtEvent::ProgramStatus(update) => {
@@ -1343,8 +1337,8 @@ impl<V: VtEngine> SessionMachine<V> {
                 }
             }
         }
-        if epoch_changed && !saw_epoch_event {
-            self.marks.on_epoch_change();
+        if marked {
+            self.vt.retain_anchors(&self.marks.anchors());
         }
         for (id, (changed, app)) in pending_verify {
             effects.push(SessionEffect::VerifyForeground { id, changed, app });
@@ -1931,7 +1925,7 @@ impl<V: VtEngine> SessionMachine<V> {
                     attachment: att,
                     req_id,
                     priority: OutboundPriority::Event,
-                    msg: BrokerMsg::CommandsReply { commands: self.marks.commands() },
+                    msg: BrokerMsg::CommandsReply { commands: self.commands() },
                 });
             }
             ClientMsg::CommandOutput { command_id } => {
@@ -2165,19 +2159,16 @@ impl<V: VtEngine> SessionMachine<V> {
             // immediately erases. Check all remaining text waits together in bounded chunks.
             self.check_text_waiters(meta.oldest_line(), meta.total_lines(), effects);
         }
-        if new_epoch != prev_epoch {
-            self.marks.on_epoch_change();
-            if !self.searches.is_empty() {
-                if let Some(tid) = self.search_flush_timer.take() {
-                    self.timers.cancel(tid);
-                }
-                for watch in self.searches.values_mut() {
-                    watch.epoch = new_epoch;
-                    watch.needs_full_refresh = true;
-                    watch.dirty_range = None;
-                }
-                self.flush_searches(effects);
+        if new_epoch != prev_epoch && !self.searches.is_empty() {
+            if let Some(tid) = self.search_flush_timer.take() {
+                self.timers.cancel(tid);
             }
+            for watch in self.searches.values_mut() {
+                watch.epoch = new_epoch;
+                watch.needs_full_refresh = true;
+                watch.dirty_range = None;
+            }
+            self.flush_searches(effects);
         }
         for view in self.views.values_mut() {
             view.needs_full_sync = true;
@@ -2201,17 +2192,19 @@ impl<V: VtEngine> SessionMachine<V> {
         let is_claimed = matches!(self.marks.mode(), MarksMode::Claimed);
         for me in mark_effects {
             match me {
-                MarkEffect::CommandStarted(rec) => {
-                    let msg = BrokerMsg::CommandStarted(Box::new(rec));
+                MarkEffect::CommandStarted(command) => {
+                    let record = command.resolve(|anchor| self.vt.anchor_pos(anchor));
+                    let msg = BrokerMsg::CommandStarted(Box::new(record));
                     if !is_claimed
                         || now.is_none_or(|t| self.admit_unvouched_cmd(crate::broker::estimate_encoded_bytes(&msg), t))
                     {
                         self.broadcast_event(msg, effects);
                     }
                 }
-                MarkEffect::CommandFinished(rec) => {
+                MarkEffect::CommandFinished(command) => {
                     command_finished = true;
-                    let msg = BrokerMsg::CommandFinished(Box::new(rec));
+                    let record = command.resolve(|anchor| self.vt.anchor_pos(anchor));
+                    let msg = BrokerMsg::CommandFinished(Box::new(record));
                     if !is_claimed
                         || now.is_none_or(|t| self.admit_unvouched_cmd(crate::broker::estimate_encoded_bytes(&msg), t))
                     {
@@ -2602,20 +2595,30 @@ impl<V: VtEngine> SessionMachine<V> {
         self.waiters = kept;
     }
 
-    fn extract_command_output(&self, command_id: u64) -> Option<String> {
-        let cmd = self.marks.find_command(command_id)?;
-        let start_line = cmd.output_line?;
+    /// What a command printed: from the line its output began on to the cell before the place it ended,
+    /// which is where the shell draws its next prompt, or to the end of the screen while it has no end.
+    ///
+    /// `None` when the command is not kept, or when either place has left the history or is on the
+    /// screen that is not showing.
+    pub(crate) fn extract_command_output(&self, command_id: u64) -> Option<String> {
+        let command = self.marks.find_command(command_id)?;
+        let from = self.vt.anchor_pos(command.output?)?;
         let meta = self.vt.meta();
-        let oldest = meta.oldest_line();
-        let total_lines = meta.total_lines();
-        let end_line = cmd.end_line.unwrap_or_else(|| total_lines.saturating_sub(1));
-        if start_line < oldest || start_line > end_line || end_line >= total_lines {
-            return None;
-        }
-        let span = CellSpan {
-            start: CellPos { line: start_line, col: 0 },
-            end: CellPos { line: end_line, col: meta.size.cols.get() - 1 },
+        let last_col = meta.size.cols.get() - 1;
+        let to = match command.end {
+            None => CellPos { line: meta.total_lines().saturating_sub(1), col: last_col },
+            Some(end) => {
+                let end = self.vt.anchor_pos(end)?;
+                if (end.line, end.col) <= (from.line, from.col) {
+                    return Some(String::new());
+                }
+                match end.col {
+                    0 => CellPos { line: end.line - 1, col: last_col },
+                    past => CellPos { line: end.line, col: (past - 1).min(last_col) },
+                }
+            }
         };
+        let span = CellSpan { start: CellPos { line: from.line, col: 0 }, end: to };
         Some(truncate_utf8(&self.vt.text_of(span, MAX_STRING_BYTES), MAX_STRING_BYTES))
     }
 

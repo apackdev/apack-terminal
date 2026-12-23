@@ -15,7 +15,9 @@ import {
   type Theme,
 } from '../src/index.ts'
 import { recordingContext } from './_canvas.ts'
-import { PALETTE, packedRgb, row } from './_support.ts'
+import { installFrames, runFrames } from './_frames.ts'
+import { PALETTE, frame, packedRgb, row } from './_support.ts'
+import { mountedView } from './_view.ts'
 
 const theme: Theme = {
   background: 0x1e1e1e,
@@ -162,6 +164,22 @@ function mockWebGL2Canvas(options: { readonly maxTextureSize?: number; readonly 
     setContextLost: (lost: boolean) => { contextLostFlag = lost },
     setFailCreateProgram: (fail: boolean) => { failCreateProgram = fail },
     stats: () => ({ texImage2dCalls, texSubUploads, deletedTextures, deletedBuffers, deletedVaos, deletedPrograms, loseContextCalls }),
+  }
+}
+
+/** Runs `run` with `canvas` as the next canvas the page makes. */
+function withNextCanvas<T>(canvas: HTMLCanvasElement, run: () => T): T {
+  const create = document.createElement
+  let given = false
+  document.createElement = ((tag: string) => {
+    if (tag !== 'canvas' || given) return create.call(document, tag)
+    given = true
+    return canvas
+  }) as typeof document.createElement
+  try {
+    return run()
+  } finally {
+    document.createElement = create
   }
 }
 
@@ -438,7 +456,11 @@ describe('WebGL2AtlasPainter & createPainter', () => {
 
     const lostEvent = new Event('webglcontextlost', { cancelable: true })
     mock.setContextLost(true)
-    mock.canvas.dispatchEvent(lostEvent)
+    // With no 2D canvas to draw on meanwhile either, there is only the restore to wait for.
+    const none = document.createElement('canvas')
+    none.getContext = (() => null) as unknown as HTMLCanvasElement['getContext']
+    withNextCanvas(none, () => mock.canvas.dispatchEvent(lostEvent))
+    expect(painter.canvas).toBe(mock.canvas)
     expect(lostEvent.defaultPrevented).toBe(true)
     expect(painter.isContextLost).toBe(true)
     expect(lostNotified).toBe(1)
@@ -462,6 +484,120 @@ describe('WebGL2AtlasPainter & createPainter', () => {
     expect(mock.drawCalls.length).toBeGreaterThan(0)
     expect(painter.atlasEntryCount).toBe(2)
     painter.dispose()
+  })
+
+  it('draws on a 2D canvas in the same place while its context is lost, and on its own again once restored', () => {
+    const mock = mockWebGL2Canvas()
+    const font = { family: 'monospace', size: 14 }
+    const painter = new WebGL2AtlasPainter(
+      font,
+      { canvas: mock.canvas, pixelRatio: 1, scratchCanvas: () => makeScratchCanvas('white').canvas },
+    )
+    let cleared = 0
+    painter.whenCleared(() => { cleared += 1 })
+    const before = document.createElement('i')
+    const after = document.createElement('i')
+    const page = document.createElement('div')
+    page.append(before, painter.canvas, after)
+    painter.canvas.style.display = 'block'
+    painter.canvas.className = 'host'
+    painter.resize(10, 2, 1, 6)
+    const scene: Scene = { theme, rows: [drawRow(row(0, 'hi'), theme), null], offset: 0 }
+
+    const flat = recordingContext(10)
+    mock.setContextLost(true)
+    withNextCanvas(flat.canvas, () => mock.canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true })))
+    expect(painter.isContextLost).toBe(true)
+    expect([...page.children]).toEqual([before, flat.canvas, after])
+    expect(painter.canvas).toBe(flat.canvas)
+    expect(flat.canvas.className).toBe('host')
+    expect(flat.canvas.style.display).toBe('block')
+    expect(flat.canvas.style.width).toBe('106px')
+    expect(cleared).toBe(1)
+    painter.paint(scene)
+    expect(flat.drawn.filter((d) => d.kind === 'text').map((d) => [d.text, d.x])).toEqual([['hi', 6]])
+    expect(mock.drawCalls).toHaveLength(0)
+
+    // What the view asks for meanwhile holds for both canvases.
+    painter.resize(12, 3, 1, 6)
+    painter.setFont({ ...font, size: 15 })
+    expect([flat.canvas.style.width, mock.canvas.style.width]).toEqual(['126px', '126px'])
+    painter.paint(scene)
+    expect(flat.drawn.filter((d) => d.kind === 'text').at(-1)?.font).toContain('15px')
+    painter.releaseImage('none')
+    flat.canvas.dispatchEvent(new Event('contextrestored'))
+    expect(cleared).toBe(2)
+
+    // A restore that fails leaves the 2D canvas drawing.
+    mock.setContextLost(false)
+    mock.setFailCreateProgram(true)
+    mock.canvas.dispatchEvent(new Event('webglcontextrestored'))
+    expect(painter.canvas).toBe(flat.canvas)
+    expect(cleared).toBe(2)
+
+    mock.setFailCreateProgram(false)
+    mock.canvas.dispatchEvent(new Event('webglcontextrestored'))
+    expect([...page.children]).toEqual([before, mock.canvas, after])
+    expect(painter.canvas).toBe(mock.canvas)
+    expect(flat.canvas.width).toBe(0)
+    expect(cleared).toBe(3)
+    painter.paint(scene)
+    expect(mock.drawCalls.length).toBeGreaterThan(0)
+
+    // Disposed while lost, it takes the 2D canvas away too.
+    const last = recordingContext(10)
+    mock.setContextLost(true)
+    withNextCanvas(last.canvas, () => mock.canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true })))
+    expect(page.contains(last.canvas)).toBe(true)
+    painter.dispose()
+    expect([...page.children]).toEqual([before, after])
+    expect(last.canvas.width).toBe(0)
+  })
+
+  it('goes on showing a view whose WebGL context the browser takes away', () => {
+    const mock = mockWebGL2Canvas()
+    installFrames()
+    const { view, source } = mountedView({
+      painter: (font) =>
+        new WebGL2AtlasPainter(
+          font,
+          { canvas: mock.canvas, pixelRatio: 1, scratchCanvas: () => makeScratchCanvas('white').canvas },
+        ),
+    })
+    source.send(frame({ rows: [row(0, 'shown')] }))
+    runFrames()
+    expect(mock.drawCalls.length).toBeGreaterThan(0)
+
+    const flat = recordingContext(10)
+    mock.setContextLost(true)
+    withNextCanvas(flat.canvas, () => mock.canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true })))
+    runFrames()
+    expect(view.element.querySelector('canvas')).toBe(flat.canvas)
+    expect(flat.drawn.filter((d) => d.kind === 'text').map((d) => d.text)).toContain('shown')
+  })
+
+  it.each([1, 1.25, 1.5, 2])('starts every glyph on a device pixel beside a gutter at a pixel ratio of %d', (ratio) => {
+    const mock = mockWebGL2Canvas()
+    const painter = new WebGL2AtlasPainter(
+      { family: 'monospace', size: 14 },
+      { canvas: mock.canvas, pixelRatio: ratio, scratchCanvas: () => makeScratchCanvas('white').canvas },
+    )
+    painter.resize(10, 2, ratio, 5)
+    painter.paint({ theme, rows: [drawRow(row(0, 'abcdef'), theme), drawRow(row(1, 'ghi'), theme)], offset: 0 })
+    const { count, instances } = mock.drawCalls.at(-1)!
+    const edges = Array.from({ length: count }, (_, glyph) => {
+      const at = glyph * INSTANCE_FLOATS
+      return [instances[at]!, instances[at + 1]!].map((edge) => edge * ratio)
+    }).flat()
+    expect(edges).toHaveLength(18)
+    for (const edge of edges) expect(edge).toBeCloseTo(Math.round(edge), 3)
+    painter.dispose()
+
+    const flat = recordingContext(10)
+    const other = new CanvasPainter({ family: 'monospace', size: 14 }, flat.canvas, ratio)
+    other.resize(10, 2, ratio, 5)
+    expect(other.canvas.style.width).toBe(`${10 * painter.metrics.cellWidth + Math.round(5 * ratio) / ratio}px`)
+    other.dispose()
   })
 
   it('throws WebGL2UnavailableError when WebGL2 is absent and createPainter falls back to CanvasPainter', () => {

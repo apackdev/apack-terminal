@@ -6,7 +6,9 @@
 
 use std::collections::BTreeSet;
 
-use apack_core::vt::{CompressStep, DirtyViewport, PasteEncode, VtEngine, VtEvent, VtGenerations, VtSnapshotMeta};
+use apack_core::vt::{
+    AnchorId, AnchorPos, CompressStep, DirtyViewport, PasteEncode, VtEngine, VtEvent, VtGenerations, VtSnapshotMeta,
+};
 use apack_proto::types::{
     CellPos, CellPx, CellSpan, CursorShape, CursorState, GridSize, ImagePlacement, KeyInput, PackedRow, PackedRun,
     PaletteOverrides, PointerInput, ViewModes,
@@ -26,6 +28,16 @@ struct MockLine {
     text: String,
     /// `true` when this line soft-wraps onto the immediately following physical row.
     wrapped: bool,
+    /// The anchors on this line and the column each is at. They go where the line goes, and with it.
+    anchors: Vec<(AnchorId, u16)>,
+}
+
+/// The primary screen while the alternate one is showing.
+#[derive(Debug)]
+struct Behind {
+    scrollback: Vec<MockLine>,
+    viewport: Vec<MockLine>,
+    cursor: CursorState,
 }
 
 /// Deterministic, dependency-free pure-Rust VT engine implementing [`VtEngine`].
@@ -37,6 +49,8 @@ pub struct MockVt {
     first_active_line: u64,
     scrollback: Vec<MockLine>,
     viewport: Vec<MockLine>,
+    behind: Option<Behind>,
+    next_anchor: u64,
     cursor: CursorState,
     default_cursor_shape: CursorShape,
     default_cursor_blink: bool,
@@ -60,6 +74,8 @@ impl MockVt {
             first_active_line: 0,
             scrollback: Vec::new(),
             viewport: vec![MockLine::default(); rows],
+            behind: None,
+            next_anchor: 0,
             cursor: CursorState { col: 0, row: 0, shape: CursorShape::Block, blinking: false, hidden: false },
             default_cursor_shape: CursorShape::Block,
             default_cursor_blink: false,
@@ -96,8 +112,43 @@ impl MockVt {
         self.line_entry(abs_line).is_some_and(|l| l.wrapped)
     }
 
-    fn cursor_abs_line(&self) -> u64 {
-        self.first_active_line.saturating_add(u64::from(self.cursor.row))
+    fn anchor_cursor(&mut self) -> AnchorId {
+        let id = AnchorId(self.next_anchor);
+        self.next_anchor += 1;
+        self.viewport[usize::from(self.cursor.row)].anchors.push((id, self.cursor.col));
+        id
+    }
+
+    fn enter_alt_screen(&mut self) {
+        let rows = self.viewport.len();
+        self.behind = Some(Behind {
+            scrollback: core::mem::take(&mut self.scrollback),
+            viewport: core::mem::replace(&mut self.viewport, vec![MockLine::default(); rows]),
+            cursor: self.cursor,
+        });
+        self.cursor.col = 0;
+        self.cursor.row = 0;
+        self.switched_screen(true);
+    }
+
+    fn leave_alt_screen(&mut self) {
+        if let Some(Behind { scrollback, viewport, cursor }) = self.behind.take() {
+            self.scrollback = scrollback;
+            self.viewport = viewport;
+            // The grid may have been resized meanwhile.
+            self.viewport.resize(usize::from(self.size.rows.get()), MockLine::default());
+            self.cursor.row = cursor.row.min(self.size.rows.get() - 1);
+            self.cursor.col = cursor.col.min(self.size.cols.get() - 1);
+        }
+        self.switched_screen(false);
+    }
+
+    fn switched_screen(&mut self, alt_screen: bool) {
+        self.modes.alt_screen = alt_screen;
+        self.epoch += 1;
+        self.first_active_line = self.scrollback.len() as u64;
+        self.gens.modes += 1;
+        self.full_dirty = true;
     }
 
     fn put_char(&mut self, ch: char) {
@@ -184,27 +235,11 @@ impl MockVt {
             (b"?2026", b'l') => events.push(VtEvent::SyncOutput(false)),
             (b"", b'T') | (b"1", b'T') => self.scroll_down_one(),
             (b"?1049", b'h') if !self.modes.alt_screen => {
-                self.modes.alt_screen = true;
-                self.epoch += 1;
-                self.first_active_line = 0;
-                self.scrollback.clear();
-                self.gens.modes += 1;
-                self.viewport.fill_with(MockLine::default);
-                self.cursor.col = 0;
-                self.cursor.row = 0;
-                self.full_dirty = true;
+                self.enter_alt_screen();
                 events.push(VtEvent::EpochChanged);
             }
             (b"?1049", b'l') if self.modes.alt_screen => {
-                self.modes.alt_screen = false;
-                self.epoch += 1;
-                self.first_active_line = 0;
-                self.scrollback.clear();
-                self.gens.modes += 1;
-                self.viewport.fill_with(MockLine::default);
-                self.cursor.col = 0;
-                self.cursor.row = 0;
-                self.full_dirty = true;
+                self.leave_alt_screen();
                 events.push(VtEvent::EpochChanged);
             }
             (b"6", b'n') => {
@@ -223,12 +258,11 @@ impl MockVt {
         let Some((code, body)) = text.split_once(';') else {
             return;
         };
-        let cursor_line = self.cursor_abs_line();
         match code {
             "0" | "2" => events.push(VtEvent::Title(String::from(body))),
             "7" => events.push(VtEvent::Cwd(String::from(body))),
-            "133" => events.push(VtEvent::Osc133 { payload: String::from(body), cursor_line }),
-            "633" => events.push(VtEvent::Osc633 { payload: String::from(body), cursor_line }),
+            "133" => events.push(VtEvent::Osc133 { payload: String::from(body), at: Some(self.anchor_cursor()) }),
+            "633" => events.push(VtEvent::Osc633 { payload: String::from(body), at: Some(self.anchor_cursor()) }),
             "7501" => {
                 if let Some(update) = apack_core::status::parse_osc7501(body) {
                     events.push(VtEvent::ProgramStatus(update));
@@ -341,6 +375,23 @@ impl VtEngine for MockVt {
             cursor: self.cursor,
             modes: self.modes,
             images_gen: self.gens.images,
+        }
+    }
+
+    fn anchor_pos(&self, anchor: AnchorId) -> Option<AnchorPos> {
+        let oldest = self.first_active_line - self.scrollback.len() as u64;
+        let mut lines = (oldest..).zip(self.scrollback.iter().chain(&self.viewport));
+        lines.find_map(|(line, entry)| {
+            let &(_, col) = entry.anchors.iter().find(|(id, _)| *id == anchor)?;
+            Some(AnchorPos { line, col })
+        })
+    }
+
+    fn retain_anchors(&mut self, keep: &[AnchorId]) {
+        let shown = self.scrollback.iter_mut().chain(&mut self.viewport);
+        let behind = self.behind.iter_mut().flat_map(|b| b.scrollback.iter_mut().chain(&mut b.viewport));
+        for line in shown.chain(behind) {
+            line.anchors.retain(|(id, _)| keep.contains(id));
         }
     }
 

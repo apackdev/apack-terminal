@@ -24,6 +24,25 @@ pub struct VtGenerations {
     pub modes: u64,
 }
 
+/// The most anchors a session holds between feeds: a prompt, an output and an end for each command it
+/// keeps, and the prompt no command has begun at yet.
+pub const MAX_ANCHORS: usize = 3 * apack_proto::MAX_COMMANDS + 1;
+
+/// Names a place in the terminal's text that the engine keeps hold of as the text moves
+/// ([`VtEngine::anchor_pos`]). An engine never gives the same one twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AnchorId(pub u64);
+
+/// Where an anchor's place is now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnchorPos {
+    /// Epoch-local absolute line the place is on.
+    pub line: u64,
+    /// How many of the line's columns come before the place: `0` at the start of a line, and up to the
+    /// grid's width just past the end of a full one.
+    pub col: u16,
+}
+
 /// Structured OSC 7501 program-status update emitted directly by [`VtEngine`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgramStatusUpdate {
@@ -88,19 +107,19 @@ pub enum VtEvent {
     /// Full terminal reset (RIS, `ESC c`): host-side title, and in `Claimed` mode CWD/running
     /// command state, must be cleared (per `libghostty-vt`'s `TerminalResetFn` contract).
     Reset,
-    /// Raw OSC 133 payload (after `133;`), with the absolute epoch cursor line at the exact point of arrival.
+    /// Raw OSC 133 payload (after `133;`), with the cursor's place at the exact point of arrival.
     Osc133 {
         /// Raw OSC 133 payload after `133;`.
         payload: String,
-        /// Epoch-local absolute cursor line when this mark arrived.
-        cursor_line: u64,
+        /// The cursor's place when this mark arrived, or `None` if the engine could not keep hold of it.
+        at: Option<AnchorId>,
     },
-    /// Raw OSC 633 payload (after `633;`), with the absolute epoch cursor line at the exact point of arrival.
+    /// Raw OSC 633 payload (after `633;`), with the cursor's place at the exact point of arrival.
     Osc633 {
         /// Raw OSC 633 payload after `633;`.
         payload: String,
-        /// Epoch-local absolute cursor line when this mark arrived.
-        cursor_line: u64,
+        /// The cursor's place when this mark arrived, or `None` if the engine could not keep hold of it.
+        at: Option<AnchorId>,
     },
     /// Structured OSC 7501 program-status update (set or clear).
     ProgramStatus(ProgramStatusUpdate),
@@ -185,6 +204,20 @@ pub trait VtEngine {
 
     /// Returns lightweight current screen metadata.
     fn meta(&self) -> VtSnapshotMeta;
+
+    /// Where `anchor`'s place is now, or `None` once its text has left the history or while the screen
+    /// it is on is not the one showing.
+    ///
+    /// An anchor moves with its text: scrolling, a reflow, and another screen showing for a while all
+    /// change the line it answers with, and none of them loses it. The default is for an engine that
+    /// gives no anchors.
+    fn anchor_pos(&self, _anchor: AnchorId) -> Option<AnchorPos> {
+        None
+    }
+
+    /// Lets go of every anchor not in `keep` (at most [`MAX_ANCHORS`]). Between two calls an engine
+    /// holds at most as many again of the newest, whatever a program prints.
+    fn retain_anchors(&mut self, _keep: &[AnchorId]) {}
 
     /// Returns monotonic generation counters for grid, palette, images, and modes.
     fn generations(&self) -> VtGenerations;

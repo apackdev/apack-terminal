@@ -370,6 +370,8 @@ impl GhosttyEngine {
                 // Commit swap atomically with allocator ownership: free old mark and old handle
                 // strictly before replacing `self.alloc`, and install `alloc` immediately so no
                 // unwind after installing `new_handle` can drop `alloc` while `self.handle` uses it.
+                // The text the anchors were in goes with the old handle.
+                self.anchors.clear();
                 let old_mark = std::mem::replace(&mut self.active_top, new_mark);
                 let old_handle = std::mem::replace(&mut self.handle, new_handle);
                 // SAFETY: freeing old mark before its owning terminal handle.

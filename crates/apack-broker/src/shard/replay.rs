@@ -813,34 +813,41 @@ pub(super) fn abandon_replay(sess: &mut LiveSession, effects: &mut Vec<SessionEf
     true
 }
 
-/// Starts restoring `machine` from the latest segment of the recording in `dir` for a new shell:
+/// Reads the latest segment of the recording in `dir` and loads its keyframe's blobs into
+/// `image_store`. `None` for a recording with no segment.
+pub(super) fn read_latest(
+    dir: &Path,
+    registry: &RecordingRegistry,
+    image_store: &Arc<Mutex<ImageStore>>,
+) -> Result<Option<SeekSlice>, apack_wal::WalError> {
+    let reader = WalReader::open(dir, registry)?;
+    let Some(pinned) = reader.pin_latest()? else {
+        return Ok(None);
+    };
+    hydrate_slice_blobs(&reader, &pinned, image_store);
+    Ok(Some(pinned.into_slice()))
+}
+
+/// Starts restoring `machine` from `slice`, the end of a recording ([`read_latest`]), for a new shell:
 /// its keyframe now, the rest replayed by the shard within the session's VT budget (the returned
 /// [`PendingReplay`]), then resized to `target_size` and given the live shell's marks mode.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn restore_machine_from_dir(
+pub(super) fn restore_machine(
     machine: &mut SessionMachine<GhosttyEngine>,
-    dir: &Path,
-    registry: &RecordingRegistry,
+    slice: SeekSlice,
     abi_hash: &[u8; 32],
     image_store: &Arc<Mutex<ImageStore>>,
     scrollback_lines: usize,
     live_marks_key: Option<MarksKey>,
     target_size: GridSize,
     target_cell_px: CellPx,
-) -> Result<Option<PendingReplay>, apack_wal::WalError> {
-    let reader = WalReader::open(dir, registry)?;
-    let Some(pinned) = reader.pin_latest()? else {
-        return Ok(None);
-    };
-    hydrate_slice_blobs(&reader, &pinned, image_store);
-    let slice = pinned.into_slice();
-    let fresh_engine = build_keyframe_engine(&slice, abi_hash, image_store, scrollback_lines)
-        .map_err(|e| apack_wal::WalError::Io(std::io::Error::other(e.to_string())))?;
+) -> Result<PendingReplay, apack_vt_ghostty::GhosttyError> {
+    let fresh_engine = build_keyframe_engine(&slice, abi_hash, image_store, scrollback_lines)?;
     let mut effects = Vec::new();
     let mut replay =
         replay_into(machine, fresh_engine, slice, Some((target_size, target_cell_px)), false, &mut effects);
     replay.then_live = Some(live_marks_key.map_or(MarksMode::Claimed, MarksMode::Keyed));
-    Ok(Some(replay))
+    Ok(replay)
 }
 
 #[cfg(test)]

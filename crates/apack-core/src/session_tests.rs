@@ -1,18 +1,21 @@
 use apack_proto::messages::{BrokerMsg, ClientMsg};
 use apack_proto::types::{
-    BlobHash, BlockedKind, CellPos, CellPx, CellSpan, CommandOutcome, Confirmed, CursorShape, CursorState, ErrorCode,
-    GridSize, ImagePlacement, KeyAction, KeyInput, MarksKey, NonZeroStreamId, PackedRow, PackedRun, PaletteOverrides,
-    PasteOutcome, PointerAction, PointerInput, ProgressState, RequestId, ResizePolicy, SessionId, StatusState,
-    SubFlags, UnknownReason, ViewModes, ViewportHint, VouchedExitCode, WaitCondition, WaitOutcome,
+    BlobHash, BlockedKind, CellPos, CellPx, CellSpan, CommandOutcome, CommandRecord, Confirmed, CursorShape,
+    CursorState, ErrorCode, GridSize, ImagePlacement, KeyAction, KeyInput, MarksKey, NonZeroStreamId, PackedRow,
+    PackedRun, PaletteOverrides, PasteOutcome, PointerAction, PointerInput, ProgressState, RequestId, ResizePolicy,
+    SessionId, StatusState, SubFlags, UnknownReason, ViewModes, ViewportHint, VouchedExitCode, WaitCondition,
+    WaitOutcome,
 };
 use apack_proto::{BULK_CHUNK_BYTES, MAX_COMMANDS, MAX_SEARCH_MATCHES, MAX_STATUSES};
 
 use crate::lease::ConnId;
 use crate::marks::{MarkEffect, MarksMode, MarksTracker};
-use crate::session::{SessionEffect, SessionMachine, StreamAttachmentId};
+use crate::session::{ReplayRecord, SessionEffect, SessionMachine, StreamAttachmentId};
 use crate::status::StatusTable;
 use crate::time::{TimestampMs, WallMs};
-use crate::vt::{CompressStep, DirtyViewport, PasteEncode, VtEngine, VtEvent, VtGenerations, VtSnapshotMeta};
+use crate::vt::{
+    AnchorId, AnchorPos, CompressStep, DirtyViewport, PasteEncode, VtEngine, VtEvent, VtGenerations, VtSnapshotMeta,
+};
 use crate::{
     BURST_EVENT_WINDOW_MS, MAX_BURST_EVENTS_PER_WINDOW, MAX_WAITERS_PER_SESSION, SEARCH_COALESCE_MS, SYNC_HOLD_MAX_MS,
 };
@@ -45,6 +48,28 @@ fn sample_key() -> MarksKey {
     MarksKey::parse(b"0123456789abcdef0123456789abcdef").unwrap()
 }
 
+/// The place at the start of `line`, on the primary screen, as [`placed`] reads it back.
+fn at(line: u64) -> Option<AnchorId> {
+    at_col(line, 0)
+}
+
+/// The place `col` columns along `line`.
+fn at_col(line: u64, col: u16) -> Option<AnchorId> {
+    Some(AnchorId((line << 16) | u64::from(col)))
+}
+
+/// The same place on the alternate screen.
+fn on_alt(place: Option<AnchorId>) -> Option<AnchorId> {
+    place.map(|a| AnchorId(a.0 | ALT_ANCHOR))
+}
+
+const ALT_ANCHOR: u64 = 1 << 63;
+
+fn placed(anchor: AnchorId) -> Option<AnchorPos> {
+    let place = anchor.0 & !ALT_ANCHOR;
+    Some(AnchorPos { line: place >> 16, col: place as u16 })
+}
+
 /// Scripted `VtEngine` for exercising every `SessionMachine` code path inside `apack-core`.
 struct StubVt {
     size: GridSize,
@@ -69,6 +94,8 @@ struct StubVt {
     search_override: Option<(Vec<CellSpan>, bool)>,
     /// When true, `search_matches_overlap()` returns `false` (matching GhosttyEngine).
     non_overlapping: bool,
+    /// What each `retain_anchors` was asked to keep.
+    retained: Vec<Vec<AnchorId>>,
 }
 
 impl StubVt {
@@ -93,6 +120,7 @@ impl StubVt {
             history_reply: None,
             search_override: None,
             non_overlapping: false,
+            retained: Vec::new(),
         }
     }
 }
@@ -158,7 +186,7 @@ impl VtEngine for StubVt {
             }
             "CURSOR_HOME" => {
                 self.cursor.row = 0;
-                events.push(VtEvent::Osc133 { payload: "D;0".into(), cursor_line: self.first_active_line });
+                events.push(VtEvent::Osc133 { payload: "D;0".into(), at: at(self.first_active_line) });
             }
             "MODES" => {
                 self.modes.mouse = !self.modes.mouse;
@@ -217,6 +245,15 @@ impl VtEngine for StubVt {
             modes: self.modes,
             images_gen: self.gens.images,
         }
+    }
+
+    fn anchor_pos(&self, anchor: AnchorId) -> Option<AnchorPos> {
+        let showing = (anchor.0 & ALT_ANCHOR != 0) == self.modes.alt_screen;
+        placed(anchor).filter(|at| showing && at.line >= self.meta().oldest_line())
+    }
+
+    fn retain_anchors(&mut self, keep: &[AnchorId]) {
+        self.retained.push(keep.to_vec());
     }
 
     fn generations(&self) -> VtGenerations {
@@ -449,57 +486,57 @@ fn marks_tracker_keyed_immunity_supersede_exit_ring_and_unescape() {
 
     let k = key.as_str();
     // Unvouched marks, OSC 7 CWD, bad keys, leading-zero/zero/sign seqs are ignored/refused in Keyed mode
-    keyed.on_osc133("A", 0, wall(1), &mut fx);
-    keyed.on_osc633("C", 1, wall(2), &mut fx);
-    keyed.on_osc633("D;0", 2, wall(3), &mut fx);
+    keyed.on_osc133("A", at(0), wall(1), &mut fx);
+    keyed.on_osc633("C", at(1), wall(2), &mut fx);
+    keyed.on_osc633("D;0", at(2), wall(3), &mut fx);
     keyed.on_cwd("/untrusted-osc7");
     assert_eq!(keyed.last_cwd(), None);
 
-    keyed.on_osc633("V", 2, wall(4), &mut fx);
-    keyed.on_osc633("V;S;1;ffffffffffffffffffffffffffffffff;cmd", 2, wall(4), &mut fx);
-    keyed.on_osc633("V;S;1;short;cmd", 2, wall(5), &mut fx);
-    keyed.on_osc633(&format!("V;S;0;{k};cmd"), 2, wall(6), &mut fx);
-    keyed.on_osc633(&format!("V;S;01;{k};cmd"), 2, wall(7), &mut fx);
-    keyed.on_osc633(&format!("V;S;+1;{k};cmd"), 2, wall(8), &mut fx);
-    keyed.on_osc633(&format!("V;S;{};{k};max-seq", u64::MAX), 2, wall(8), &mut fx);
-    keyed.on_osc633(&format!("V;A;1;{k};extra"), 2, wall(9), &mut fx);
-    keyed.on_osc633(&format!("V;X;1;{k};unknown"), 2, wall(9), &mut fx);
+    keyed.on_osc633("V", at(2), wall(4), &mut fx);
+    keyed.on_osc633("V;S;1;ffffffffffffffffffffffffffffffff;cmd", at(2), wall(4), &mut fx);
+    keyed.on_osc633("V;S;1;short;cmd", at(2), wall(5), &mut fx);
+    keyed.on_osc633(&format!("V;S;0;{k};cmd"), at(2), wall(6), &mut fx);
+    keyed.on_osc633(&format!("V;S;01;{k};cmd"), at(2), wall(7), &mut fx);
+    keyed.on_osc633(&format!("V;S;+1;{k};cmd"), at(2), wall(8), &mut fx);
+    keyed.on_osc633(&format!("V;S;{};{k};max-seq", u64::MAX), at(2), wall(8), &mut fx);
+    keyed.on_osc633(&format!("V;A;1;{k};extra"), at(2), wall(9), &mut fx);
+    keyed.on_osc633(&format!("V;X;1;{k};unknown"), at(2), wall(9), &mut fx);
     assert!(fx.is_empty());
-    assert!(keyed.commands().is_empty());
+    assert!(keyed.commands(placed).is_empty());
     assert!(!keyed.is_idle());
     assert_eq!(keyed.refused(), 9);
 
     // Valid vouched prompt arrival (seq=1) + replay rejection (seq=1 again!)
-    keyed.on_osc633(&format!("V;A;1;{k}"), 10, wall(10), &mut fx);
+    keyed.on_osc633(&format!("V;A;1;{k}"), at(10), wall(10), &mut fx);
     assert!(keyed.is_idle());
     assert_eq!(fx, vec![MarkEffect::PromptArrived]);
     fx.clear();
-    keyed.on_osc633(&format!("V;A;1;{k}"), 10, wall(11), &mut fx);
+    keyed.on_osc633(&format!("V;A;1;{k}"), at(10), wall(11), &mut fx);
     assert!(fx.is_empty());
     assert_eq!(keyed.refused(), 10);
 
     // Valid vouched Start (seq=2) with %XX percent-decoding (preserving backslashes!) + replay rejection + mismatched Finish
-    keyed.on_osc633(&format!("V;S;2;{k};echo%20%61%42%20C:\\temp\\x41"), 11, wall(13), &mut fx);
+    keyed.on_osc633(&format!("V;S;2;{k};echo%20%61%42%20C:\\temp\\x41"), at(11), wall(13), &mut fx);
     assert!(!keyed.is_idle());
     assert_eq!(keyed.active_vouched_seq(), Some(2));
     assert!(matches!(
         &fx[0],
         MarkEffect::CommandStarted(r)
-            if r.id == 2 && r.command.as_deref() == Some("echo aB C:\\temp\\x41") && r.prompt_line == Some(10)
+            if r.record.id == 2 && r.record.command.as_deref() == Some("echo aB C:\\temp\\x41") && r.prompt == at(10)
     ));
-    assert_eq!(keyed.find_command(2).and_then(|c| c.command.as_deref()), Some("echo aB C:\\temp\\x41"));
+    assert_eq!(keyed.find_command(2).and_then(|c| c.record.command.as_deref()), Some("echo aB C:\\temp\\x41"));
     assert!(keyed.find_command(999).is_none());
     fx.clear();
-    keyed.on_osc633(&format!("V;S;2;{k};replay"), 12, wall(14), &mut fx);
-    keyed.on_osc633(&format!("V;F;99;{k};0;/tmp"), 12, wall(15), &mut fx);
-    keyed.on_osc633(&format!("V;F;2;{k};+0;/tmp"), 12, wall(16), &mut fx);
-    keyed.on_osc633(&format!("V;F;2;{k};0"), 12, wall(17), &mut fx); // missing cwd semicolon
+    keyed.on_osc633(&format!("V;S;2;{k};replay"), at(12), wall(14), &mut fx);
+    keyed.on_osc633(&format!("V;F;99;{k};0;/tmp"), at(12), wall(15), &mut fx);
+    keyed.on_osc633(&format!("V;F;2;{k};+0;/tmp"), at(12), wall(16), &mut fx);
+    keyed.on_osc633(&format!("V;F;2;{k};0"), at(12), wall(17), &mut fx); // missing cwd semicolon
     assert!(fx.is_empty());
     assert_eq!(keyed.refused(), 14);
 
     // Valid vouched Finish (seq=2) with exit code -7 & %XX CWD (all hex + stray % + Windows UNC backslashes):
     // MUST also write the finished `cwd` onto CommandRecord #2!
-    keyed.on_osc633(&format!("V;F;2;{k};-7;\\\\server\\share\\a%3bb%3fc%3Fd%4Ae%3g%g3%"), 15, wall(20), &mut fx);
+    keyed.on_osc633(&format!("V;F;2;{k};-7;\\\\server\\share\\a%3bb%3fc%3Fd%4Ae%3g%g3%"), at(15), wall(20), &mut fx);
     assert!(keyed.is_idle());
     assert_eq!(keyed.active_vouched_seq(), None);
     let expected_cwd = "\\\\server\\share\\a;b?c?dJe%3g%g3%";
@@ -508,25 +545,25 @@ fn marks_tracker_keyed_immunity_supersede_exit_ring_and_unescape() {
     assert!(matches!(
         &fx[1],
         MarkEffect::CommandFinished(r)
-            if r.outcome == CommandOutcome::Exited(VouchedExitCode::from_vouched(-7))
-                && r.end_line == Some(15)
-                && r.cwd.as_deref() == Some(expected_cwd)
+            if r.record.outcome == CommandOutcome::Exited(VouchedExitCode::from_vouched(-7))
+                && r.end == at(15)
+                && r.record.cwd.as_deref() == Some(expected_cwd)
     ));
-    assert_eq!(keyed.find_command(2).and_then(|c| c.cwd.as_deref()), Some(expected_cwd));
+    assert_eq!(keyed.find_command(2).and_then(|c| c.record.cwd.as_deref()), Some(expected_cwd));
     assert_eq!(fx[2], MarkEffect::PromptArrived);
 
     // Finish without active command is refused
     fx.clear();
-    keyed.on_osc633(&format!("V;F;2;{k};0;/tmp"), 15, wall(20), &mut fx);
+    keyed.on_osc633(&format!("V;F;2;{k};0;/tmp"), at(15), wall(20), &mut fx);
     assert!(fx.is_empty());
     assert_eq!(keyed.refused(), 15);
 
     // Command 3: NoStatus (empty status field, same cwd -> NO duplicate CwdChanged, still records cwd)
     fx.clear();
-    keyed.on_osc633(&format!("V;S;3;{k};ls"), 16, wall(21), &mut fx);
-    assert!(matches!(&fx[0], MarkEffect::CommandStarted(r) if r.id == 3));
+    keyed.on_osc633(&format!("V;S;3;{k};ls"), at(16), wall(21), &mut fx);
+    assert!(matches!(&fx[0], MarkEffect::CommandStarted(r) if r.record.id == 3));
     fx.clear();
-    keyed.on_osc633(&format!("V;F;3;{k};;\\\\server\\share\\a%3bb%3fc%3Fd%4Ae%3g%g3%"), 17, wall(22), &mut fx);
+    keyed.on_osc633(&format!("V;F;3;{k};;\\\\server\\share\\a%3bb%3fc%3Fd%4Ae%3g%g3%"), at(17), wall(22), &mut fx);
     assert!(
         !fx.iter().any(|e| matches!(e, MarkEffect::CwdChanged(_))),
         "unchanged CWD on V;F must not emit duplicate CwdChanged"
@@ -534,76 +571,85 @@ fn marks_tracker_keyed_immunity_supersede_exit_ring_and_unescape() {
     assert!(matches!(
         &fx[0],
         MarkEffect::CommandFinished(r)
-            if r.outcome == CommandOutcome::Unknown(UnknownReason::NoStatus)
-                && r.cwd.as_deref() == Some(expected_cwd)
+            if r.record.outcome == CommandOutcome::Unknown(UnknownReason::NoStatus)
+                && r.record.cwd.as_deref() == Some(expected_cwd)
     ));
 
     // Command 4 -> Superseded by Command 5 -> SessionEnded
     fx.clear();
-    keyed.on_osc633(&format!("V;S;4;{k};sleep"), 18, wall(23), &mut fx);
-    assert!(matches!(&fx[0], MarkEffect::CommandStarted(r) if r.id == 4));
+    keyed.on_osc633(&format!("V;S;4;{k};sleep"), at(18), wall(23), &mut fx);
+    assert!(matches!(&fx[0], MarkEffect::CommandStarted(r) if r.record.id == 4));
     fx.clear();
-    keyed.on_osc633(&format!("V;S;5;{k};pwd"), 19, wall(24), &mut fx);
+    keyed.on_osc633(&format!("V;S;5;{k};pwd"), at(19), wall(24), &mut fx);
     assert!(matches!(
         &fx[0],
-        MarkEffect::CommandFinished(r) if r.outcome == CommandOutcome::Unknown(UnknownReason::Superseded)
+        MarkEffect::CommandFinished(r) if r.record.outcome == CommandOutcome::Unknown(UnknownReason::Superseded)
     ));
-    assert!(matches!(&fx[1], MarkEffect::CommandStarted(r) if r.id == 5));
-    fx.clear();
-    keyed.on_epoch_change();
-    assert!(
-        keyed.commands().iter().all(|c| c.prompt_line.is_none() && c.output_line.is_none() && c.end_line.is_none())
+    assert!(matches!(&fx[1], MarkEffect::CommandStarted(r) if r.record.id == 5));
+    let lines = |c: &CommandRecord| (c.prompt_line, c.output_line, c.end_line);
+    let found: Vec<_> = keyed.commands(placed).iter().map(lines).collect();
+    assert_eq!(
+        found,
+        [
+            (Some(10), Some(11), Some(15)),
+            (None, Some(16), Some(17)),
+            (None, Some(18), Some(19)),
+            (None, Some(19), None)
+        ]
     );
+    let nowhere = keyed.commands(|_| None);
+    assert!(nowhere.iter().all(|c| lines(c) == (None, None, None)), "a place the engine cannot find has no line");
+    fx.clear();
     keyed.on_session_exit(wall(30), &mut fx);
     assert!(matches!(
         &fx[0],
-        MarkEffect::CommandFinished(r) if r.outcome == CommandOutcome::Unknown(UnknownReason::SessionEnded)
+        MarkEffect::CommandFinished(r) if r.record.outcome == CommandOutcome::Unknown(UnknownReason::SessionEnded)
     ));
 
     // Claimed mode: bare `V` and `V;...` are refused (never read as claim), OSC 7 / P;Cwd dedup, E preserves `;`
     let mut claimed = MarksTracker::new(MarksMode::Claimed);
     fx.clear();
-    claimed.on_osc633("V", 0, wall(1), &mut fx);
-    claimed.on_osc633(&format!("V;S;1;{k};nope"), 0, wall(1), &mut fx);
+    claimed.on_osc633("V", at(0), wall(1), &mut fx);
+    claimed.on_osc633(&format!("V;S;1;{k};nope"), at(0), wall(1), &mut fx);
     assert!(fx.is_empty());
     assert_eq!(claimed.refused(), 2);
     assert_eq!(claimed.on_cwd("/from-osc7"), Some(String::from("/from-osc7")));
     assert_eq!(claimed.on_cwd("/from-osc7"), None, "unchanged OSC 7 CWD must dedup");
     assert_eq!(claimed.last_cwd(), Some("/from-osc7"));
     fx.clear();
-    claimed.on_osc633("P;Cwd=/from-633%20dir", 0, wall(2), &mut fx);
+    claimed.on_osc633("P;Cwd=/from-633%20dir", at(0), wall(2), &mut fx);
     assert_eq!(claimed.last_cwd(), Some("/from-633 dir"));
     assert_eq!(fx, vec![MarkEffect::CwdChanged(String::from("/from-633 dir"))]);
     fx.clear();
-    claimed.on_osc633("P;Cwd=/from-633%20dir", 0, wall(2), &mut fx);
+    claimed.on_osc633("P;Cwd=/from-633%20dir", at(0), wall(2), &mut fx);
     assert!(fx.is_empty(), "unchanged P;Cwd must not emit duplicate CwdChanged");
-    claimed.on_osc633("A", 0, wall(3), &mut fx);
+    claimed.on_osc633("A", at(0), wall(3), &mut fx);
     assert!(claimed.is_idle());
-    claimed.on_osc633("E;echo a; echo%20b", 0, wall(4), &mut fx);
+    claimed.on_osc633("E;echo a; echo%20b", at(0), wall(4), &mut fx);
     fx.clear();
-    claimed.on_osc133("C", 1, wall(5), &mut fx);
+    claimed.on_osc133("C", at(1), wall(5), &mut fx);
     assert!(matches!(
         &fx[0],
-        MarkEffect::CommandStarted(r) if r.id == 1 && r.command.as_deref() == Some("echo a; echo b")
+        MarkEffect::CommandStarted(r) if r.record.id == 1 && r.record.command.as_deref() == Some("echo a; echo b")
     ));
     // Empty E; leaves pending_command None, and monotonic id advances 1 -> 2
-    claimed.on_osc633("E;", 1, wall(5), &mut fx);
+    claimed.on_osc633("E;", at(1), wall(5), &mut fx);
     fx.clear();
-    claimed.on_osc133("C", 2, wall(6), &mut fx); // supersede in Claimed mode
-    assert!(matches!(&fx[1], MarkEffect::CommandStarted(r) if r.id == 2 && r.command.is_none()));
+    claimed.on_osc133("C", at(2), wall(6), &mut fx); // supersede in Claimed mode
+    assert!(matches!(&fx[1], MarkEffect::CommandStarted(r) if r.record.id == 2 && r.record.command.is_none()));
     for i in 0..=(MAX_COMMANDS as u64 + 2) {
         fx.clear();
-        claimed.on_osc133("C", i, wall(i), &mut fx);
-        claimed.on_osc133("D;7", i + 1, wall(i + 1), &mut fx);
+        claimed.on_osc133("C", at(i), wall(i), &mut fx);
+        claimed.on_osc133("D;7", at(i + 1), wall(i + 1), &mut fx);
     }
-    assert_eq!(claimed.commands().len(), MAX_COMMANDS);
-    assert_eq!(claimed.commands().last().unwrap().outcome, CommandOutcome::Claimed(Some(7)));
+    assert_eq!(claimed.commands(placed).len(), MAX_COMMANDS);
+    assert_eq!(claimed.commands(placed).last().unwrap().outcome, CommandOutcome::Claimed(Some(7)));
 
     fx.clear();
-    claimed.on_osc133("C", 999, wall(999), &mut fx);
+    claimed.on_osc133("C", at(999), wall(999), &mut fx);
     fx.clear();
     claimed.on_session_exit(wall(1000), &mut fx);
-    assert!(matches!(&fx[0], MarkEffect::CommandFinished(r) if r.outcome == CommandOutcome::Claimed(None)));
+    assert!(matches!(&fx[0], MarkEffect::CommandFinished(r) if r.record.outcome == CommandOutcome::Claimed(None)));
 }
 
 #[test]
@@ -1004,7 +1050,7 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
         VtEvent::Progress { state: ProgressState::Running, percent: Some(40) },
         VtEvent::Cwd("/work".into()),
         VtEvent::DeviceResponse(b"\x1b[1;1R".to_vec()),
-        VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 },
+        VtEvent::Osc133 { payload: "C".into(), at: at(0) },
         VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working;app=tool").unwrap()),
     ];
     let mut sess = SessionMachine::new(sid(1), vt, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
@@ -1252,7 +1298,7 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
 
     let mut vt3 = StubVt::new(40, 4);
     vt3.next_events = vec![
-        VtEvent::Osc633 { payload: "D;0".into(), cursor_line: 0 },
+        VtEvent::Osc633 { payload: "D;0".into(), at: at(0) },
         VtEvent::ProgramStatus(crate::status::parse_osc7501("state=done").unwrap()),
     ];
     let mut s3 = SessionMachine::new(sid(3), vt3, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
@@ -1447,19 +1493,16 @@ fn session_edge_cases_and_boundary_invariants() {
     s_srch.on_pty_output(b"DIRTY_ROW3", ts(100), wall(100), &mut fx);
     assert_eq!(s_srch.next_deadline(), Some(ts(20 + SEARCH_COALESCE_MS)));
 
-    // 6. apply_resize: cell_px-only change (new_epoch == prev_epoch) must NOT clear mark line anchors!
-    //    Whereas grid-size change (new_epoch != prev_epoch) MUST clear mark line anchors AND immediately flush searches!
+    // 6. apply_resize: a grid-size change (new_epoch != prev_epoch) flushes searches at once, and neither it
+    //    nor a cell_px-only change takes a command's places from it!
     let mut vt_rs = StubVt::new(40, 4);
-    vt_rs.next_events = vec![
-        VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 },
-        VtEvent::Osc133 { payload: "D;0".into(), cursor_line: 0 },
-    ];
+    vt_rs.next_events =
+        vec![VtEvent::Osc133 { payload: "C".into(), at: at(0) }, VtEvent::Osc133 { payload: "D;0".into(), at: at(1) }];
     let mut s_rs =
         SessionMachine::new(sid(15), vt_rs, ResizePolicy::ExplicitOverride, MarksMode::Claimed, CellPx::default());
     s_rs.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap(), None, &mut fx);
     s_rs.on_pty_output(b"NOOP", ts(10), wall(10), &mut fx);
-    // Single-line command output (start_line == end_line == 0): kills start_line > end_line -> >= and ==!
-    // Also send a subsequent normal NOOP chunk (epoch unchanged) to prove marks are NOT wiped (kills epoch_changed != -> ==)!
+    // Single-line command output: it ended at the start of line 1, so line 0 is all of it.
     s_rs.on_pty_output(b"NOOP", ts(11), wall(11), &mut fx);
     fx.clear();
     s_rs.handle_stream_msg(
@@ -1481,7 +1524,8 @@ fn session_edge_cases_and_boundary_invariants() {
     );
     s_rs.on_pty_output(b"DIRTY_ROW2", ts(12), wall(12), &mut fx); // schedules SearchFlush timer
 
-    // CellPx-only resize keeps same epoch -> mark anchors survive!
+    // CellPx-only resize keeps the epoch, the places and what the search has found.
+    fx.clear();
     s_rs.handle_stream_msg(
         k1,
         att_for(k1),
@@ -1489,6 +1533,8 @@ fn session_edge_cases_and_boundary_invariants() {
         ClientMsg::ExplicitResize { size: GridSize::new(40, 4).unwrap(), cell_px: CellPx { width: 12, height: 24 } },
         &mut fx,
     );
+    assert!(!fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::SearchMatches { .. }, .. })));
+    assert!(s_rs.next_deadline().is_some(), "the pending search flush is still to come");
     fx.clear();
     s_rs.handle_stream_msg(
         k1,
@@ -1499,7 +1545,7 @@ fn session_edge_cases_and_boundary_invariants() {
     );
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(_) }, .. } if *req_id == RequestId::from_raw(3))));
 
-    // Grid resize bumps epoch -> mark anchors cleared, SearchMatches flushed immediately, pending timer cancelled!
+    // Grid resize bumps epoch -> places kept, SearchMatches flushed immediately, pending timer cancelled!
     fx.clear();
     s_rs.handle_stream_msg(
         k1,
@@ -1518,12 +1564,12 @@ fn session_edge_cases_and_boundary_invariants() {
         ClientMsg::CommandOutput { command_id: 1 },
         &mut fx,
     );
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: None }, .. } if *req_id == RequestId::from_raw(5))));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t) }, .. } if *req_id == RequestId::from_raw(5) && t == "0:0:0:49")));
 
-    // 7. CommandOutput where start_line (2) > end_line (0) while end_line < total_lines (4) must return None!
+    // 7. A command that ended before its output began (the cursor went home) printed nothing.
     let mut vt_cmd = StubVt::new(40, 4);
     vt_cmd.cursor.row = 2;
-    vt_cmd.next_events = vec![VtEvent::Osc133 { payload: "C".into(), cursor_line: 2 }];
+    vt_cmd.next_events = vec![VtEvent::Osc133 { payload: "C".into(), at: at(2) }];
     let mut s_cmd =
         SessionMachine::new(sid(16), vt_cmd, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
     s_cmd.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
@@ -1537,11 +1583,11 @@ fn session_edge_cases_and_boundary_invariants() {
         ClientMsg::CommandOutput { command_id: 1 },
         &mut fx,
     );
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: None }, .. } if *req_id == RequestId::from_raw(1))));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t) }, .. } if *req_id == RequestId::from_raw(1) && t.is_empty())));
 
     // 8. Non-prompt mark (Osc133("C")) must NOT wake WaitCondition::Idle; PromptArrived (Osc133("A")) DOES wake it.
     let mut vt_cmd2 = StubVt::new(40, 4);
-    vt_cmd2.next_events = vec![VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 }];
+    vt_cmd2.next_events = vec![VtEvent::Osc133 { payload: "C".into(), at: at(0) }];
     let mut s_idle =
         SessionMachine::new(sid(17), vt_cmd2, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
     fx.clear();
@@ -1857,13 +1903,13 @@ fn session_security_hardening_and_audit_fixes() {
     assert!(!fx.contains(&SessionEffect::SetPtyPaused(false))); // non-paused detach must NOT emit SetPtyPaused(false)!
 
     // 8. Additional exact boundary checks killing remaining mutants:
-    //    - Stream-ordered VtEvent::EpochChanged preserves post-event command anchor (kills !saw_epoch_event)
+    //    - A command run on each screen is read back only while its own screen is showing.
     let mut vt_ep = StubVt::new(40, 4);
     vt_ep.next_events = vec![
-        VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 },
+        VtEvent::Osc133 { payload: "C".into(), at: at(0) },
         VtEvent::EpochChanged,
-        VtEvent::Osc133 { payload: "C".into(), cursor_line: 1 },
-        VtEvent::Osc133 { payload: "D;0".into(), cursor_line: 1 },
+        VtEvent::Osc133 { payload: "C".into(), at: on_alt(at(1)) },
+        VtEvent::Osc133 { payload: "D;0".into(), at: on_alt(at(2)) },
     ];
     let mut s_ep =
         SessionMachine::new(sid(26), vt_ep, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
@@ -1886,6 +1932,12 @@ fn session_security_hardening_and_audit_fixes() {
     );
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: None }, .. } if *req_id == RequestId::from_raw(1))));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t) }, .. } if *req_id == RequestId::from_raw(2) && t == "1:0:1:39")));
+
+    // Command 1 ended on the other screen, where the one after it began, so its output cannot be read there
+    // either; its start, on the screen now showing again, has a line.
+    s_ep.on_pty_output(b"ALT", ts(2), wall(2), &mut fx);
+    let lines = |c: &CommandRecord| (c.output_line, c.end_line);
+    assert_eq!(s_ep.commands().iter().map(lines).collect::<Vec<_>>(), [(Some(0), None), (None, None)]);
 
     //    - SYNC_REARM at exact deadline (now == deadline) must NOT hold!
     let mut vt_sd = StubVt::new(40, 4);
@@ -2026,10 +2078,10 @@ fn session_security_hardening_and_audit_fixes() {
     // Command started at line 3 -> start_line > oldest (3 > 2) -> Some!
     let mut vt_co = StubVt::new(40, 4);
     vt_co.next_events = vec![
-        VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 },
-        VtEvent::Osc133 { payload: "D;0".into(), cursor_line: 0 },
-        VtEvent::Osc133 { payload: "C".into(), cursor_line: 3 },
-        VtEvent::Osc133 { payload: "D;0".into(), cursor_line: 3 },
+        VtEvent::Osc133 { payload: "C".into(), at: at(0) },
+        VtEvent::Osc133 { payload: "D;0".into(), at: at(0) },
+        VtEvent::Osc133 { payload: "C".into(), at: at(3) },
+        VtEvent::Osc133 { payload: "D;0".into(), at: at(4) },
     ];
     let mut s_co =
         SessionMachine::new(sid(32), vt_co, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
@@ -2245,9 +2297,9 @@ fn session_machine_runtime_accessors_and_nonblocking_pty_peek_consume() {
     // Feed a vouched start + finish + a forged mark via vt_mut
     let mut fx = Vec::new();
     sess.vt_mut().next_events = vec![
-        VtEvent::Osc633 { payload: format!("V;S;1;{};echo hi", key.as_str()), cursor_line: 0 },
-        VtEvent::Osc633 { payload: format!("V;F;1;{};0;/home/me", key.as_str()), cursor_line: 1 },
-        VtEvent::Osc633 { payload: String::from("V;S;2;ffffffffffffffffffffffffffffffff;bad"), cursor_line: 1 },
+        VtEvent::Osc633 { payload: format!("V;S;1;{};echo hi", key.as_str()), at: at(0) },
+        VtEvent::Osc633 { payload: format!("V;F;1;{};0;/home/me", key.as_str()), at: at(1) },
+        VtEvent::Osc633 { payload: String::from("V;S;2;ffffffffffffffffffffffffffffffff;bad"), at: at(1) },
     ];
     sess.on_pty_output(b"run", ts(10), wall(10), &mut fx);
     assert_eq!(sess.marks_last_seq(), 1);
@@ -2756,10 +2808,10 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         assert!(lfx.is_empty());
         // Emit working (same-chunk cleared by D;0 -> NO VerifyForeground!) + root done;app=claude + D;0:
         live_sess.vt_mut().next_events = vec![
-            VtEvent::Osc133 { payload: String::from("C"), cursor_line: 0 },
+            VtEvent::Osc133 { payload: String::from("C"), at: at(0) },
             VtEvent::ProgramStatus(crate::status::parse_osc7501("id=w;state=working;app=foo").unwrap()),
             VtEvent::ProgramStatus(crate::status::parse_osc7501("state=done;app=claude").unwrap()),
-            VtEvent::Osc133 { payload: String::from("D;0"), cursor_line: 1 },
+            VtEvent::Osc133 { payload: String::from("D;0"), at: at(1) },
         ];
         live_sess.on_pty_output(b"a", ts(2), wall(2), &mut lfx);
         assert_eq!(live_sess.active_statuses().len(), 1, "CommandFinished must clear active `w` and retain `Done`");
@@ -2964,8 +3016,8 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     fresh.rows[0] = String::from("SEEK_TARGET row");
     fresh.next_events = vec![
         VtEvent::Title(String::from("ReplayedTitle")),
-        VtEvent::Osc633 { payload: format!("V;S;11;{};ls", key.as_str()), cursor_line: 2 },
-        VtEvent::Osc633 { payload: format!("V;F;11;{};0;/replayed", key.as_str()), cursor_line: 2 },
+        VtEvent::Osc633 { payload: format!("V;S;11;{};ls", key.as_str()), at: at(2) },
+        VtEvent::Osc633 { payload: format!("V;F;11;{};0;/replayed", key.as_str()), at: at(2) },
         VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working;app=agent").unwrap()),
         VtEvent::ProgramStatus(crate::status::parse_osc7501("id=sub;state=done;app=agent").unwrap()),
     ];
@@ -3009,8 +3061,8 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     assert_eq!(sess.marks_last_seq(), 15);
     assert_eq!(sess.commands().len(), 2);
     assert_eq!(sess.commands()[1].id, 11);
-    // The Resize tail record bumped epoch, invalidating prior command line anchors!
-    assert_eq!(sess.commands()[1].output_line, None);
+    // The Resize tail record bumped the epoch, and the replayed command is still where its text is.
+    assert_eq!(sess.commands()[1].output_line, Some(2));
     assert_eq!(sess.cwd(), Some("/replayed"));
     assert!(
         fx.iter().any(
@@ -3050,8 +3102,8 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     fresh2.next_events = vec![
         VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working").unwrap()),
         VtEvent::ProgramStatus(crate::status::parse_osc7501("id=keep;state=done").unwrap()),
-        VtEvent::Osc633 { payload: format!("V;S;12;{};echo", key.as_str()), cursor_line: 2 },
-        VtEvent::Osc633 { payload: format!("V;F;12;{};0;/stay", key.as_str()), cursor_line: 2 },
+        VtEvent::Osc633 { payload: format!("V;S;12;{};echo", key.as_str()), at: at(2) },
+        VtEvent::Osc633 { payload: format!("V;F;12;{};0;/stay", key.as_str()), at: at(2) },
     ];
     let tail_no_epoch = [ReplayRecord::Output { at_ms: wall(102), bytes: b"SEEK_TARGET row" }];
     fx.clear();
@@ -3077,7 +3129,6 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     );
     assert_eq!(sess.active_statuses().len(), 1, "CommandFinished during replay must clear active statuses");
     assert_eq!(sess.active_statuses()[0].id, "keep");
-    // Without an epoch bump during tail output, the command's output_line anchor is preserved!
     assert_eq!(sess.commands()[1].output_line, Some(2));
     assert!(fx.iter().any(|e| matches!(
         e,
@@ -3106,15 +3157,15 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     }
     let mut mt = MarksTracker::new(MarksMode::Claimed);
     mt.restore_from_keyframe(MarksMode::Keyed(key), 99, Some(99), 4, None, many_cmds);
-    assert_eq!(mt.commands().len(), MAX_COMMANDS);
-    assert_eq!(mt.commands()[0].id, 4);
-    assert_eq!(mt.commands().last().unwrap().id, (MAX_COMMANDS + 3) as u64);
+    assert_eq!(mt.commands(placed).len(), MAX_COMMANDS);
+    assert_eq!(mt.commands(placed)[0].id, 4);
+    assert_eq!(mt.commands(placed).last().unwrap().id, (MAX_COMMANDS + 3) as u64);
     assert_eq!(
-        mt.commands()[MAX_COMMANDS - 2].outcome,
+        mt.commands(placed)[MAX_COMMANDS - 2].outcome,
         CommandOutcome::Unknown(UnknownReason::Superseded),
         "earlier Running record in keyframe must be normalized"
     );
-    assert_eq!(mt.commands()[MAX_COMMANDS - 1].outcome, CommandOutcome::Running);
+    assert_eq!(mt.commands(placed)[MAX_COMMANDS - 1].outcome, CommandOutcome::Running);
     assert!(!mt.is_idle(), "running last command means tracker is not idle");
     assert_eq!(mt.last_seq(), 99);
     assert_eq!(mt.refused(), 4);
@@ -3153,8 +3204,12 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         ],
     );
     let mut mfx = Vec::new();
-    max_mt.on_osc133("C", 0, wall(1), &mut mfx);
-    assert_eq!(max_mt.commands().last().unwrap().id, 2, "must wrap cleanly past MAX_WIRE_U64 and skip existing id=1");
+    max_mt.on_osc133("C", at(0), wall(1), &mut mfx);
+    assert_eq!(
+        max_mt.commands(placed).last().unwrap().id,
+        2,
+        "must wrap cleanly past MAX_WIRE_U64 and skip existing id=1"
+    );
 
     // `finish_replay(..., ReplayFinish::Live)` (`B2`): finalizes stuck Running command, clears active statuses,
     // resets last_seq unconditionally (even for SAME marks_key!), and assigns non-colliding IDs!
@@ -3221,8 +3276,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
 
     // New shell emits V;A;1 (prompt -> is_idle!), then V;S;2 & V;F;2: NO id collision with historical id=2!
     rfx.clear();
-    live_restore.vt_mut().next_events =
-        vec![VtEvent::Osc633 { payload: format!("V;A;1;{}", key.as_str()), cursor_line: 0 }];
+    live_restore.vt_mut().next_events = vec![VtEvent::Osc633 { payload: format!("V;A;1;{}", key.as_str()), at: at(0) }];
     live_restore.on_pty_output(b"p", ts(21), wall(21), &mut rfx);
     rfx.clear();
     live_restore.register_wait(conn(1), RequestId::from_raw(55), WaitCondition::Idle, 5_000, ts(21), &mut rfx);
@@ -3237,8 +3291,8 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
 
     rfx.clear();
     live_restore.vt_mut().next_events = vec![
-        VtEvent::Osc633 { payload: format!("V;S;2;{};new_cmd", key.as_str()), cursor_line: 1 },
-        VtEvent::Osc633 { payload: format!("V;F;2;{};0;/live", key.as_str()), cursor_line: 2 },
+        VtEvent::Osc633 { payload: format!("V;S;2;{};new_cmd", key.as_str()), at: at(1) },
+        VtEvent::Osc633 { payload: format!("V;F;2;{};0;/live", key.as_str()), at: at(2) },
     ];
     live_restore.on_pty_output(b"q", ts(22), wall(22), &mut rfx);
     assert_eq!(live_restore.commands().len(), 3);
@@ -3282,9 +3336,9 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         ],
     );
     let mut rmt_fx = Vec::new();
-    remapped_mt.on_osc633(&format!("V;F;1;{};0;/proj", key.as_str()), 4, wall(30), &mut rmt_fx);
+    remapped_mt.on_osc633(&format!("V;F;1;{};0;/proj", key.as_str()), at(4), wall(30), &mut rmt_fx);
     assert_eq!(remapped_mt.refused(), 0, "V;F;1 must match remapped running command id=11");
-    assert_eq!(remapped_mt.commands()[1].outcome, CommandOutcome::Exited(VouchedExitCode::from_vouched(0)));
+    assert_eq!(remapped_mt.commands(placed)[1].outcome, CommandOutcome::Exited(VouchedExitCode::from_vouched(0)));
     assert_eq!(remapped_mt.last_cwd(), Some("/proj"));
     // Also verify `last_seq == 0` with Running id > 0 does not invent active_vouched_seq = Some(0),
     // and verify every boundary guard on `restore_from_keyframe`'s `active_vouched_seq`:
@@ -3314,8 +3368,8 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     // 1. Keyed + running + active_vouched_seq = Some(0) -> rejected (None) and Running normalized to Superseded
     zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 0, Some(0), 0, None, vec![running_cmd(5)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), None);
-    assert_eq!(zero_seq_mt.commands()[0].outcome, CommandOutcome::Unknown(UnknownReason::Superseded));
-    zero_seq_mt.on_osc633(&format!("V;F;5;{};0;/bad", key.as_str()), 0, wall(31), &mut rmt_fx);
+    assert_eq!(zero_seq_mt.commands(placed)[0].outcome, CommandOutcome::Unknown(UnknownReason::Superseded));
+    zero_seq_mt.on_osc633(&format!("V;F;5;{};0;/bad", key.as_str()), at(0), wall(31), &mut rmt_fx);
     assert_eq!(zero_seq_mt.refused(), 1);
     // 2. Claimed + running + Some(1) -> None
     zero_seq_mt.restore_from_keyframe(MarksMode::Claimed, 5, Some(1), 0, None, vec![running_cmd(1)]);
@@ -3326,7 +3380,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     // 4. Keyed + running + Some(6) > last_seq(5) -> None and Running normalized to Superseded
     zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(6), 0, None, vec![running_cmd(5)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), None);
-    assert_eq!(zero_seq_mt.commands()[0].outcome, CommandOutcome::Unknown(UnknownReason::Superseded));
+    assert_eq!(zero_seq_mt.commands(placed)[0].outcome, CommandOutcome::Unknown(UnknownReason::Superseded));
     // 5. Keyed + running + Some(5) <= last_seq(5) -> Some(5)
     zero_seq_mt.restore_from_keyframe(MarksMode::Keyed(key), 5, Some(5), 0, None, vec![running_cmd(5)]);
     assert_eq!(zero_seq_mt.active_vouched_seq(), Some(5));
@@ -3341,12 +3395,12 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     );
     assert_eq!(k_sess.marks_active_vouched_seq(), None);
     k_sess.vt_mut().next_events =
-        vec![VtEvent::Osc633 { payload: format!("V;S;2;{};echo hi", key.as_str()), cursor_line: 0 }];
+        vec![VtEvent::Osc633 { payload: format!("V;S;2;{};echo hi", key.as_str()), at: at(0) }];
     let mut kfx = Vec::new();
     k_sess.on_pty_output(b"x", ts(1), wall(1), &mut kfx);
     assert_eq!(k_sess.marks_active_vouched_seq(), Some(2));
     k_sess.vt_mut().next_events =
-        vec![VtEvent::Osc633 { payload: format!("V;F;2;{};0;/tmp", key.as_str()), cursor_line: 1 }];
+        vec![VtEvent::Osc633 { payload: format!("V;F;2;{};0;/tmp", key.as_str()), at: at(1) }];
     k_sess.on_pty_output(b"y", ts(2), wall(2), &mut kfx);
     assert_eq!(k_sess.marks_active_vouched_seq(), None);
 }
@@ -3549,15 +3603,14 @@ fn text_matches_in_range_chunked_halves_on_max_string_truncation() {
     assert_eq!(sess.current_size(), orig_size, "failed ReplayRecord::Resize must not update current_size");
     assert_eq!(sess.current_cell_px(), orig_px, "failed ReplayRecord::Resize must not update current_cell_px");
 
-    // 1. Replay `apply_replay_tail` `saw_epoch_event`: epoch change + epoch-2 command in the SAME
-    //    WAL Output chunk must keep epoch-2 command line anchors intact, while keyframe commands
-    //    from the old numbering space have their stale anchors invalidated!
+    // 1. A command recorded in the chunk that switched screens has its lines on the screen now showing,
+    //    while a keyframe's commands have none: their numbers were the recorded engine's.
     let mut ep_vt = StubVt::new(80, 24);
     ep_vt.next_events = vec![
         VtEvent::EpochChanged,
-        VtEvent::Osc133 { payload: String::from("A"), cursor_line: 1 },
-        VtEvent::Osc133 { payload: String::from("C"), cursor_line: 2 },
-        VtEvent::Osc133 { payload: String::from("D;0"), cursor_line: 3 },
+        VtEvent::Osc133 { payload: String::from("A"), at: on_alt(at(1)) },
+        VtEvent::Osc133 { payload: String::from("C"), at: on_alt(at(2)) },
+        VtEvent::Osc133 { payload: String::from("D;0"), at: on_alt(at(3)) },
     ];
     let stale_kf_cmd = apack_proto::types::CommandRecord {
         id: 1,
@@ -3651,8 +3704,8 @@ fn pr114_round3_unkeyed_osc133a_finalizes_running_command_and_wakes_idle() {
 
     // Emit unkeyed OSC 133;A -> 133;C (running command, no 133;D), register WaitCondition::Idle.
     sess.vt_mut().next_events = vec![
-        VtEvent::Osc133 { payload: String::from("A"), cursor_line: 0 },
-        VtEvent::Osc133 { payload: String::from("C"), cursor_line: 0 },
+        VtEvent::Osc133 { payload: String::from("A"), at: at(0) },
+        VtEvent::Osc133 { payload: String::from("C"), at: at(0) },
     ];
     fx.clear();
     sess.on_pty_output(b"running", ts(10), wall(10), &mut fx);
@@ -3662,7 +3715,7 @@ fn pr114_round3_unkeyed_osc133a_finalizes_running_command_and_wakes_idle() {
 
     // Interrupted command returns straight to prompt with OSC 133;A (omitting D):
     // must finalize command as Claimed(None), emit CommandFinished, and wake WaitCondition::Idle!
-    sess.vt_mut().next_events = vec![VtEvent::Osc133 { payload: String::from("A"), cursor_line: 2 }];
+    sess.vt_mut().next_events = vec![VtEvent::Osc133 { payload: String::from("A"), at: at(2) }];
     fx.clear();
     sess.on_pty_output(b"prompt$ ", ts(20), wall(20), &mut fx);
     assert_eq!(sess.commands()[0].outcome, CommandOutcome::Claimed(None));
@@ -4246,7 +4299,7 @@ fn audit_b3_a_record_replayed_in_parts_is_the_record_replayed_whole() {
         last_cwd: None,
         commands: Vec::new(),
     };
-    let events = || vec![VtEvent::Title("T1".into()), VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 }];
+    let events = || vec![VtEvent::Title("T1".into()), VtEvent::Osc133 { payload: "C".into(), at: at(0) }];
     let mut whole = SessionMachine::new(
         sid(1),
         StubVt::new(40, 4),
@@ -4362,7 +4415,7 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
     sess.vt_mut().next_events = vec![VtEvent::Cwd("/".to_owned() + &"a".repeat(4000))];
     fx.clear();
     sess.on_pty_output(b"CWD", ts(100), wall(100), &mut fx);
-    sess.vt_mut().next_events = (0..200).map(|_| VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 }).collect();
+    sess.vt_mut().next_events = (0..200).map(|_| VtEvent::Osc133 { payload: "C".into(), at: at(0) }).collect();
     fx.clear();
     sess.on_pty_output(b"CMD_FLOOD", ts(101), wall(101), &mut fx);
     let cmd_events = fx
@@ -4377,10 +4430,7 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
     // Unvouched CommandFinished is also capped at 64 per window!
     sess.vt_mut().next_events = (0..100)
         .flat_map(|_| {
-            [
-                VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 },
-                VtEvent::Osc133 { payload: "D;0".into(), cursor_line: 0 },
-            ]
+            [VtEvent::Osc133 { payload: "C".into(), at: at(0) }, VtEvent::Osc133 { payload: "D;0".into(), at: at(0) }]
         })
         .collect();
     fx.clear();
@@ -4418,8 +4468,8 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
     keyed.vt_mut().next_events = (1..=80u64)
         .flat_map(|seq| {
             [
-                VtEvent::Osc633 { payload: format!("V;S;{seq};{};echo", key.as_str()), cursor_line: 0 },
-                VtEvent::Osc633 { payload: format!("V;F;{seq};{};0;/tmp", key.as_str()), cursor_line: 0 },
+                VtEvent::Osc633 { payload: format!("V;S;{seq};{};echo", key.as_str()), at: at(0) },
+                VtEvent::Osc633 { payload: format!("V;F;{seq};{};0;/tmp", key.as_str()), at: at(0) },
             ]
         })
         .collect();
@@ -4623,7 +4673,7 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
         ],
     );
     assert!(mt.last_seq() <= MAX_WIRE_U64);
-    let restored_cmds = mt.commands();
+    let restored_cmds = mt.commands(placed);
     assert_eq!(restored_cmds[0].id, 5);
     assert_eq!(restored_cmds[1].id, 6, "reassigned IDs must continue after highest valid ID 5, not wrap from u64::MAX");
     assert_eq!(restored_cmds[2].id, 7);
@@ -5119,7 +5169,7 @@ fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
 
     // 11. Audit-10 #8: `finish_replay` re-evaluates pending `Text` and `Idle` waiters after `Seek`!
     let mut vt_seek0 = StubVt::new(80, 4);
-    vt_seek0.next_events = vec![VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 }];
+    vt_seek0.next_events = vec![VtEvent::Osc133 { payload: "C".into(), at: at(0) }];
     let mut s_seek =
         SessionMachine::new(sid(100), vt_seek0, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
     s_seek.on_pty_output(b"running", ts(1), wall(1), &mut fx);
@@ -5146,7 +5196,7 @@ fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
     let mut target_vt = StubVt::new(80, 4);
     target_vt.use_row_text_of = true;
     target_vt.rows[0] = "SEEK_FOUND".into();
-    target_vt.next_events = vec![VtEvent::Osc133 { payload: "A".into(), cursor_line: 0 }];
+    target_vt.next_events = vec![VtEvent::Osc133 { payload: "A".into(), at: at(0) }];
     fx.clear();
     s_seek.restore_from_replay(
         target_vt,
@@ -5195,7 +5245,7 @@ fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
     live_base.attach_stream(k_ev, att_for(k_ev), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut r3_fx);
     let mut dead_vt = StubVt::new(80, 4);
     dead_vt.next_events = vec![
-        VtEvent::Osc133 { payload: "A".into(), cursor_line: 0 },
+        VtEvent::Osc133 { payload: "A".into(), at: at(0) },
         VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working").unwrap()),
     ];
     let pending_live_replay = live_base.restore_replaying(
@@ -5255,7 +5305,7 @@ fn pr150_vt_reset_clears_title_and_claimed_cwd_while_protecting_keyed_marks_and_
     claimed.vt_mut().next_events = vec![
         VtEvent::Title("my-title".into()),
         VtEvent::Cwd("/work/dir".into()),
-        VtEvent::Osc133 { payload: "C".into(), cursor_line: 0 },
+        VtEvent::Osc133 { payload: "C".into(), at: at(0) },
     ];
     fx.clear();
     claimed.on_pty_output(b"a", ts(10), wall(10), &mut fx);
@@ -5301,9 +5351,9 @@ fn pr150_vt_reset_clears_title_and_claimed_cwd_while_protecting_keyed_marks_and_
     keyed.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
     keyed.vt_mut().next_events = vec![
         VtEvent::Title("keyed-title".into()),
-        VtEvent::Osc633 { payload: format!("V;S;1;{};echo hi", key.as_str()), cursor_line: 0 },
-        VtEvent::Osc633 { payload: format!("V;F;1;{};0;/vouched/dir", key.as_str()), cursor_line: 1 },
-        VtEvent::Osc633 { payload: format!("V;S;2;{};sleep 10", key.as_str()), cursor_line: 2 },
+        VtEvent::Osc633 { payload: format!("V;S;1;{};echo hi", key.as_str()), at: at(0) },
+        VtEvent::Osc633 { payload: format!("V;F;1;{};0;/vouched/dir", key.as_str()), at: at(1) },
+        VtEvent::Osc633 { payload: format!("V;S;2;{};sleep 10", key.as_str()), at: at(2) },
     ];
     fx.clear();
     keyed.on_pty_output(b"b", ts(30), wall(30), &mut fx);
@@ -5326,4 +5376,72 @@ fn pr150_vt_reset_clears_title_and_claimed_cwd_while_protecting_keyed_marks_and_
         !fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::CwdChanged { .. }, .. })),
         "Keyed RIS must not broadcast CwdChanged"
     );
+}
+
+#[test]
+fn command_output_stops_where_the_command_did() {
+    let output = |from: Option<AnchorId>, to: Option<AnchorId>| {
+        let mut vt = StubVt::new(40, 6);
+        vt.next_events =
+            vec![VtEvent::Osc133 { payload: "C".into(), at: from }, VtEvent::Osc133 { payload: "D;0".into(), at: to }];
+        let mut sess =
+            SessionMachine::new(sid(1), vt, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+        let mut fx = Vec::new();
+        sess.on_pty_output(b"NOOP", ts(1), wall(1), &mut fx);
+        sess.extract_command_output(1)
+    };
+    // At the start of a line nothing was printed on that line: the shell's next prompt is drawn there.
+    assert_eq!(output(at(1), at(3)).as_deref(), Some("1:0:2:39"));
+    // Part way along a line, the command printed the columns before it, and the prompt follows.
+    assert_eq!(output(at(1), at_col(3, 5)).as_deref(), Some("1:0:3:4"));
+    assert_eq!(output(at(1), at_col(1, 1)).as_deref(), Some("1:0:1:0"));
+    // Just past the end of a full line.
+    assert_eq!(output(at(1), at_col(2, 40)).as_deref(), Some("1:0:2:39"));
+    // It ended where it began, having printed nothing, at the start of a line or along one.
+    assert_eq!(output(at(1), at(1)).as_deref(), Some(""));
+    assert_eq!(output(at_col(1, 7), at_col(1, 7)).as_deref(), Some(""));
+    // A place that is gone or was never kept leaves nothing to read between.
+    assert_eq!(output(at(1), on_alt(at(3))), None);
+    assert_eq!(output(on_alt(at(1)), at(3)), None);
+    assert_eq!(output(None, at(3)), None);
+}
+
+#[test]
+fn an_engine_is_asked_to_keep_only_the_places_commands_name() {
+    let mut sess = SessionMachine::new(
+        sid(1),
+        StubVt::new(40, 6),
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let mut fx = Vec::new();
+    sess.on_pty_output(b"no marks", ts(1), wall(1), &mut fx);
+    assert!(sess.vt().retained.is_empty(), "nothing to let go of without a mark");
+
+    let marks = || {
+        vec![
+            VtEvent::Osc133 { payload: "A".into(), at: at(1) },
+            VtEvent::Osc133 { payload: "E;ls".into(), at: at_col(1, 4) },
+            VtEvent::Osc633 { payload: "C".into(), at: at(2) },
+        ]
+    };
+    sess.vt_mut().next_events = marks();
+    sess.on_pty_output(b"NOOP", ts(2), wall(2), &mut fx);
+    let kept = vec![AnchorId(1 << 16), AnchorId(2 << 16)];
+    assert_eq!(sess.vt().retained, std::slice::from_ref(&kept));
+    assert_eq!(sess.commands()[0].prompt_line, Some(1));
+
+    // A replay feeds the same marks, and lets go of the rest too.
+    let mut sess = SessionMachine::new(
+        sid(2),
+        StubVt::new(40, 6),
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    sess.vt_mut().next_events = marks();
+    sess.replay_record(&ReplayRecord::Output { at_ms: wall(3), bytes: b"NOOP" });
+    sess.replay_record(&ReplayRecord::Output { at_ms: wall(4), bytes: b"NOOP" });
+    assert_eq!(sess.vt().retained, [kept]);
 }

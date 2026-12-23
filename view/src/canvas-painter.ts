@@ -1,5 +1,5 @@
 import type { GlyphRun, LineKind, RowDrawing } from './draw.ts'
-import { css, fontOf, measure, type Font, type Metrics, type Painter, type Scene } from './painter.ts'
+import { css, fontOf, measure, snapped, type Font, type Metrics, type Painter, type Scene } from './painter.ts'
 
 /** How many CSS colour strings and measured fallback glyphs are cached before rolling over. */
 const REMEMBERED = 4096
@@ -90,7 +90,7 @@ export class CanvasPainter implements Painter {
     this.columns = columns
     this.rows = rows
     this.pixelRatio = ratio
-    this.gutter = gutter
+    this.gutter = snapped(gutter, ratio)
     this.metrics = measure(this.context, this.font, ratio)
 
     const metricsChanged =
@@ -99,7 +99,7 @@ export class CanvasPainter implements Painter {
       || this.metrics.cellHeight !== prevHeight
       || this.metrics.baseline !== prevBaseline
 
-    const width = columns * this.metrics.cellWidth + gutter
+    const width = columns * this.metrics.cellWidth + this.gutter
     const height = rows * this.metrics.cellHeight
     this.canvas.width = Math.round(width * ratio)
     this.canvas.height = Math.round(height * ratio)

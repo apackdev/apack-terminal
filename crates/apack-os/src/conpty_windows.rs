@@ -20,7 +20,7 @@
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -543,6 +543,20 @@ fn has_exited(process: &OwnedHandle, millis: u32) -> io::Result<bool> {
         windows_sys::Win32::Foundation::WAIT_TIMEOUT => Ok(false),
         _ => Err(io::Error::last_os_error()),
     }
+}
+
+/// What waits for `child` to exit, on a handle of its own so `child` can be reaped or dropped meanwhile.
+pub(crate) fn leader_exit(child: &dyn Child) -> Result<impl FnOnce() + Send + 'static, OsError> {
+    let context = "duplicating the shell's process handle";
+    let handle = child
+        .as_raw_handle()
+        .ok_or_else(|| OsError::io(context, io::Error::other("the child has no process handle")))?;
+    // SAFETY: `handle` is `child`'s own process handle, which stays open for the length of this borrow of it.
+    let process =
+        unsafe { BorrowedHandle::borrow_raw(handle) }.try_clone_to_owned().map_err(|err| OsError::io(context, err))?;
+    Ok(move || {
+        let _ = has_exited(&process, INFINITE);
+    })
 }
 
 fn terminate(process: &OwnedHandle) -> io::Result<()> {

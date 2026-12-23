@@ -22,6 +22,7 @@ exclude_re = [
     #    functional tests (verified by AddressSanitizer in CI).
     "crates/apack-vt-ghostty/src/engine/mod.rs:.*<impl Drop for (GhosttyEngine|CallbackBox)>::drop",
     "crates/apack-vt-ghostty/src/input.rs:.*<impl Drop for InputEncoders>::drop",
+    "crates/apack-vt-ghostty/src/engine/anchors.rs:.*<impl Drop for TrackedCell>::drop",
     # 2. Boundary strictness (`<`/`<=`, `>`/`>=`) in Kitty placeholder aspect-ratio `fit`, where both
     #    branches compute the exact same floating-point value at the dividing boundary.
     "crates/apack-vt-ghostty/src/placeholders.rs:.*replace (<|>) with (<=|>=) in fit",
@@ -45,7 +46,7 @@ exclude_re = [
     # 2. Disjoint single-bit POSIX/Win32/Ghostty flags produce identical bitmasks under `|` and `^`.
     "crates/apack-vt-ghostty/src/engine/render.rs:.*replace \\| with \\^ in GhosttyEngine::feed_paced",
     "crates/apack-vt-ghostty/src/engine/snapshot.rs:.*replace \\| with \\^ in derive_continuation_kitty_state",
-    "crates/apack-os/src/signal.rs:.*replace \\| with \\^ in probe_child_exit_unreaped",
+    "crates/apack-os/src/signal.rs:.*replace \\| with \\^ in child_exit_unreaped",
     "crates/apack-os/src/transport.rs:.*replace \\| with \\^ in acquire_socket_hold",
     "crates/apack-os/src/image_sources/posix.rs:.*replace \\| with \\^$",
     "crates/apack-os/src/image_sources/windows.rs:.*replace \\| with \\^$",

@@ -1,6 +1,8 @@
 //! [`apack_core::vt::VtEngine`] implementation, batched text extraction, and bounded search.
 
-use apack_core::vt::{CompressStep, DirtyViewport, PasteEncode, VtEngine, VtEvent, VtGenerations, VtSnapshotMeta};
+use apack_core::vt::{
+    AnchorId, AnchorPos, CompressStep, DirtyViewport, PasteEncode, VtEngine, VtEvent, VtGenerations, VtSnapshotMeta,
+};
 use apack_proto::types::{
     CellPos, CellPx, CellSpan, CursorShape, GridSize, ImagePlacement, KeyInput, PackedRow, PaletteOverrides,
     PointerInput,
@@ -111,6 +113,14 @@ impl VtEngine for GhosttyEngine {
             modes: self.modes,
             images_gen: self.gens.images,
         }
+    }
+
+    fn anchor_pos(&self, anchor: AnchorId) -> Option<AnchorPos> {
+        self.find_anchor(anchor)
+    }
+
+    fn retain_anchors(&mut self, keep: &[AnchorId]) {
+        self.keep_anchors(keep);
     }
 
     fn generations(&self) -> VtGenerations {

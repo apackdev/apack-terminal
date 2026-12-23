@@ -3,7 +3,8 @@
 //! Responsibilities:
 //! - Monotonic timestamps (`at_ms = at_ms.max(last_at_ms)`).
 //! - Direct whole-record `File::write_all` (no `BufWriter` partial-record flushes across 8 KiB edges).
-//! - Automatic segment rollover hint at `segment_target_bytes` when the VT parser is at ground.
+//! - Automatic segment rollover hint at `segment_target_bytes` when the VT parser is at ground, held off
+//!   until a segment's records take as much room as a large keyframe does.
 //! - Non-ground infinite-escape cap (`max_non_ground_bytes`) emitting explicit [`GapReason::NonGroundCap`].
 //! - `sync_data()` + 72-byte [`SegmentFooter`] (committing `records_end_offset` + SHA-256) + parent dir sync on seal.
 //! - $O(1)$ budget eviction accounting for both segments and `blobs/`, serialized against reader discovery.
@@ -58,6 +59,7 @@ pub const LIVE_BLOB_REFUSAL: &str = "image blobs on screen past half the recordi
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalConfig {
     /// Target byte size at which an active segment requests a rollover keyframe (clamped `>= 4 KiB`).
+    /// One whose keyframe is over half of this runs to twice the keyframe's size instead.
     pub segment_target_bytes: u64,
     /// Maximum aggregate bytes retained across segments + blobs before $O(1)$ eviction.
     pub budget_bytes: u64,
@@ -84,6 +86,18 @@ impl WalConfig {
         self.segment_target_bytes.max(MIN_SEGMENT_TARGET_BYTES)
     }
 
+    /// Size at which a segment whose record 0 took `keyframe_bytes` requests a rollover:
+    /// [`Self::effective_segment_target`], or twice the keyframe where that is more.
+    ///
+    /// Keyframes are never more of a recording than what follows them. A keyframe grows with the
+    /// terminal (stored and part-sent images are in it), and one already over the target would
+    /// otherwise be replaced at every output, each copy evicting history to repeat the screen. A
+    /// record holds at most [`MAX_RECORD_PAYLOAD`], so twice one stays within
+    /// [`MAX_SEGMENT_FILE_BYTES`].
+    pub fn rollover_bytes(&self, keyframe_bytes: u64) -> u64 {
+        self.effective_segment_target().max(keyframe_bytes.saturating_mul(2))
+    }
+
     /// The most the image blobs a recording cannot evict may take: those written since the latest
     /// keyframe that are still on screen, and those the latest keyframe references. Half the budget,
     /// so images on screen can never evict more than half the history: a blob that would take them
@@ -106,7 +120,7 @@ impl WalConfig {
 pub enum RolloverHint {
     /// Active segment is below target size (or VT is not yet at ground).
     Continue,
-    /// Active segment reached `segment_target_bytes` at a ground boundary; capture a keyframe next.
+    /// Active segment reached [`WalConfig::rollover_bytes`] at a ground boundary; capture a keyframe next.
     NeedKeyframe,
 }
 
@@ -134,6 +148,8 @@ struct ActiveSegment {
     path: PathBuf,
     file: File,
     size_bytes: u64,
+    /// How much of `size_bytes` record 0 is.
+    keyframe_bytes: u64,
     first_ms: u64,
     last_ms: u64,
     record_count: u32,
@@ -376,6 +392,7 @@ impl WalWriter {
                         path,
                         file,
                         size_bytes: scan.valid_records_end as u64,
+                        keyframe_bytes: scan.keyframe_end as u64,
                         first_ms: first.at_ms,
                         last_ms: seg_last_ms,
                         record_count,
@@ -696,6 +713,7 @@ impl WalWriter {
             path,
             file,
             size_bytes,
+            keyframe_bytes: size_bytes,
             first_ms: at_ms,
             last_ms: at_ms,
             record_count: 1,
@@ -756,7 +774,7 @@ impl WalWriter {
     /// Appends raw PTY output bytes to the active segment, enforcing the non-ground escape run cap.
     ///
     /// Returns [`RolloverHint::NeedKeyframe`] when the active segment has reached
-    /// `segment_target_bytes` and `vt_at_ground` is `true`, or when the hard segment size cap is hit.
+    /// [`WalConfig::rollover_bytes`] and `vt_at_ground` is `true`, or when the hard segment size cap is hit.
     pub fn record_output(&mut self, at_ms: u64, bytes: &[u8], vt_at_ground: bool) -> Result<RolloverHint, WalError> {
         self.record_output_capped(at_ms, bytes, vt_at_ground, crate::MAX_SEGMENT_FILE_BYTES)
     }
@@ -815,7 +833,7 @@ impl WalWriter {
         }
 
         let needs_rollover = vt_at_ground
-            && self.active.as_ref().is_some_and(|a| a.size_bytes >= self.config.effective_segment_target());
+            && self.active.as_ref().is_some_and(|a| a.size_bytes >= self.config.rollover_bytes(a.keyframe_bytes));
         Ok(if needs_rollover { RolloverHint::NeedKeyframe } else { RolloverHint::Continue })
     }
 

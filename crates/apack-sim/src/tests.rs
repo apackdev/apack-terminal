@@ -1,7 +1,7 @@
 use apack_core::lease::ConnId;
 use apack_core::marks::MarksMode;
-use apack_core::session::{SessionEffect, SessionMachine};
-use apack_core::time::TimestampMs;
+use apack_core::session::{SessionEffect, SessionMachine, StreamAttachmentId};
+use apack_core::time::{TimestampMs, WallMs};
 use apack_core::vt::{CompressStep, PasteEncode, VtEngine};
 use apack_proto::messages::{BrokerMsg, ClientMsg};
 use apack_proto::types::{
@@ -562,4 +562,141 @@ fn mock_vt_history_rows_say_whether_they_stopped_for_the_budget() {
     let mut one = Vec::new();
     assert!(vt.extract_history_rows(0, 5, 1, &mut one));
     assert_eq!(one.len(), 1);
+}
+
+/// A shell that marks its prompts, and one client attached to it.
+struct Shell {
+    session: SessionMachine<MockVt>,
+}
+
+impl Shell {
+    fn client() -> (ConnId, NonZeroStreamId) {
+        (ConnId::new(1).unwrap(), NonZeroStreamId::new(1).unwrap())
+    }
+
+    fn new() -> Self {
+        let size = GridSize::new(40, 12).unwrap();
+        let mut session = SessionMachine::new(
+            SessionId::new(1).unwrap(),
+            MockVt::new(size, 100),
+            ResizePolicy::ExplicitOverride,
+            MarksMode::Claimed,
+            CellPx::default(),
+        );
+        let flags = SubFlags::from_bits(SubFlags::VIEW | SubFlags::EVENTS).unwrap();
+        session.attach_stream(Self::client(), Self::attachment(), flags, None, &mut Vec::new());
+        Self { session }
+    }
+
+    fn attachment() -> StreamAttachmentId {
+        StreamAttachmentId::new(1).unwrap()
+    }
+
+    fn prints(&mut self, bytes: &str) {
+        self.session.on_pty_output(
+            bytes.as_bytes(),
+            TimestampMs::from_millis(1),
+            WallMs::from_millis(1),
+            &mut Vec::new(),
+        );
+    }
+
+    /// Draws a prompt, runs `command`, and ends it where `output` leaves the cursor.
+    fn runs(&mut self, command: &str, output: &str) {
+        self.prints(&format!("\x1b]133;A\x07$ {command}\r\n\x1b]133;C\x07{output}\x1b]133;D;0\x07"));
+    }
+
+    fn ask(&mut self, msg: ClientMsg) -> BrokerMsg {
+        let mut fx = Vec::new();
+        self.session.handle_stream_msg(Self::client(), Self::attachment(), RequestId::from_raw(9), msg, &mut fx);
+        let answer = fx.into_iter().find_map(|effect| match effect {
+            SessionEffect::Send { req_id, msg, .. } if req_id == RequestId::from_raw(9) => Some(msg),
+            _ => None,
+        });
+        answer.expect("an answer")
+    }
+
+    fn output(&mut self, command_id: u64) -> Option<String> {
+        match self.ask(ClientMsg::CommandOutput { command_id }) {
+            BrokerMsg::CommandOutputReply { text } => text,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Each command's prompt, output and end lines.
+    fn lines(&mut self) -> Vec<[Option<u64>; 3]> {
+        match self.ask(ClientMsg::Commands) {
+            BrokerMsg::CommandsReply { commands } => {
+                commands.iter().map(|c| [c.prompt_line, c.output_line, c.end_line]).collect()
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_commands_output_ends_before_the_next_prompt() {
+    let mut shell = Shell::new();
+    shell.runs("echo hi", "hi\r\n");
+    shell.runs("true", "");
+    shell.runs("printf abc", "abc");
+    shell.prints("%\r\n\x1b]133;A\x07$ make\r\n\x1b]133;C\x07compiling\r\nlinking");
+    assert_eq!(shell.output(1).as_deref(), Some("hi"));
+    assert_eq!(shell.output(2).as_deref(), Some(""));
+    assert_eq!(shell.output(3).as_deref(), Some("abc"));
+    assert_eq!(shell.output(4).as_deref().map(str::trim_end), Some("compiling\nlinking"), "one still running");
+    assert_eq!(shell.output(5), None);
+    let known = [
+        [Some(0), Some(1), Some(2)],
+        [Some(2), Some(3), Some(3)],
+        [Some(3), Some(4), Some(4)],
+        [Some(5), Some(6), None],
+    ];
+    assert_eq!(shell.lines(), known);
+}
+
+#[test]
+fn a_command_keeps_its_place_through_a_resize_and_another_screen() {
+    let mut shell = Shell::new();
+    shell.runs("one", "a\r\nb\r\n");
+    shell.runs("two", "c");
+    let lines = shell.lines();
+    assert_eq!(lines, [[Some(0), Some(1), Some(3)], [Some(3), Some(4), Some(4)]]);
+
+    let wider = GridSize::new(41, 12).unwrap();
+    shell.session.handle_stream_msg(
+        Shell::client(),
+        Shell::attachment(),
+        RequestId::from_raw(2),
+        ClientMsg::ExplicitResize { size: wider, cell_px: CellPx::default() },
+        &mut Vec::new(),
+    );
+    assert_eq!(shell.lines(), lines);
+    assert_eq!(shell.output(1).as_deref(), Some("a\nb"));
+
+    // A full-screen program has a screen of its own, where the shell's commands are nowhere.
+    shell.prints("\x1b[?1049hthe editor\r\nits second line\r\nits third");
+    assert_eq!(shell.lines(), [[None; 3], [None; 3]]);
+    assert_eq!(shell.output(1), None, "read out of the editor");
+    shell.prints("\x1b]133;A\x07\x1b]133;C\x07x\x1b]133;D\x07");
+    assert_eq!(shell.lines()[2], [Some(2), Some(2), Some(2)]);
+
+    shell.prints("\x1b[?1049l");
+    assert_eq!(shell.lines(), [lines[0], lines[1], [None; 3]]);
+    assert_eq!(shell.output(1).as_deref(), Some("a\nb"));
+    assert_eq!(shell.output(2).as_deref(), Some("c"));
+    assert_eq!(shell.output(3), None, "the editor's own");
+}
+
+#[test]
+fn a_command_whose_text_has_left_the_history_has_no_place() {
+    let mut shell = Shell::new();
+    shell.runs("one", "a\r\n");
+    shell.runs("two", &"line\r\n".repeat(50));
+    let before = shell.lines();
+    assert_eq!(before[1], [Some(2), Some(3), Some(53)], "scrolling into the history renumbers nothing");
+    shell.prints(&"more\r\n".repeat(62));
+    assert_eq!(shell.lines(), [[None; 3], [None, None, Some(53)]]);
+    assert_eq!(shell.output(1), None);
+    assert_eq!(shell.output(2), None, "its first lines are gone");
 }

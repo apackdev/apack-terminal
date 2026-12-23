@@ -24,9 +24,9 @@ use crate::directory::{
 use crate::format::{
     EngineCheckpoint, FORMAT_VERSION, GapReason, KeyframeV2, MAX_ENGINE_SNAPSHOT_BYTES, MAX_RECORD_PAYLOAD,
     MAX_VISUAL_ALT_ROWS, MAX_VISUAL_IMAGES, MAX_VISUAL_PRIMARY_ROWS, META_LEN, META_MAGIC, MIN_RECORD_LEN,
-    RECORD_FLAG_ZLIB, RECORD_HEADER_LEN, RecordingMeta, SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC, SegmentFooter,
-    VisualKeyframe, WalRecord, check_payload_limit, decode_one_record, encode_framed_record, hash_segment_records,
-    is_oversized_engine_snapshot, needs_zlib_limit_check, scan_segment,
+    RECORD_FLAG_ZLIB, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, RecordingMeta, SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC,
+    SegmentFooter, VisualKeyframe, WalRecord, check_payload_limit, decode_one_record, encode_framed_record,
+    hash_segment_records, is_oversized_engine_snapshot, needs_zlib_limit_check, scan_segment,
 };
 use crate::reader::{WalReader, read_sealed_header_and_footer, try_read_footer};
 use crate::reaper::{MAX_REAP_HANDLES, WalReaper, global_reaper};
@@ -4193,6 +4193,72 @@ fn worker_queued_non_ground_cap_keeps_the_same_bytes_as_drained_writes() {
     assert_eq!(drained[1].record, WalRecord::Output(b"\x07ok\x1b]".to_vec()));
     assert_eq!(drained[2].record, WalRecord::Gap { dropped_bytes: 3, reason: GapReason::NonGroundCap });
     assert_eq!(run(false), drained);
+}
+
+/// A keyframe holding `len` checkpoint bytes that zlib cannot shrink.
+fn incompressible_keyframe(len: usize) -> KeyframeV2 {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let bytes = (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect();
+    let mut keyframe = sample_keyframe(None, None, None);
+    keyframe.engine = Some(EngineCheckpoint { engine_abi_hash: [7; 32], snapshot_bytes: bytes });
+    keyframe
+}
+
+#[test]
+fn a_keyframe_over_the_target_waits_for_as_much_output_as_it_holds() {
+    let dir = tempdir().unwrap();
+    let reg = RecordingRegistry::new();
+    let cfg = WalConfig { segment_target_bytes: MIN_SEGMENT_TARGET_BYTES, ..WalConfig::default() };
+    assert_eq!(cfg.rollover_bytes(MIN_SEGMENT_TARGET_BYTES / 2), MIN_SEGMENT_TARGET_BYTES);
+    assert_eq!(cfg.rollover_bytes(MIN_SEGMENT_TARGET_BYTES / 2 + 1), MIN_SEGMENT_TARGET_BYTES + 2);
+    // Within the file cap for the largest keyframe there can be.
+    let largest = (RECORD_HEADER_LEN + MAX_RECORD_PAYLOAD + RECORD_TRAILER_LEN) as u64;
+    assert!(WalConfig::default().rollover_bytes(largest) < MAX_SEGMENT_FILE_BYTES);
+
+    let mut writer = WalWriter::open_or_create(dir.path(), [6; 16], 100, cfg, reg.clone()).unwrap();
+    writer.start_segment_with_keyframe(100, &incompressible_keyframe(20_000)).unwrap();
+    let keyframe = writer.total_segment_bytes();
+    assert!(keyframe > 20_000);
+    let framing = (RECORD_HEADER_LEN + RECORD_TRAILER_LEN) as u64;
+
+    let short = vec![b'o'; usize::try_from(keyframe - 2 * framing - 2).unwrap()];
+    assert_eq!(writer.record_output(101, &short, true).unwrap(), RolloverHint::Continue);
+    assert_eq!(writer.total_segment_bytes(), 2 * keyframe - framing - 2);
+    drop(writer);
+
+    // Picked up again, it is spaced by the keyframe it already holds.
+    let mut writer = WalWriter::open_or_create(dir.path(), [6; 16], 100, cfg, reg).unwrap();
+    assert_eq!(writer.record_output(102, b"o", true).unwrap(), RolloverHint::Continue);
+    assert_eq!(writer.total_segment_bytes(), 2 * keyframe - 1);
+    assert_eq!(writer.record_output(103, b"o", false).unwrap(), RolloverHint::Continue, "not off ground");
+    assert_eq!(writer.record_output(104, b"o", true).unwrap(), RolloverHint::NeedKeyframe);
+}
+
+#[test]
+fn a_keyframe_over_two_megabytes_does_not_evict_the_history_before_it() {
+    let dir = tempdir().unwrap();
+    let mut writer =
+        WalWriter::open_or_create(dir.path(), [6; 16], 100, WalConfig::default(), RecordingRegistry::new()).unwrap();
+    for at in 0..10 {
+        writer.start_segment_with_keyframe(100 + at, &sample_keyframe(None, None, None)).unwrap();
+        writer.record_output(100 + at, b"history", true).unwrap();
+    }
+    let big = incompressible_keyframe(3 << 20);
+    writer.start_segment_with_keyframe(200, &big).unwrap();
+    for at in 0..20 {
+        if writer.record_output(201 + at, b"x", true).unwrap() == RolloverHint::NeedKeyframe {
+            writer.start_segment_with_keyframe(201 + at, &big).unwrap();
+        }
+    }
+    assert_eq!(writer.segment_count(), 11, "every byte of output asked for another keyframe");
+    assert!(dir.path().join("seg-000001.apks").exists());
 }
 
 #[test]

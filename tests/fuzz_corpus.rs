@@ -217,11 +217,11 @@ fn committed_seeds_exercise_deep_parser_branches() {
     let max = apack_proto::MAX_WIRE_U64;
     tracker.on_osc633(
         &format!("V;S;{max};{};max", std::str::from_utf8(harnesses::MARKS_FUZZ_KEY).unwrap()),
-        0,
+        None,
         apack_core::time::WallMs::from_millis(1),
         &mut effects,
     );
-    assert!(matches!(effects.as_slice(), [MarkEffect::CommandStarted(r)] if r.id == max));
+    assert!(matches!(effects.as_slice(), [MarkEffect::CommandStarted(started)] if started.record.id == max));
     let keyed_ops = fs::read(seeds_root.join("v2_marks").join("keyed_ops")).expect("read keyed_ops");
     let holds = |needle: String| keyed_ops.windows(needle.len()).any(|w| w == needle.as_bytes());
     assert!(holds(format!("V;S;{max};")), "keyed_ops must start a command at the largest wire id");

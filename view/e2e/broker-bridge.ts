@@ -290,6 +290,7 @@ const HARNESS_HTML = `<!doctype html>
     }
 
     let state = null
+    let crowd = []
 
     window.__apackE2E = {
       async mountLiveSession(opts) {
@@ -542,6 +543,27 @@ const HARNESS_HTML = `<!doctype html>
             imageTextureCount: state.painter.imageTextureCount,
           },
         }
+      },
+
+      /** Opens WebGL contexts until the browser takes the view's away, as a page of many terminals does. */
+      async crowdOutWebGLContext() {
+        if (!state || !(state.painter instanceof WebGL2AtlasPainter)) {
+          throw new Error('WebGL2AtlasPainter not active')
+        }
+        crowd = []
+        while (!state.painter.isContextLost && crowd.length < 64) {
+          const gl = document.createElement('canvas').getContext('webgl2')
+          if (gl) crowd.push(gl)
+          await new Promise((r) => setTimeout(r, 0))
+        }
+        await window.__apackE2E.waitAnimationFrames(4)
+        return { isContextLost: state.painter.isContextLost, opened: crowd.length }
+      },
+
+      /** Gives up the contexts crowdOutWebGLContext opened. */
+      async uncrowdWebGLContexts() {
+        for (const gl of crowd) gl.getExtension('WEBGL_lose_context')?.loseContext()
+        crowd = []
       },
 
       async teardown() {

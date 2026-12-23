@@ -12,7 +12,7 @@ use apack_core::marks::{MarkEffect, MarksMode, MarksTracker};
 use apack_core::session::{ReplayRecord, RestoreKeyframe, SessionMachine, StreamAttachmentId};
 use apack_core::status::{StatusTable, confirm_foreground_app, parse_osc7501};
 use apack_core::time::{TimestampMs, WallMs};
-use apack_core::vt::VtEngine;
+use apack_core::vt::{AnchorId, AnchorPos, MAX_ANCHORS, VtEngine};
 use apack_os::image_sources::{Base64, Decoded, Load, PATH_BYTES, Scanner, Source, encoded, rules, shared_memory_name};
 use apack_proto::codec::{Reader, Writer};
 use apack_proto::frame::{DecodedFrame, FrameDecoder, encode_frame};
@@ -545,6 +545,9 @@ fn fuzz_marks_ops(mode: MarksMode, key: MarksKey, mut ops: &[u8]) {
     const MAX_OPS: usize = apack_proto::MAX_COMMANDS + 32;
     let mut tracker = MarksTracker::new(mode);
     let mut effects = Vec::new();
+    // Each mark's anchor is the line it was made on. The text before `gone` has left the history.
+    let mut gone = 0u64;
+    let place = |gone: u64| move |at: AnchorId| (at.0 >= gone).then_some(AnchorPos { line: at.0 - gone, col: 0 });
     let mut now = 1_700_000_000_000u64;
     let mut steps = 0usize;
     while let [op, len, tail @ ..] = ops {
@@ -555,7 +558,7 @@ fn fuzz_marks_ops(mode: MarksMode, key: MarksKey, mut ops: &[u8]) {
         let (payload, next) = tail.split_at(usize::from(*len).min(tail.len()));
         ops = next;
         let text = String::from_utf8_lossy(payload);
-        let line = u64::from(*op) * 3;
+        let at = Some(AnchorId(u64::from(*op) * 3));
         // Mostly forward in small steps, and now and then far ahead, as a hostile recording's stamps can be
         now =
             if op & 0x80 == 0 { now.saturating_add(u64::from(*len)) } else { now.saturating_mul(u64::from(*len) + 2) };
@@ -567,12 +570,12 @@ fn fuzz_marks_ops(mode: MarksMode, key: MarksKey, mut ops: &[u8]) {
             u64::from_le_bytes(bytes)
         };
         match op % 8 {
-            0 => tracker.on_osc633(&text, line, wall, &mut effects),
-            1 => tracker.on_osc133(&text, line, wall, &mut effects),
+            0 => tracker.on_osc633(&text, at, wall, &mut effects),
+            1 => tracker.on_osc133(&text, at, wall, &mut effects),
             2 => {
                 let _ = tracker.on_cwd(&text);
             }
-            3 => tracker.on_epoch_change(),
+            3 => gone = u64::from(*len) * 3,
             4 => tracker.on_session_exit(wall, &mut effects),
             5 => tracker
                 .apply_wal_marks(if payload.first().is_some_and(|b| b & 1 == 1) { Some(key) } else { None }, as_u64()),
@@ -580,13 +583,21 @@ fn fuzz_marks_ops(mode: MarksMode, key: MarksKey, mut ops: &[u8]) {
                 let restored_mode = tracker.mode();
                 let (last_seq, active, refused) = (tracker.last_seq(), tracker.active_vouched_seq(), tracker.refused());
                 let cwd = tracker.last_cwd().map(str::to_owned);
-                tracker.restore_from_keyframe(restored_mode, last_seq, active, refused, cwd, tracker.commands());
+                tracker.restore_from_keyframe(
+                    restored_mode,
+                    last_seq,
+                    active,
+                    refused,
+                    cwd,
+                    tracker.commands(place(gone)),
+                );
             }
             _ => tracker.prepare_for_live_after_restore(mode, wall),
         }
         for effect in effects.drain(..) {
             match effect {
-                MarkEffect::CommandStarted(record) | MarkEffect::CommandFinished(record) => {
+                MarkEffect::CommandStarted(command) | MarkEffect::CommandFinished(command) => {
+                    let record = command.resolve(place(gone));
                     check_command(&record);
                     if !matches!(tracker.mode(), MarksMode::Keyed(_)) {
                         assert!(
@@ -599,7 +610,8 @@ fn fuzz_marks_ops(mode: MarksMode, key: MarksKey, mut ops: &[u8]) {
             }
         }
     }
-    check_commands(&tracker.commands());
+    assert!(tracker.anchors().len() <= MAX_ANCHORS);
+    check_commands(&tracker.commands(place(gone)));
 }
 
 /// A keyframe's marks state and command ring, decoded as a recording holds them, restored into a

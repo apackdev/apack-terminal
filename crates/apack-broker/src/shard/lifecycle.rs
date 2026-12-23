@@ -250,8 +250,9 @@ impl ShardRunner {
                     return;
                 };
                 match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let parsed = parse_exit_status(&status);
+                    Ok(None) => None,
+                    waited => {
+                        let parsed = parse_exit(waited);
                         // Clear reaped child handles and PID immediately so a PID recycled by the OS
                         // can never be signalled by a late `Kill`/`Signal`/shutdown.
                         sess.child = None;
@@ -268,7 +269,6 @@ impl ShardRunner {
                         let ready_exit = Some(parsed);
                         ready_exit
                     }
-                    _ => None,
                 }
             }
         };
@@ -782,6 +782,14 @@ pub(crate) fn take_ready_exit_drain(
 ) -> Option<(Option<i32>, Option<String>)> {
     let ready = exit_drain.as_ref().is_some_and(|d| pty_at_eof || now >= d.deadline);
     if ready { exit_drain.take().map(|d| (d.code, d.signal)) } else { None }
+}
+
+/// How a leader that is no longer running ended, as `(code, signal)`.
+///
+/// Neither is known when it can no longer be waited for, which does not change: something else reaped
+/// it. A session left waiting for its status would never end.
+fn parse_exit(waited: std::io::Result<Option<portable_pty::ExitStatus>>) -> (Option<i32>, Option<String>) {
+    waited.ok().flatten().map_or((None, None), |status| parse_exit_status(&status))
 }
 
 pub(crate) fn parse_exit_status(status: &portable_pty::ExitStatus) -> (Option<i32>, Option<String>) {

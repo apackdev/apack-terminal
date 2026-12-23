@@ -17,12 +17,13 @@
  * - **Bounded GPU image texture LRU (`maxImageTextureBytes = 64 MiB`):** batches consecutive
  *   same-texture Kitty placeholder slices, evicts LRU textures with `gl.deleteTexture`, and guards
  *   against closed/tainted image sources.
- * - **Context loss resilience:** listens to `webglcontextlost` / `webglcontextrestored`, cleans up
- *   partial GPU state on errors, and releases contexts cleanly via `WEBGL_lose_context` on dispose.
+ * - **Context loss resilience:** listens to `webglcontextlost` / `webglcontextrestored`, draws with a
+ *   `CanvasPainter` in its place while the context is lost, cleans up partial GPU state on errors, and
+ *   releases contexts cleanly via `WEBGL_lose_context` on dispose.
  */
 import { CanvasPainter } from './canvas-painter.ts'
 import type { GlyphRun, LineKind } from './draw.ts'
-import { fontOf, measure, type Font, type Metrics, type Painter, type Scene } from './painter.ts'
+import { fontOf, measure, snapped, type Font, type Metrics, type Painter, type Scene } from './painter.ts'
 
 /** 1px transparent border around every atlas slot to prevent texture bleed. */
 const ATLAS_PAD = 1
@@ -262,10 +263,12 @@ interface ImageTextureEntry {
 }
 
 export class WebGL2AtlasPainter implements Painter {
-  readonly canvas: HTMLCanvasElement
   metrics: Metrics
 
+  private readonly glCanvas: HTMLCanvasElement
   private readonly gl: WebGL2RenderingContext
+  /** What draws while the context is lost */
+  private standIn: CanvasPainter | null = null
   private readonly scratch: HTMLCanvasElement
   private readonly scratchCtx: CanvasRenderingContext2D
   private readonly maxImageTexBytes: number
@@ -337,7 +340,7 @@ export class WebGL2AtlasPainter implements Painter {
 
     const ratio = options.pixelRatio ?? (globalThis.devicePixelRatio || 1)
     this.pixelRatio = Number.isFinite(ratio) && ratio > 0 ? ratio : 1
-    this.canvas = canvas
+    this.glCanvas = canvas
     this.gl = gl
     this.scratch = scratch
     this.scratchCtx = scratchCtx
@@ -367,6 +370,11 @@ export class WebGL2AtlasPainter implements Painter {
 
     canvas.addEventListener('webglcontextlost', this.handleContextLost)
     canvas.addEventListener('webglcontextrestored', this.handleContextRestored)
+  }
+
+  /** The WebGL canvas, or the 2D one in its place while its context is lost. */
+  get canvas(): HTMLCanvasElement {
+    return this.standIn?.canvas ?? this.glCanvas
   }
 
   get isContextLost(): boolean {
@@ -413,19 +421,10 @@ export class WebGL2AtlasPainter implements Painter {
     this.columns = columns
     this.rows = rows
     this.pixelRatio = ratio
-    this.gutter = gutter
+    this.gutter = snapped(gutter, ratio)
     this.metrics = measure(this.scratchCtx, this.font, ratio)
-
-    const width = columns * this.metrics.cellWidth + gutter
-    const height = rows * this.metrics.cellHeight
-    this.canvas.width = Math.max(1, Math.round(width * ratio))
-    this.canvas.height = Math.max(1, Math.round(height * ratio))
-    this.canvas.style.width = `${width}px`
-    this.canvas.style.height = `${height}px`
-
-    if (!this.contextLost) {
-      this.gl.viewport(0, 0, this.canvas.width, this.canvas.height)
-    }
+    this.sizeCanvas()
+    this.standIn?.resize(columns, rows, ratio, gutter)
 
     if (
       ratioChanged
@@ -443,30 +442,39 @@ export class WebGL2AtlasPainter implements Painter {
     this.faces = facesOf(font)
     this.metrics = measure(this.scratchCtx, font, this.pixelRatio)
     this.resetAtlas()
-    // Recompute canvas CSS/device dimensions with the already-measured font metrics
+    this.sizeCanvas()
+    this.standIn?.setFont(font)
+  }
+
+  /** Gives the WebGL canvas the size of the grid as last measured. */
+  private sizeCanvas(): void {
     const width = this.columns * this.metrics.cellWidth + this.gutter
     const height = this.rows * this.metrics.cellHeight
-    this.canvas.width = Math.max(1, Math.round(width * this.pixelRatio))
-    this.canvas.height = Math.max(1, Math.round(height * this.pixelRatio))
-    this.canvas.style.width = `${width}px`
-    this.canvas.style.height = `${height}px`
+    this.glCanvas.width = Math.max(1, Math.round(width * this.pixelRatio))
+    this.glCanvas.height = Math.max(1, Math.round(height * this.pixelRatio))
+    this.glCanvas.style.width = `${width}px`
+    this.glCanvas.style.height = `${height}px`
     if (!this.contextLost) {
-      this.gl.viewport(0, 0, this.canvas.width, this.canvas.height)
+      this.gl.viewport(0, 0, this.glCanvas.width, this.glCanvas.height)
     }
   }
 
   paint(scene: Scene): void {
     this.drawCallsLastFrame = 0
+    if (this.standIn) {
+      this.standIn.paint(scene)
+      return
+    }
     if (this.disposed || this.contextLost || this.gl.isContextLost?.()) return
     if (!this.program || !this.vao || !this.atlasTex) return
 
     const gl = this.gl
     const { cellWidth, cellHeight } = this.metrics
     // Derive CSS viewport from actual device buffer dimensions so 1 CSS px maps 1:1 to pixelRatio device px
-    const viewportW = Math.max(1, this.canvas.width / this.pixelRatio)
-    const viewportH = Math.max(1, this.canvas.height / this.pixelRatio)
+    const viewportW = Math.max(1, this.glCanvas.width / this.pixelRatio)
+    const viewportH = Math.max(1, this.glCanvas.height / this.pixelRatio)
 
-    gl.viewport(0, 0, this.canvas.width, this.canvas.height)
+    gl.viewport(0, 0, this.glCanvas.width, this.glCanvas.height)
     const [bgR, bgG, bgB] = rgbFloats(scene.theme.background)
     gl.clearColor(bgR, bgG, bgB, 1)
     gl.clear(gl.COLOR_BUFFER_BIT)
@@ -549,9 +557,11 @@ export class WebGL2AtlasPainter implements Painter {
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
-    this.canvas.removeEventListener('webglcontextlost', this.handleContextLost)
-    this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored)
+    this.glCanvas.removeEventListener('webglcontextlost', this.handleContextLost)
+    this.glCanvas.removeEventListener('webglcontextrestored', this.handleContextRestored)
     this.repaint = null
+    this.standIn?.dispose()
+    this.standIn = null
     const wasLost = this.contextLost
     this.releaseGpuObjects()
     if (!wasLost) {
@@ -561,9 +571,9 @@ export class WebGL2AtlasPainter implements Painter {
     this.packer.reset()
     this.scratch.width = 0
     this.scratch.height = 0
-    this.canvas.width = 0
-    this.canvas.height = 0
-    this.canvas.remove()
+    this.glCanvas.width = 0
+    this.glCanvas.height = 0
+    this.glCanvas.remove()
   }
 
   private readonly handleContextLost = (event: Event) => {
@@ -579,7 +589,33 @@ export class WebGL2AtlasPainter implements Painter {
     this.packer.reset()
     this.imageTextures.clear()
     this.imageTexBytes = 0
+    this.standInForLost()
     this.onContextLostCallback?.()
+    // What was drawn is gone, and there is something to draw it again on.
+    if (this.standIn) this.repaint?.()
+  }
+
+  /**
+   * Draws on a 2D canvas from here on, put where the WebGL one is, until the browser gives the context
+   * back. It may never do so: past about 16 live contexts a browser takes the oldest one's away, and
+   * returns it only once others have been garbage-collected.
+   */
+  private standInForLost(): void {
+    if (this.standIn) return
+    let standIn: CanvasPainter
+    try {
+      standIn = new CanvasPainter(this.font, undefined, this.pixelRatio)
+    } catch {
+      // No 2D canvas to be had either: there is only the context's return to wait for
+      return
+    }
+    for (const { name, value } of this.glCanvas.attributes) {
+      if (name !== 'width' && name !== 'height') standIn.canvas.setAttribute(name, value)
+    }
+    standIn.resize(this.columns, this.rows, this.pixelRatio, this.gutter)
+    standIn.whenCleared(() => this.repaint?.())
+    this.glCanvas.replaceWith(standIn.canvas)
+    this.standIn = standIn
   }
 
   private readonly handleContextRestored = () => {
@@ -595,7 +631,12 @@ export class WebGL2AtlasPainter implements Painter {
       return
     }
     if (this.columns > 0 && this.rows > 0) {
-      this.gl.viewport(0, 0, this.canvas.width, this.canvas.height)
+      this.gl.viewport(0, 0, this.glCanvas.width, this.glCanvas.height)
+    }
+    if (this.standIn) {
+      this.standIn.canvas.replaceWith(this.glCanvas)
+      this.standIn.dispose()
+      this.standIn = null
     }
     this.repaint?.()
   }

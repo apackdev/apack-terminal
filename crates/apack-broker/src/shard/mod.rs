@@ -15,6 +15,7 @@
 mod commands;
 mod images;
 mod lifecycle;
+mod opening;
 #[cfg(windows)]
 pub(crate) use lifecycle::sweep_due;
 mod protocol;
@@ -222,6 +223,7 @@ pub fn spawn_shard(
             tearing_down_all: false,
             detached_before_attach: HashSet::new(),
             in_flight_spawn: None,
+            openings: Default::default(),
             in_flight_list: None,
         };
         // A panic is a bug in handling one input. It fails this shard alone (`ShardRunner::fail`):
@@ -549,8 +551,10 @@ pub(crate) struct ShardRunner {
     /// lane): the `Attach` is answered as usual and then detached at once.
     detached_before_attach: HashSet<(ConnId, StreamAttachmentId)>,
     /// Tracks an in-flight `Spawn`/`Rewind` command so `fail()` can emit `SpawnOrRewindFailed`
-    /// and an error reply if `handle_spawn`/`handle_rewind` panics before completing.
+    /// and an error reply if `handle_spawn`/`handle_rewind` panics before completing. One whose
+    /// recordings are being opened is in `openings` instead.
     in_flight_spawn: Option<(ConnId, RequestId, Option<Arc<ShardCmdPermit>>)>,
+    openings: opening::Openings,
     /// Tracks an in-flight `ListSessions` command so `fail()` can emit an empty `SessionListPart`
     /// if building summaries panics before completing.
     in_flight_list: Option<(u64, Option<Arc<ShardCmdPermit>>)>,
@@ -720,7 +724,7 @@ impl ShardRunner {
             }
             ShardCmd::Rewind { session_id, conn, req_id, record_dir, at_ms } => {
                 self.in_flight_spawn = Some((conn, req_id, permit.clone()));
-                self.handle_rewind(session_id, conn, req_id, &record_dir, at_ms, permit);
+                self.handle_rewind(session_id, conn, req_id, record_dir, at_ms, permit);
                 self.in_flight_spawn = None;
             }
             ShardCmd::Seek { session_id, conn, req_id, at_ms } => {
@@ -888,6 +892,7 @@ impl ShardRunner {
             ShardCmd::TeardownAll => {
                 // The broker is shutting down, which for every session is its terminal closing.
                 self.tearing_down_all = true;
+                self.refuse_openings(ErrorCode::Busy, "broker is shutting down");
                 let victims: Vec<SessionId> = self.sessions.keys().copied().collect();
                 for id in victims {
                     self.end_session(id, End::HangUp);
@@ -924,6 +929,9 @@ impl ShardRunner {
             ShardCmd::ImageSourceLoaded { session_id, ticket, loaded } => {
                 self.handle_image_source_loaded(session_id, ticket, loaded);
             }
+            ShardCmd::RecordingOpened { session_id, opened } => {
+                self.handle_recording_opened(session_id, opened);
+            }
             ShardCmd::Shutdown => {
                 self.running = false;
             }
@@ -942,6 +950,7 @@ impl ShardRunner {
             self.emit(ReactorEvent::SpawnOrRewindFailed);
             self.send_error(conn, StreamId::CONTROL, req_id, ErrorCode::Busy, "shard failed", permit);
         }
+        self.refuse_openings(ErrorCode::Busy, "shard failed");
         if let Some((list_id, permit)) = self.in_flight_list.take() {
             self.emit(ReactorEvent::SessionListPart { list_id, sessions: Vec::new(), permit });
         }

@@ -308,14 +308,38 @@ pub enum ChildExitProbe {
 /// pinned so its PID cannot be recycled while callers signal remaining session/tree descendants.
 #[cfg(unix)]
 pub fn probe_child_exit_unreaped(pid: u32) -> ChildExitProbe {
+    child_exit_unreaped(pid, libc::WNOHANG)
+}
+
+/// Waits until Unix child `pid` has exited, leaving it unreaped as [`probe_child_exit_unreaped`] does.
+/// Returns at once, with [`ChildExitProbe::NotChild`], if `pid` is not a child of this process, or no
+/// longer one because it has been reaped.
+#[cfg(unix)]
+pub(crate) fn wait_child_exit_unreaped(pid: u32) -> ChildExitProbe {
+    child_exit_unreaped(pid, 0)
+}
+
+/// Restores the default action for `SIGCHLD`, so that this process can wait for its children.
+///
+/// A parent can start it with the signal ignored, which `exec` keeps, and Linux then reaps every child
+/// itself: a `wait` for one fails, and its exit status is lost. Call it at startup, before any child.
+pub fn restore_child_waits() {
+    #[cfg(unix)]
+    // SAFETY: `signal` with `SIG_DFL` installs no handler, and is given a valid signal number.
+    unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    }
+}
+
+#[cfg(unix)]
+fn child_exit_unreaped(pid: u32, options: libc::c_int) -> ChildExitProbe {
     let raw_pid = pid as libc::id_t;
     loop {
         // SAFETY: zero-initialized `libc::siginfo_t` is valid for `waitid(2)`.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // SAFETY: `info` is valid writable storage; `P_PID` targets only direct child `raw_pid`
         // (never broadcasting on 0/-1), and `WNOWAIT` leaves any exited child unreaped.
-        let rc =
-            unsafe { libc::waitid(libc::P_PID, raw_pid, &raw mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+        let rc = unsafe { libc::waitid(libc::P_PID, raw_pid, &raw mut info, libc::WEXITED | libc::WNOWAIT | options) };
         if rc == 0 {
             #[cfg(target_os = "linux")]
             // SAFETY: `waitid` succeeded and populated `info`; `si_pid() == 0` means still running.
@@ -366,7 +390,8 @@ impl Member {
     }
 }
 
-/// Lists the processes in the tree `leader` leads, not counting the leader, deepest first.
+/// Lists the processes in the tree `leader` leads, not counting the leader, deepest first. Each is one
+/// process, however many threads it has.
 ///
 /// For [`Reach::Tree`] this must run while the leader is alive: a `setsid()` descendant is found
 /// through its parent chain, which ends at PID 1 once the process that linked it to the leader has
@@ -390,7 +415,10 @@ pub fn tree_members(leader: u32, reach: Reach) -> Vec<Member> {
         let Ok(mut system) = System::new() else {
             return Vec::new();
         };
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        // Without its threads, which Linux gives IDs of their own and `sysinfo` lists as processes: they
+        // are in the session too, and one program would be signalled, and reported, once for each.
+        let kind = ProcessRefreshKind::nothing().without_tasks();
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
         let processes = system.processes();
         let lookup = |p: u32| {
             processes
@@ -1040,14 +1068,12 @@ mod tests {
         assert_eq!(probe_child_exit_unreaped(0), ChildExitProbe::NotChild);
         assert_eq!(probe_child_exit_unreaped(1), ChildExitProbe::NotChild);
         assert_eq!(probe_child_exit_unreaped(std::process::id()), ChildExitProbe::NotChild);
+        assert_eq!(wait_child_exit_unreaped(std::process::id()), ChildExitProbe::NotChild);
 
         let mut fast = std::process::Command::new("/bin/sh").args(["-c", "sleep 0.15"]).spawn().expect("spawn fast");
         let fast_pid = fast.id();
         assert_eq!(probe_child_exit_unreaped(fast_pid), ChildExitProbe::StillRunning);
-        let probe_dl = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < probe_dl && probe_child_exit_unreaped(fast_pid) != ChildExitProbe::ExitedZombie {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert_eq!(wait_child_exit_unreaped(fast_pid), ChildExitProbe::ExitedZombie);
         assert_eq!(probe_child_exit_unreaped(fast_pid), ChildExitProbe::ExitedZombie, "zombie must stay unreaped");
         // Still unreaped on second probe (proving WNOWAIT did not reap it!):
         assert_eq!(probe_child_exit_unreaped(fast_pid), ChildExitProbe::ExitedZombie);
@@ -1121,6 +1147,89 @@ mod tests {
             classify_pidfd_open_error(std::io::Error::from_raw_os_error(libc::EMFILE), 10, 20),
             PidfdOpenFailure::Return(OsError::Io { .. })
         ));
+    }
+
+    /// A process can be started with `SIGCHLD` ignored, and then cannot wait for its children on Linux.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_started_with_sigchld_ignored_can_wait_for_its_children_again() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const IGNORING: &str = "APACK_TEST_SIGCHLD_IGNORED";
+        /// The action for `SIGCHLD` there was, leaving the default one.
+        fn action() -> libc::sighandler_t {
+            // SAFETY: `signal` with `SIG_DFL` installs no handler, and is given a valid signal number.
+            unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) }
+        }
+        if std::env::var_os(IGNORING).is_some() {
+            // That process, whose signal actions no other test shares.
+            restore_child_waits();
+            assert_eq!(action(), libc::SIG_DFL);
+            return;
+        }
+        let (_, module) = module_path!().split_once("::").expect("a module of this crate");
+        let mut ignoring = Command::new(std::env::current_exe().expect("this test's program"));
+        ignoring
+            .args([
+                "--exact",
+                &format!("{module}::a_process_started_with_sigchld_ignored_can_wait_for_its_children_again"),
+            ])
+            .env(IGNORING, "1")
+            .stdin(Stdio::null());
+        // SAFETY: `signal` is async-signal-safe, and nothing else runs between `fork` and `exec`.
+        unsafe {
+            ignoring.pre_exec(|| {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let ran = ignoring.output().expect("run");
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    /// A process is one member however many threads it has. On Linux each thread has an ID of its own,
+    /// in the same session, which `kill` takes for the whole process.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_with_many_threads_is_one_member() {
+        use std::io::BufRead;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const THREADED: &str = "APACK_TEST_MANY_THREADS";
+        if std::env::var_os(THREADED).is_some() {
+            // That process, run by the rest of this test, until it lets go of this one's stdin.
+            for _ in 0..4 {
+                std::thread::spawn(|| std::thread::sleep(Duration::from_secs(60)));
+            }
+            println!("THREADS_STARTED");
+            let _ = std::io::stdin().read_line(&mut String::new());
+            return;
+        }
+        let (_, module) = module_path!().split_once("::").expect("a module of this crate");
+        let mut shell = Command::new("/bin/sh");
+        shell
+            // The `:` keeps the shell from becoming the program it runs.
+            .args(["-c", "\"$0\" \"$@\"; :"])
+            .arg(std::env::current_exe().expect("this test's program"))
+            .args(["--exact", &format!("{module}::a_process_with_many_threads_is_one_member"), "--nocapture"])
+            .env(THREADED, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        // SAFETY: `setsid` is async-signal-safe, and nothing else runs between `fork` and `exec`.
+        unsafe {
+            shell.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+        let mut shell = shell.spawn().expect("spawn");
+        let lines = std::io::BufReader::new(shell.stdout.take().expect("stdout")).lines();
+        let started = lines.map_while(Result::ok).any(|line| line.contains("THREADS_STARTED"));
+        assert!(started, "the program with the threads did not start");
+        let session = tree_members(shell.id(), Reach::Session);
+        let tree = tree_members(shell.id(), Reach::Tree);
+        drop(shell.stdin.take());
+        shell.wait().expect("wait");
+        assert_eq!((session.len(), tree.len()), (1, 1), "{session:?} {tree:?}");
+        assert!(session[0].in_session_of(shell.id()));
     }
 
     /// `tree_members` tells session members from `setsid()` descendants, remembers each by PID and

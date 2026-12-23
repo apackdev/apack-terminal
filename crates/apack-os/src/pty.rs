@@ -131,10 +131,43 @@ pub struct SpawnedPty {
     pub tree: Option<TreeGuard>,
     /// Master PTY handle.
     pub master: PtyMaster,
-    /// Child wait handle (typically handed to a lightweight waiter or reaped via `try_wait`).
+    /// Child wait handle, reaped via `try_wait` once [`Self::on_leader_exit`] says it has exited.
     pub child: Box<dyn Child + Send + Sync>,
     /// Independent kill handle so termination never blocks behind `child.wait()`.
     pub killer: Box<dyn ChildKiller + Send + Sync>,
+}
+
+/// Stack of the thread [`SpawnedPty::on_leader_exit`] starts. There is one for every session, and it only
+/// waits and makes one call.
+const EXIT_WATCHER_STACK: usize = 128 * 1024;
+
+impl SpawnedPty {
+    /// Calls `on_exit` once, from a thread of its own, when the leader has exited (or can no longer be
+    /// waited for). The leader is left unreaped, with its exit status and its PID still its own, for
+    /// `child` to reap.
+    ///
+    /// Nothing else says so on every platform: a job the shell left running can keep the terminal open
+    /// after it, and on Windows the pseudoconsole stays open for as long as its owner holds it.
+    pub fn on_leader_exit(&self, on_exit: impl FnOnce() + Send + 'static) -> Result<(), OsError> {
+        #[cfg(unix)]
+        let wait = {
+            let pid = self.pid;
+            move || {
+                crate::signal::wait_child_exit_unreaped(pid);
+            }
+        };
+        #[cfg(windows)]
+        let wait = crate::conpty_windows::leader_exit(&*self.child)?;
+        std::thread::Builder::new()
+            .name(String::from("apack-child-exit"))
+            .stack_size(EXIT_WATCHER_STACK)
+            .spawn(move || {
+                wait();
+                on_exit();
+            })
+            .map(drop)
+            .map_err(|err| OsError::io("starting the thread that waits for the shell to exit", err))
+    }
 }
 
 /// Builds the command a session runs: `config`'s program (or the platform default shell) and
@@ -438,6 +471,34 @@ mod tests {
 
         let status = spawned.child.wait().expect("wait");
         assert!(status.success());
+    }
+
+    #[test]
+    fn a_leaders_exit_is_said_once_and_its_status_is_left_to_be_reaped() {
+        use std::time::Duration;
+        let (shell, args) = if cfg!(windows) {
+            ("cmd.exe", ["/C", "ping -n 2 127.0.0.1 >nul & exit 7"])
+        } else {
+            ("/bin/sh", ["-c", "sleep 0.3; exit 7"])
+        };
+        let mut spawned = spawn_pty(&PtySpawnConfig {
+            size: GridSize::new(80, 24).expect("grid"),
+            cell_px: CellPx::default(),
+            shell: Some(shell.to_owned()),
+            args: args.map(str::to_owned).to_vec(),
+            env: Vec::new(),
+            unset: Vec::new(),
+            cwd: None,
+        })
+        .expect("spawn");
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawned.on_leader_exit(move || tx.send(()).expect("the test is listening")).expect("watch");
+        assert!(spawned.child.try_wait().expect("try_wait").is_none(), "still running");
+        assert_eq!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty), "said before it exited");
+        rx.recv_timeout(Duration::from_secs(15)).expect("its exit is said");
+        let status = spawned.child.try_wait().expect("try_wait").expect("it has exited, and is left to be reaped");
+        assert_eq!(status.exit_code(), 7);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(15)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
     }
 
     #[test]

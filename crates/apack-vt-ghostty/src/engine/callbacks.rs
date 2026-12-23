@@ -45,24 +45,24 @@ pub(super) unsafe extern "C" fn cb_semantic_prompt(
         }
         // SAFETY: both pointers are valid for the duration of this synchronous callback.
         let (state, ev) = unsafe { (&mut *userdata.cast::<CallbackState>(), &*event) };
-        let line = state.first_active_line;
+        // `feed_paced` fills in `at`: it reads the cursor once the write that ended this mark returns.
         match ev.kind {
             sys::SemanticPromptKind::GHOSTTY_SEMANTIC_PROMPT_PROMPT_START => {
                 if ev.prompt_kind == sys::SemanticPromptPromptKind::GHOSTTY_SEMANTIC_PROMPT_PROMPT_PRIMARY {
-                    state.events.push(VtEvent::Osc133 { payload: String::from("A"), cursor_line: line });
+                    state.events.push(VtEvent::Osc133 { payload: String::from("A"), at: None });
                 }
             }
             sys::SemanticPromptKind::GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START => {
                 // SAFETY: `ev.command` is owned by `libghostty-vt` for this callback and copied out.
                 if let Some(cmd) = unsafe { copy_ghostty_string(&ev.command) } {
                     let escaped = escape_osc633_field(&cmd);
-                    state.events.push(VtEvent::Osc133 { payload: format!("E;{escaped}"), cursor_line: line });
+                    state.events.push(VtEvent::Osc133 { payload: format!("E;{escaped}"), at: None });
                 }
-                state.events.push(VtEvent::Osc133 { payload: String::from("C"), cursor_line: line });
+                state.events.push(VtEvent::Osc133 { payload: String::from("C"), at: None });
             }
             sys::SemanticPromptKind::GHOSTTY_SEMANTIC_PROMPT_COMMAND_END => {
                 let payload = if ev.has_exit_code { format!("D;{}", ev.exit_code) } else { String::from("D") };
-                state.events.push(VtEvent::Osc133 { payload, cursor_line: line });
+                state.events.push(VtEvent::Osc133 { payload, at: None });
             }
             _ => {}
         }
@@ -334,7 +334,7 @@ pub(super) unsafe extern "C" fn cb_unknown_sequence(
             let Some(payload) = sanitize_osc633_body(body, osc.truncated) else {
                 return;
             };
-            state.events.push(VtEvent::Osc633 { payload, cursor_line: state.first_active_line });
+            state.events.push(VtEvent::Osc633 { payload, at: None });
         }
     });
 }

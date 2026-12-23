@@ -54,6 +54,8 @@ interface E2EHarnessApi {
     duringLoss: { isContextLost: boolean; contextLostCount: number }
     afterRestore: { isContextLost: boolean; atlasEntryCount: number; imageTextureCount: number }
   }>
+  crowdOutWebGLContext(): Promise<{ isContextLost: boolean; opened: number }>
+  uncrowdWebGLContexts(): Promise<void>
   teardown(): Promise<void>
 }
 
@@ -503,6 +505,65 @@ test('WebGL2AtlasPainter recovers cleanly from WEBGL_lose_context -> webglcontex
   )
   expect(afterRed).toBeGreaterThan(20)
   expect(afterMagenta).toBeGreaterThan(200)
+
+  expect(pageErrors).toEqual([])
+  await page.evaluate(() => window.__apackE2E.teardown())
+})
+
+test('goes on drawing when other WebGL contexts crowd out its own, and takes it back once they are gone', async ({ page }) => {
+  const pageErrors: string[] = []
+  page.on('pageerror', (err) => pageErrors.push(err.message))
+  const seqFile = join(bridge.tmpDir, 'webgl-crowd.bin')
+  writeFileSync(seqFile, '\x1b[38;2;255;40;40mSTILL_SHOWN_HERE\x1b[0m\r\nCROWD_READY\r\n', 'utf8')
+
+  await page.goto(bridge.baseUrl)
+  const mounted = await page.evaluate(
+    ({ file }) =>
+      window.__apackE2E.mountLiveSession({
+        mode: 'webgl2',
+        argv: ['/bin/sh', '-c', 'cat "$1"; read -r line; printf "\\033[38;2;40;255;40m%s\\033[0m" "GOT_$line"; sleep 60', 'sh', file],
+        cols: 80,
+        rows: 20,
+        widthPx: 720,
+        heightPx: 360,
+      }),
+    { file: seqFile },
+  )
+  expect(mounted.painterKind).toBe('webgl2')
+  expect(await page.evaluate(() => window.__apackE2E.waitForText('CROWD_READY', 8000))).toBe('met')
+  await expect
+    .poll(async () => page.evaluate(() => window.__apackE2E.mirrorText()), { timeout: 8000 })
+    .toContain('CROWD_READY')
+
+  const canvas = page.locator('#terminal-host canvas').first()
+  const shown = async () => {
+    const png = decodePng(await canvas.screenshot())
+    const all = { x: 0, y: 0, w: png.width, h: png.height }
+    return {
+      red: countMatchingPixels(png, all, (r, g, b) => r > 170 && g < 100 && b < 100),
+      green: countMatchingPixels(png, all, (r, g, b) => r < 100 && g > 170 && b < 100),
+    }
+  }
+  expect((await shown()).red).toBeGreaterThan(20)
+
+  const crowded = await page.evaluate(() => window.__apackE2E.crowdOutWebGLContext())
+  expect(crowded.isContextLost).toBe(true)
+  expect((await shown()).red).toBeGreaterThan(20)
+  // And what the program prints from then on.
+  await page.evaluate(() => window.__apackE2E.sendText('it\r'))
+  await expect.poll(async () => (await shown()).green, { timeout: 8000 }).toBeGreaterThan(20)
+
+  // Chromium gives an evicted context back when others are collected, not when they are released.
+  await page.evaluate(() => window.__apackE2E.uncrowdWebGLContexts())
+  const devtools = await page.context().newCDPSession(page)
+  await devtools.send('HeapProfiler.collectGarbage')
+  await expect
+    .poll(async () => (await page.evaluate(() => window.__apackE2E.painterStats()))?.isContextLost, { timeout: 10_000 })
+    .toBe(false)
+  await page.evaluate(() => window.__apackE2E.waitAnimationFrames(4))
+  const back = await shown()
+  expect(back.red).toBeGreaterThan(20)
+  expect(back.green).toBeGreaterThan(20)
 
   expect(pageErrors).toEqual([])
   await page.evaluate(() => window.__apackE2E.teardown())

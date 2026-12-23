@@ -41,7 +41,8 @@ export interface RenderHost {
   readonly search: SearchController
   readonly commands: CommandFoldController
   readonly pointer: PointerController
-  readonly gutter: number
+  /** The gutter as it is drawn. */
+  gutter(): number
   theme(): Theme
   isDisposed(): boolean
   isEnded(): boolean
@@ -428,7 +429,7 @@ export class ViewRenderer {
     const cursorLine = frame.firstActiveLine + frame.cursor.row
     const row = this.host.viewport.rowsBetween(first, this.host.commands.hiddenIn(cursorLine)?.first ?? cursorLine)
     this.host.input.moveTo(
-      this.host.gutter + frame.cursor.col * cellWidth,
+      this.host.gutter() + frame.cursor.col * cellWidth,
       Math.max(0, row - this.host.viewport.offset) * cellHeight,
       cellHeight,
     )

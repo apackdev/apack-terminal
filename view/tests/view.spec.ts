@@ -148,6 +148,22 @@ describe('TerminalView v2 core lifecycle', () => {
     expect(painted().cursor?.shape).toBe('hollow')
   })
 
+  it('places what it puts over the text by the gutter as it is drawn, in whole device pixels', () => {
+    const before = window.devicePixelRatio
+    Object.defineProperty(window, 'devicePixelRatio', { value: 1.25, configurable: true })
+    try {
+      const { source, painter, field } = mountedView({ gutter: 6 })
+      const cursor = { ...frame().cursor, col: 2, row: 0 }
+      source.send(frame({ rows: [row(0, 'text')], cursor }))
+      runFrames()
+      // 6 pixels are 7.5 of the display's, drawn as 8
+      expect(field.style.left).toBe('26.4px')
+      expect(painter.gutter).toBe(6.4)
+    } finally {
+      Object.defineProperty(window, 'devicePixelRatio', { value: before, configurable: true })
+    }
+  })
+
   it('renders CommandRecord gutter marks from live events and jumps between prompts via scrollToCommand', async () => {
     const source = new FakeSource()
     const c1: CommandRecord = {

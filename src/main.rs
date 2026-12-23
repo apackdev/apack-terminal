@@ -9,6 +9,7 @@ use apack_broker::inspect::{collect_report, format_report};
 use apack_broker::proxy::run_stdio_proxy;
 use apack_broker::runtime::BrokerServer;
 use apack_os::OsError;
+use apack_os::signal::restore_child_waits;
 use apack_os::transport::{HELD_EXIT, START_GRACE_ENV, prepare_detached_daemon, take_secret_env_at_startup};
 use apack_proto::PROTOCOL_VERSION;
 
@@ -41,6 +42,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliCommand::Serve { socket, shards, detached } => {
+            restore_child_waits();
             let socket_path = match resolve_socket_path(socket) {
                 Ok(p) => p,
                 Err(msg) => {

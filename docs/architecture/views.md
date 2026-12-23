@@ -33,11 +33,14 @@ intact. If the first mount fails, it rethrows the original error even if cleanup
 
 Each broker source keeps the last 256 commands in wire order, even while the view is detached.
 A history reply replaces the list, including when empty. Subsequent start and finish events
-update it by command ID. A screen change clears obsolete line numbers while keeping the command
-text and outcome. A history reply carries no epoch, so a request spanning a screen change also
-loses its line numbers. If a queued finish restores the invalidated start lines of a running
-command, its end line also belongs to the old screen. A finish on the new screen can still
-supply a new end line. The next reply on a stable screen can supply current coordinates.
+update it by command ID. A screen change clears the line numbers, which count from the top of the
+screen they were given for, while keeping the command text and outcome. The broker keeps hold of
+each place in the text itself, so the view's next reply gives the lines again: where a resize
+wrapped the text to, and the shell's own once a full-screen program has left. While such a program
+shows its screen, the shell's commands have no lines. A history reply carries no epoch, so a request
+spanning a screen change also loses its line numbers. So does a finish that names the start lines a
+running command has just lost, since it can have been queued before the change. A finish that names
+only an end is of the new screen and keeps it.
 
 Every current-screen wire snapshot completes the pending view refresh before calling user
 code, even while another reader still awaits its reply. A later promise
@@ -123,12 +126,18 @@ to force Canvas 2D).
   composited with full RGBA channels.
 - **Shader-Driven Decorations & Instanced Rendering:** Backgrounds, glyphs, selection highlights, cursors,
   and single-pass shader-driven solid/double/dotted/dashed/curly underlines (`DrawMode`) render in minimal
-  instanced draw calls at exact 1:1 device-pixel coordinates (`uViewportPx`).
+  instanced draw calls at exact 1:1 device-pixel coordinates (`uViewportPx`). For that, both painters and
+  the view take the gutter as rounded to whole device pixels (`snapped`), as cells are.
 - **Bounded GPU Image Texture LRU (`64 MiB`):** Kitty `ImageBitmap`s upload into GPU textures managed by a
   strict byte-budgeted LRU that calls `gl.deleteTexture` on eviction, close, or `dispose()`, batching
   same-texture slices and rendering the cursor strictly above `above: true` image overlays.
-- **Context-Loss Resilience:** Handles `webglcontextlost` / `webglcontextrestored` cleanly and calls
-  `WEBGL_lose_context` on `dispose()`.
+- **Context-Loss Resilience:** A browser takes the oldest WebGL context away once a page has about 16, and
+  every one when the GPU is reset. While the context is lost the painter draws with a `CanvasPainter` on a 2D
+  canvas it puts in its own canvas's place on the page (so `Painter.canvas` is read when it is needed, not
+  kept), and asks the view to paint again. When the browser restores the context, the painter rebuilds its GPU
+  state and its own canvas goes back. After an eviction Chromium does that only once enough other contexts
+  have been garbage-collected, not when they are released, so a view may stay on the 2D canvas for long.
+  `dispose()` calls `WEBGL_lose_context`, so a disposed view's context is given up at once.
 
 ### `CanvasPainter` (`view/src/canvas-painter.ts`)
 - Zero-WebGL 2D canvas renderer supporting full DPR scaling, style runs, underline variants, Kitty image

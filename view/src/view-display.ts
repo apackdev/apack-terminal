@@ -1,5 +1,5 @@
 import { Timer, type Clock } from './clock.ts'
-import { integerCellPx, type Font, type Painter } from './painter.ts'
+import { integerCellPx, snapped, type Font, type Painter } from './painter.ts'
 import { type Selection } from './selection.ts'
 import { type TerminalSource, type ViewportHint } from './source.ts'
 import { BLINK_MS } from './view-types.ts'
@@ -49,6 +49,11 @@ export class DisplayController {
     return this.containerHeight
   }
 
+  /** The gutter as it is drawn: a whole number of device pixels. */
+  get gutter(): number {
+    return snapped(this.host.gutter, this.pixelRatio ?? (window.devicePixelRatio || 1))
+  }
+
   get mounted(): boolean {
     return this.observer !== null
   }
@@ -85,7 +90,7 @@ export class DisplayController {
     if (parent.clientWidth <= 0 || parent.clientHeight <= 0) return
     const { cellWidth, cellHeight } = this.host.painter.metrics
     if (cellWidth <= 0 || cellHeight <= 0) return
-    const columns = Math.min(MAX_GRID_COLS, Math.max(1, Math.floor((parent.clientWidth - this.host.gutter) / cellWidth)))
+    const columns = Math.min(MAX_GRID_COLS, Math.max(1, Math.floor((parent.clientWidth - this.gutter) / cellWidth)))
     const rows = Math.min(MAX_GRID_ROWS, Math.max(1, Math.floor(parent.clientHeight / cellHeight)))
     const last = this.lastFit
     if (
@@ -140,7 +145,7 @@ export class DisplayController {
     const nextRatio = window.devicePixelRatio || 1
     const ratioChanged = nextRatio !== this.pixelRatio
     this.pixelRatio = nextRatio
-    this.host.painter.resize(this.host.columns(), this.host.rows(), this.pixelRatio, this.host.gutter)
+    this.host.painter.resize(this.host.columns(), this.host.rows(), this.pixelRatio, this.gutter)
     if (ratioChanged && this.host.isListening()) this.display()
     const { cellWidth, cellHeight } = this.host.painter.metrics
     return cellWidth !== before.cellWidth || cellHeight !== before.cellHeight

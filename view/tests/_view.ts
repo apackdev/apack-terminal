@@ -19,7 +19,11 @@ export class RecordingPainter implements Painter {
   readonly scenes: Scene[] = []
   readonly releasedImages: string[] = []
   readonly resizes: Array<{ columns: number; rows: number }> = []
-  resize(columns: number, rows: number): void { this.resizes.push({ columns, rows }) }
+  gutter = 0
+  resize(columns: number, rows: number, _pixelRatio?: number, gutter = 0): void {
+    this.resizes.push({ columns, rows })
+    this.gutter = gutter
+  }
   setFont(): void {}
   releaseImage(key: string): void { this.releasedImages.push(key) }
   paint(scene: Scene): void { this.scenes.push(scene) }

@@ -133,9 +133,18 @@ pub(super) fn viewport_row_has_placeholder(handle: sys::Terminal, row: u32) -> b
 }
 
 pub(super) fn track_active_top(handle: sys::Terminal) -> Result<sys::TrackedGridRef, GhosttyError> {
+    track_active_cell(handle, 0, 0)
+}
+
+/// Tracks the cell at `(col, row)` of the grid of the screen now showing. The caller frees the reference.
+pub(super) fn track_active_cell(
+    handle: sys::Terminal,
+    col: u16,
+    row: u16,
+) -> Result<sys::TrackedGridRef, GhosttyError> {
     let point = sys::Point {
         tag: sys::PointTag::ACTIVE,
-        value: sys::PointValue { coordinate: sys::PointCoordinate { x: 0, y: 0 } },
+        value: sys::PointValue { coordinate: sys::PointCoordinate { x: col, y: u32::from(row) } },
     };
     let mut mark: sys::TrackedGridRef = std::ptr::null_mut();
     // SAFETY: `handle` is live and `mark` is a valid out-pointer.
@@ -148,10 +157,14 @@ pub(super) fn track_active_top(handle: sys::Terminal) -> Result<sys::TrackedGrid
 }
 
 pub(super) fn tracked_screen_row(mark: sys::TrackedGridRef) -> Option<u32> {
+    tracked_screen_row_col(mark).map(|(row, _)| row)
+}
+
+pub(super) fn tracked_screen_row_col(mark: sys::TrackedGridRef) -> Option<(u32, u16)> {
     let mut pt = sys::PointCoordinate { x: 0, y: 0 };
     // SAFETY: `mark` is live and `pt` is a valid out-pointer.
     let res = unsafe { sys::ghostty_tracked_grid_ref_point(mark, sys::PointTag::SCREEN, &raw mut pt) };
-    (res == sys::Result::SUCCESS).then_some(pt.y)
+    (res == sys::Result::SUCCESS).then_some((pt.y, pt.x))
 }
 
 pub(super) fn read_u16(handle: sys::Terminal, key: sys::TerminalData::Type) -> Option<u16> {
