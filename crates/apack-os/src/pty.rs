@@ -473,15 +473,14 @@ mod tests {
         assert!(status.success());
     }
 
-    #[test]
-    fn a_leaders_exit_is_said_once_and_its_status_is_left_to_be_reaped() {
-        use std::time::Duration;
+    /// A PTY whose leader runs for a moment and exits with 7
+    fn a_leader_about_to_exit() -> SpawnedPty {
         let (shell, args) = if cfg!(windows) {
             ("cmd.exe", ["/C", "ping -n 2 127.0.0.1 >nul & exit 7"])
         } else {
             ("/bin/sh", ["-c", "sleep 0.3; exit 7"])
         };
-        let mut spawned = spawn_pty(&PtySpawnConfig {
+        spawn_pty(&PtySpawnConfig {
             size: GridSize::new(80, 24).expect("grid"),
             cell_px: CellPx::default(),
             shell: Some(shell.to_owned()),
@@ -490,7 +489,13 @@ mod tests {
             unset: Vec::new(),
             cwd: None,
         })
-        .expect("spawn");
+        .expect("spawn")
+    }
+
+    #[test]
+    fn a_leaders_exit_is_said_once_and_its_status_is_left_to_be_reaped() {
+        use std::time::Duration;
+        let mut spawned = a_leader_about_to_exit();
         let (tx, rx) = std::sync::mpsc::channel();
         spawned.on_leader_exit(move || tx.send(()).expect("the test is listening")).expect("watch");
         assert!(spawned.child.try_wait().expect("try_wait").is_none(), "still running");
@@ -499,6 +504,24 @@ mod tests {
         let status = spawned.child.try_wait().expect("try_wait").expect("it has exited, and is left to be reaped");
         assert_eq!(status.exit_code(), 7);
         assert_eq!(rx.recv_timeout(Duration::from_secs(15)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    #[test]
+    fn what_is_called_on_a_leaders_exit_has_stack_to_run_on() {
+        use std::hint::black_box;
+        // Not worked out from `EXIT_WATCHER_STACK`, which it is here to hold: a stack too small for this is
+        // rounded up to the platform's least, which this overflows, ending the test's process
+        const USED: usize = 64 * 1024;
+        let mut spawned = a_leader_about_to_exit();
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawned
+            .on_leader_exit(move || {
+                let used = [black_box(1u8); USED];
+                tx.send(black_box(&used).len()).expect("the test is listening");
+            })
+            .expect("watch");
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(15)), Ok(USED));
+        assert_eq!(spawned.child.wait().expect("wait").exit_code(), 7);
     }
 
     #[test]
