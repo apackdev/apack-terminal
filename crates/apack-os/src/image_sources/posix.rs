@@ -882,6 +882,34 @@ mod tests {
         assert_eq!(open_dir(DIR_FLAGS, |flags| flags), DIR_FLAGS, "what the first open answered");
     }
 
+    /// Asking again to search a directory adds to what was asked for and takes nothing away, not even
+    /// what it adds.
+    #[test]
+    fn a_directory_is_asked_for_again_with_all_it_was_asked_for_with() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let shut = tmp.path().join("shut");
+        std::fs::create_dir_all(shut.join("dir")).expect("dirs");
+        let path = CString::new(shut.join("dir").to_str().expect("utf-8")).expect("path");
+        let mode = |mode| std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        let asked = std::cell::RefCell::new(Vec::new());
+        mode(0o600);
+        let opened = open_dir(DIR_FLAGS | SEARCH_ONLY, |flags| {
+            asked.borrow_mut().push(flags);
+            // SAFETY: `path` is a NUL-terminated path, and nothing is created.
+            unsafe { libc::open(path.as_ptr(), flags) }
+        });
+        // What the directory is removed with.
+        mode(0o700);
+        if opened == -1 {
+            assert_eq!(asked.take(), [DIR_FLAGS | SEARCH_ONLY; 2]);
+        } else {
+            // Root goes through it the first time.
+            // SAFETY: `opened` is an open descriptor owned only here.
+            drop(unsafe { OwnedFd::from_raw_fd(opened) });
+        }
+    }
+
     /// A file is reached through directories that may be searched but not read, as by its full path,
     /// links and `..` among them, and not through one that may not be searched.
     #[test]

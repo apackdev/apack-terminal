@@ -547,7 +547,7 @@ fn fuzz_marks_ops(mode: MarksMode, key: MarksKey, mut ops: &[u8]) {
     let mut effects = Vec::new();
     // Each mark's anchor is the line it was made on. The text before `gone` has left the history.
     let mut gone = 0u64;
-    let place = |gone: u64| move |at: AnchorId| (at.0 >= gone).then_some(AnchorPos { line: at.0 - gone, col: 0 });
+    let place = |gone: u64| move |at: AnchorId| at.0.checked_sub(gone).map(|line| AnchorPos { line, col: 0 });
     let mut now = 1_700_000_000_000u64;
     let mut steps = 0usize;
     while let [op, len, tail @ ..] = ops {
