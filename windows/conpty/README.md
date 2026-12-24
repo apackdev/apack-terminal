@@ -12,10 +12,7 @@ was placed or that a program wants the mouse. This package's ConPTY passes all t
 session's raw output on Windows Server 2025 (build 26100), 2026-11-15: the system's carried none of them and
 this one carried each.
 
-**How it is found.** `portable-pty` loads a `conpty.dll` that sits beside the executable in preference to the
-system's, and that `conpty.dll` starts the `OpenConsole.exe` beside it. So the two files go wherever the broker
-binary goes: `build.rs` puts them beside the one `cargo` builds, and `binaries.yml` publishes them beside the
-Windows binary it releases. Each directory here is one architecture's; the build takes the target's.
+**How it is found.** `crates/apack-os/src/conpty_windows.rs` loads `conpty.dll` directly by its full path beside the executable (never falling back to Windows' inbox ConPTY), and that `conpty.dll` starts the `OpenConsole.exe` beside it. So the two files go wherever the broker binary goes: `crates/apack-os/build.rs` puts them beside the ones `cargo` builds (and test executables in `deps/`), and `binaries.yml` publishes them beside the Windows binary it releases. Each directory here is one architecture's; the build takes the target's.
 
 | File | SHA-256 |
 |---|---|

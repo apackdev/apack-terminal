@@ -1,9 +1,10 @@
-//! `pre-push`: every check CI fails a change on, in one command, cheapest first, stopping at the first that
-//! fails. What a push would have CI find is found here instead, the change's mutants included, which nothing
-//! else runs before a push.
+//! `pre-push`: the checks CI fails a change on that this platform can run, in one command, cheapest first,
+//! stopping at the first that fails, the change's mutants included, which nothing else runs before a push.
 //!
-//! What it cannot run is CI's alone: the Windows and Linux suites, and the stage of this platform's binary
-//! on each of the others. Everything in `src/tree.rs` and every
+//! What it does not run is CI's alone: the other platforms' suites and Windows clippy, the libFuzzer
+//! `fuzz-smoke` and the AddressSanitizer suite (nightly), and the Playwright `view-e2e`. They are left out so
+//! a push is not slowed by them; `cargo xtask check-windows` and `cargo xtask fuzz-smoke` run two of them
+//! locally on request. Everything in `crates/apack-os/src/tree_windows.rs` and every
 //! ConPTY claim is Windows-only by construction, so a change there is proven by a Windows run or not at all
 //! (`CLAUDE.md`, "A platform claim is made on that platform").
 
@@ -42,12 +43,12 @@ const fn step(name: &'static str, command: &'static [&'static str]) -> Step {
 const FIRST: &[Step] = &[
     step("locked dependencies", &["cargo", "fetch", "--locked"]),
     step("format", &["cargo", "fmt", "--all", "--check"]),
-    step("clippy", &["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
+    step("clippy", &["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]),
 ];
 
 const THEN: &[Step] = &[
-    step("tests", &["cargo", "nextest", "run", "--workspace"]),
-    step("doc tests", &["cargo", "test", "--workspace", "--doc"]),
+    step("tests", &["cargo", "nextest", "run", "--locked", "--workspace"]),
+    step("doc tests", &["cargo", "test", "--locked", "--workspace", "--doc"]),
     // The view (`view/`), which is npm's rather than cargo's: its suite reads the vectors the tests above
     // hold to the encoder, so it runs after them. Installed from its lockfile, as CI installs it
     step("view: locked dependencies", &["npm", "--prefix", "view", "ci", "--no-audit", "--no-fund"]),
@@ -63,12 +64,37 @@ const THEN: &[Step] = &[
 /// A repository check this task runs in-process, by the name it prints
 pub type Check<'a> = (&'a str, &'a dyn Fn() -> Result<(), String>);
 
+/// Resolves a step executable name for `os` (on Windows, `npm` is shipped as `npm.cmd`, which
+/// `std::process::Command` only resolves when the `.cmd` suffix is explicit).
+pub fn resolve_program<'a>(os: &str, program: &'a str) -> &'a str {
+    if os == "windows" && program == "npm" { "npm.cmd" } else { program }
+}
+
+/// Returns extra default environment variables for `program` on `os` (matching `.github/workflows/ci.yml`
+/// and `mutants.yml`: Windows builds `libghostty-vt` with `GHOSTTY_VT_RS_SYS_OPTIMIZE=fast` unless the
+/// caller already overrode it so debug-Zig scrollback tests do not time out).
+pub fn platform_default_env(
+    os: &str,
+    program: &str,
+    has_optimize_env: bool,
+) -> &'static [(&'static str, &'static str)] {
+    if os == "windows" && program == "cargo" && !has_optimize_env {
+        &[("GHOSTTY_VT_RS_SYS_OPTIMIZE", "fast")]
+    } else {
+        &[]
+    }
+}
+
 fn run(root: &Path, step: &Step) -> Result<(), String> {
     let (program, args) = step.command.split_first().expect("a step runs something");
+    let executable = resolve_program(std::env::consts::OS, program);
+    let defaults =
+        platform_default_env(std::env::consts::OS, program, std::env::var_os("GHOSTTY_VT_RS_SYS_OPTIMIZE").is_some());
     let started = Instant::now();
     println!("pre-push: {}", step.name);
-    let status = Command::new(program)
+    let status = Command::new(executable)
         .args(args.iter().copied())
+        .envs(defaults.iter().copied())
         .envs(step.env.iter().copied())
         .current_dir(root)
         .status()
@@ -115,13 +141,16 @@ fn mutants_of_the_change(root: &Path, base: &str) -> Result<(), String> {
         return Ok(());
     }
     std::fs::write(&diff, &output.stdout).map_err(|e| format!("{CHANGE_DIFF}: {e}"))?;
+    // Before the whole suite's pass, which excludes them: what chooses the processes a teardown signals,
+    // against the tests that send no signal
+    crate::mutants::selection(root, CHANGE_DIFF)?;
 
     // **A timeout is a kill, so this fails on a survivor and not on one.** cargo-mutants exits 2 for a
     // mutant the suite passed and 3 for one that made it stop ending — and the second is nextest's deadline
-    // catching it, which is what `.config/nextest.toml` is for: the credit-accounting mutants in
-    // `output.rs` hang the writer every time, by design. Treating any non-zero exit as failure made this
-    // refuse a change whose every mutant was accounted for (15 caught, 3 timed out, none missed), which is
-    // how it was found. `.github/workflows/mutants.yml` tolerates the same code for the same reason.
+    // catching it, which is what `.config/nextest.toml` is for: codec and credit-accounting mutants hang by
+    // design. Treating any non-zero exit as failure made this refuse a change whose every mutant was
+    // accounted for (15 caught, 3 timed out, none missed), which is how it was found.
+    // `.github/workflows/mutants.yml` tolerates the same code for the same reason.
     // What a pass that was ended left in the system's temporary directory, which nothing else removes
     let cleared = crate::leftovers::clear_in(root, &std::env::temp_dir())?;
     if cleared > 0 {
@@ -129,14 +158,37 @@ fn mutants_of_the_change(root: &Path, base: &str) -> Result<(), String> {
     }
     let started = Instant::now();
     println!("pre-push: mutants of the change");
-    // What only Windows compiles is not mutated here, where nothing builds it (`.cargo/windows-only`)
+    let changed = Command::new("git")
+        .args(["diff", "--merge-base", base, "--name-only", "--diff-filter=d", "--", "*.rs"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("git diff --name-only against {base}: {e}"))?;
+    if !changed.status.success() {
+        return Err(format!(
+            "git diff --name-only against {base} failed: {}",
+            String::from_utf8_lossy(&changed.stderr).trim()
+        ));
+    }
+    let changed_files: Vec<String> = String::from_utf8_lossy(&changed.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
     let windows_only = crate::mutants::windows_only_files(root)?;
+    let platform_args = match crate::mutants::scope_for_platform(std::env::consts::OS, &changed_files, &windows_only) {
+        crate::mutants::MutantScope::None => {
+            println!("pre-push: mutants of the change: the change has none for this platform");
+            return Ok(());
+        }
+        crate::mutants::MutantScope::Args(args) => args,
+    };
     // **Asked first whether the change has any**, because a run with none writes no list, and a missing list
     // is otherwise read as a run that failed. A change that only deletes Rust is the case: it touches Rust and
     // leaves nothing to mutate
     let listed = Command::new("cargo")
-        .args(["mutants", "--list", "--in-diff", CHANGE_DIFF])
-        .args(windows_only.iter().flat_map(|file| ["--exclude", file.as_str()]))
+        .args(["mutants", "--workspace", "--list", "--in-diff", CHANGE_DIFF])
+        .args(&platform_args)
         .current_dir(root)
         .output()
         .map_err(|e| format!("pre-push: listing the change's mutants didn't start: {e}"))?;
@@ -151,9 +203,12 @@ fn mutants_of_the_change(root: &Path, base: &str) -> Result<(), String> {
         println!("pre-push: mutants of the change: the change has none");
         return Ok(());
     }
+    let defaults =
+        platform_default_env(std::env::consts::OS, "cargo", std::env::var_os("GHOSTTY_VT_RS_SYS_OPTIMIZE").is_some());
     let status = Command::new("cargo")
-        .args(["mutants", "--in-diff", CHANGE_DIFF])
-        .args(windows_only.iter().flat_map(|file| ["--exclude", file.as_str()]))
+        .args(["mutants", "--workspace", "--in-diff", CHANGE_DIFF])
+        .args(&platform_args)
+        .envs(defaults.iter().copied())
         .current_dir(root)
         .status()
         .map_err(|e| format!("pre-push: mutants of the change didn't start: {e}"))?;
@@ -217,4 +272,21 @@ pub fn pre_push(root: &Path, args: &[String], checks: &[Check<'_>]) -> Result<()
     mutants_of_the_change(root, &base)?;
     println!("pre-push: everything passed in {:.0?}", started.elapsed());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{platform_default_env, resolve_program};
+
+    #[test]
+    fn resolve_program_maps_npm_to_npm_cmd_on_windows_only() {
+        assert_eq!(resolve_program("windows", "npm"), "npm.cmd");
+        assert_eq!(resolve_program("windows", "cargo"), "cargo");
+        assert_eq!(resolve_program("linux", "npm"), "npm");
+        assert_eq!(resolve_program("macos", "npm"), "npm");
+        assert_eq!(platform_default_env("windows", "cargo", false), &[("GHOSTTY_VT_RS_SYS_OPTIMIZE", "fast")]);
+        assert_eq!(platform_default_env("windows", "cargo", true), &[]);
+        assert_eq!(platform_default_env("windows", "npm", false), &[]);
+        assert_eq!(platform_default_env("linux", "cargo", false), &[]);
+    }
 }

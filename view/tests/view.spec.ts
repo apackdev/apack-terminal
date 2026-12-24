@@ -1,1348 +1,1023 @@
-// A view: when it draws, when it says a frame is drawn, and what it asks for.
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CanvasPainter } from '../src/canvas-painter.ts'
-import type { Clock } from '../src/clock.ts'
-import type { Theme } from '../src/draw.ts'
-import type { Painter, Scene } from '../src/painter.ts'
-import { PLAIN, StyleFlag, paletteColor, type Fetched } from '../src/source.ts'
-import { BLINK_MS, TerminalView } from '../src/view.ts'
-import { recordingContext } from './_canvas.ts'
+// TerminalView v2 lifecycle: ViewportHint, setVisible(false) pause, incremental SearchWatch,
+// blinking cursor/text on TestClock, CommandRecord gutter marks & jumping, and numeric cache keys.
+import { beforeEach, describe, expect, it } from 'vitest'
+import { BLINK_MS, PackedStyleFlag, type CommandRecord } from '../src/index.ts'
+import { MAX_COMMANDS } from '../src/wire/constants.ts'
 import { TestClock } from './_clock.ts'
 import { framesWaiting, installFrames, runFrames } from './_frames.ts'
 import { FakeSource } from './_source.ts'
-import { frame, row, PALETTE } from './_support.ts'
+import { frame, row } from './_support.ts'
 import { mountedView, settled } from './_view.ts'
-
-const theme: Theme = {
-  background: 0x1e1e1e, palette: PALETTE, foreground: 0xd4d4d4, cursor: 0xffffff, cursorText: 0x000000,
-  selectionBackground: 0x264f78, selectionForeground: null,
-}
-
-/** A painter that keeps the scenes it was asked to paint, with cells 10 by 20 */
-class RecordingPainter implements Painter {
-  readonly canvas = document.createElement('canvas')
-  readonly metrics = { cellWidth: 10, cellHeight: 20, baseline: 16 }
-  readonly scenes: Scene[] = []
-  readonly sizes: Array<[number, number]> = []
-  resize(columns: number, rows: number): void { this.sizes.push([columns, rows]) }
-  setFont(): void {}
-  paint(scene: Scene): void { this.scenes.push(scene) }
-  dispose(): void {}
-}
-
-function mounted(options: { onFollowingChange?: (following: boolean) => void; onFit?: (fit: unknown) => void } = {}) {
-  const source = new FakeSource()
-  const painter = new RecordingPainter()
-  const view = new TerminalView(source, { font: { family: 'monospace', size: 14 }, theme, painter: () => painter, ...options })
-  const host = document.createElement('div')
-  document.body.appendChild(host)
-  view.mount(host)
-  return { source, painter, view, host }
-}
-
-/** The characters a painted row would draw, or `null` for a blank one */
-const textOf = (scene: Scene | undefined, index: number) =>
-  scene?.rows[index]?.glyphs.map((glyph) => glyph.text).join('') ?? null
 
 beforeEach(() => installFrames())
 
-describe('when a view draws', () => {
-  it('is once for a frame, on the next animation frame, and not again until something changes', () => {
-    const { source, painter } = mounted()
-    expect(framesWaiting(), 'a view with nothing to show asked to draw').toBe(0)
-
-    source.send(frame({ rows: [row(0, 'hello')] }))
-    expect(painter.scenes, 'drew inside the message that carried the frame').toHaveLength(0)
-
-    runFrames()
-    expect(painter.scenes).toHaveLength(1)
-    expect(textOf(painter.scenes[0], 0)).toBe('hello')
-    expect(framesWaiting(), 'a view with nothing new went on drawing').toBe(0)
-  })
-
-  it('is once for two frames that arrive before it has drawn', () => {
-    const { source, painter } = mounted()
-    source.send(frame({ sequence: 1, rows: [row(0, 'one')] }))
-    source.send(frame({ sequence: 2, rows: [row(0, 'two')] }))
-
-    expect(runFrames()).toBe(1)
-    expect(textOf(painter.scenes.at(-1), 0)).toBe('two')
-  })
-})
-
-describe('saying a frame is drawn', () => {
-  it('happens after the paint and not before, which is what paces the source', () => {
-    const { source } = mounted()
-    source.send(frame({ sequence: 7, rows: [row(0, 'x')] }))
-    expect(source.acknowledged, 'acknowledged a frame nobody has seen').toEqual([])
-
-    runFrames()
-    expect(source.acknowledged).toEqual([7])
-  })
-
-  it('names the last frame taken, once', () => {
-    const { source } = mounted()
-    source.send(frame({ sequence: 1 }))
-    source.send(frame({ sequence: 2 }))
-    runFrames()
-
-    expect(source.acknowledged).toEqual([2])
-  })
-
-  it('happens when the paint failed too, or no frame would ever follow it', () => {
-    const { source, painter } = mounted()
-    painter.paint = () => { throw new Error('the canvas lost its context') }
-    source.send(frame({ sequence: 3, rows: [row(0, 'x')] }))
-
-    expect(() => runFrames()).toThrow('the canvas lost its context')
-    expect(source.acknowledged).toEqual([3])
-  })
-
-  it('does not happen once the session has ended, which nothing is listening for', () => {
-    const { source } = mounted()
-    source.send(frame({ sequence: 4 }))
-    source.listener!.ended()
-    runFrames()
-
-    expect(source.acknowledged).toEqual([])
-  })
-})
-
-describe('a screen that arrives over several frames', () => {
-  it('is drawn row by row as they come, and whole once the last has', () => {
-    const { source, painter } = mounted()
-    source.send(frame({ sequence: 1, rows: [row(0, 'before'), row(1, 'the'), row(2, 'reflow'), row(3, 'happened')] }))
-    runFrames()
-
-    // A new numbering, and only the first two rows of it fit the message
-    source.send(frame({ sequence: 2, epoch: 2, rows: [row(0, 'one'), row(1, 'two')] }))
-    runFrames()
-    const rows = () => painter.scenes.at(-1)!.rows.map((_, index) => textOf(painter.scenes.at(-1), index))
-    expect(rows(), 'a row of the numbering before was drawn, or one not sent yet was asked for').toEqual(['one', 'two', null, null])
-    expect(source.fetched).toEqual([])
-    expect(source.acknowledged).toEqual([1, 2])
-
-    // The rest is owed once that is acknowledged, in a frame of its own
-    source.send(frame({ sequence: 3, epoch: 2, rows: [row(2, 'three'), row(3, 'four')] }))
-    runFrames()
-    expect(rows()).toEqual(['one', 'two', 'three', 'four'])
-  })
-})
-
-describe('a view that is not mounted', () => {
-  it('is sent nothing, and asks again when it is mounted', () => {
-    const { source, view, host, painter } = mounted()
-    source.send(frame({ rows: [row(0, 'kept')] }))
-    runFrames()
-
-    view.unmount()
-    expect(source.listener, 'an unmounted view went on taking frames').toBeNull()
-
-    view.mount(host)
-    expect(source.attached).toBe(2)
-    source.send(frame({ sequence: 2, rows: [row(0, 'kept')] }))
-    runFrames()
-    expect(textOf(painter.scenes.at(-1), 0)).toBe('kept')
-  })
-
-  it('starts over when it is mounted again into another numbering, which the first frame of the attachment says', () => {
-    const { source, view, host, painter } = mounted()
-    source.send(frame({ firstActive: 10, scrollback: 10, rows: [row(5, 'history'), row(10, 'was live')] }))
-    runFrames()
-
-    view.unmount()
-    view.mount(host)
-    // What the session holds may be other lines by now, and these are other numbers for them
-    source.send(frame({ sequence: 1, epoch: 2, firstActive: 3, scrollback: 3, rows: [row(3, 'live-now')] }))
-    runFrames()
-
-    expect(view.store.row(5), 'a line numbered in the attachment before was kept').toBeUndefined()
-    expect(view.store.row(10)).toBeUndefined()
-    expect(textOf(painter.scenes.at(-1), 0)).toBe('live-now')
-  })
-
-  it('asks again when mounted again after a session that could not be shown, and hears what the source said of it', () => {
-    const reasons: Array<string | undefined> = []
-    const { source, view, host } = mountedView({ onEnded: (reason) => { reasons.push(reason) } })
-    source.listener!.ended('the session could not be drawn')
-    expect(reasons).toEqual(['the session could not be drawn'])
-
-    view.unmount()
-    view.mount(host)
-    source.send(frame({ sequence: 9, rows: [row(0, 'shown after all')] }))
-    runFrames()
-    expect(source.acknowledged, 'a view attached again went on as if its session were over').toEqual([9])
-  })
-
-  it('tells the program it lost the keyboard while there is still an attachment to say it on, and that it has it on the next', () => {
-    const said: string[] = []
-    const source = new (class extends FakeSource {
-      override attach(listener: Parameters<FakeSource['attach']>[0]): () => void {
-        said.push('attach')
-        const detach = super.attach(listener)
-        return () => { said.push('detach'); detach() }
-      }
-      override focus(gained: boolean): void { said.push(`focus ${gained}`) }
-    })()
-    const { view, host } = mountedView({}, source)
-    view.setFocused(true)
-    view.unmount()
-    expect(said).toEqual(['attach', 'focus true', 'focus false', 'detach'])
-
-    view.mount(host)
-    view.setFocused(true)
-    expect(said.slice(4)).toEqual(['attach', 'focus true'])
-  })
-
-  it('draws and acknowledges a frame its source hands over while it is still attaching', () => {
-    const source = new (class extends FakeSource {
-      override attach(listener: Parameters<FakeSource['attach']>[0]): () => void {
-        const detach = super.attach(listener)
-        listener.frame(frame({ sequence: this.attached, rows: [row(0, `attachment-${this.attached}`)] }))
-        return detach
-      }
-    })()
-    const { view, host, painter } = mountedView({}, source)
-    runFrames()
-    view.unmount()
-    view.mount(host)
-    runFrames()
-    expect(textOf(painter.scenes.at(-1), 0)).toBe('attachment-2')
-    expect(source.acknowledged).toEqual([1, 2])
-  })
-
-  it('is mounted once however often it is told to be, and moved when told to be somewhere else', () => {
-    const watching = new Set<object>()
-    globalThis.ResizeObserver = class { observe() { watching.add(this) } unobserve() {} disconnect() { watching.delete(this) } } as unknown as typeof ResizeObserver
-    const { source, view, host } = mountedView()
-    view.mount(host)
-    expect(source.attached, 'mounted where it already was, it attached again').toBe(1)
-    expect(watching.size).toBe(1)
-
-    const elsewhere = document.createElement('div')
-    document.body.appendChild(elsewhere)
-    view.mount(elsewhere)
-    expect(view.element.parentElement).toBe(elsewhere)
-    expect(source.attached).toBe(2)
-    expect(watching.size, 'the size of where it used to be is still watched').toBe(1)
-  })
-
-  it('draws nothing, whatever changes about it', () => {
-    const { source, view } = mounted()
-    source.send(frame({ rows: [row(0, 'kept')] }))
-    runFrames()
-    view.unmount()
-
-    view.redraw()
-    view.selectAll()
-    view.scrollBy(-1)
-    expect(framesWaiting()).toBe(0)
-  })
-})
-
-describe('the grid a view draws', () => {
-  it('is the one its frames describe, whatever fits where it is mounted', () => {
-    const fits: unknown[] = []
+describe('TerminalView v2 core lifecycle', () => {
+  it('sends declarative ViewportHint on fit/focus/visibility and pauses paints when hidden', () => {
     const source = new FakeSource()
-    const painter = new RecordingPainter()
-    const view = new TerminalView(source, { font: { family: 'monospace', size: 14 }, theme, painter: () => painter, onFit: (fit) => fits.push(fit) })
-    const host = document.createElement('div')
+    const { view, host, painted, painter } = mountedView({}, source)
     Object.defineProperty(host, 'clientWidth', { value: 200, configurable: true })
-    Object.defineProperty(host, 'clientHeight', { value: 80, configurable: true })
-    document.body.appendChild(host)
-    view.mount(host)
-    source.send(frame({ columns: 132, screenRows: 43 }))
+    Object.defineProperty(host, 'clientHeight', { value: 100, configurable: true })
+    view.fit()
 
-    expect(painter.sizes.at(-1)).toEqual([132, 43])
-    expect(fits.length, 'mounting did not report what fits').toBeGreaterThan(0)
-  })
-})
+    expect(source.hints.at(-1)).toEqual({
+      size: { cols: 20, rows: 5 },
+      cellPx: { width: 10, height: 20 },
+      visible: true,
+      focused: false,
+    })
 
-describe('what fits where a view is mounted', () => {
-  const font = { family: 'monospace', size: 14 }
-  const display = (ratio: number) => Object.defineProperty(window, 'devicePixelRatio', { value: ratio, configurable: true })
-  /** The resolution queries a page was asked to watch, each with whoever is listening to it */
-  const watched: Array<{ query: string; listeners: Set<() => void> }> = []
+    // Hiding sends visible: false (which makes BrokerSessionSource send maxFrames = 0)
+    view.setVisible(false)
+    expect(source.hints.at(-1)?.visible).toBe(false)
 
-  beforeEach(() => {
-    watched.length = 0
-    window.matchMedia = ((query: string) => {
-      const listeners = new Set<() => void>()
-      watched.push({ query, listeners })
-      return { addEventListener: (_: string, heard: () => void) => listeners.add(heard), removeEventListener: (_: string, heard: () => void) => listeners.delete(heard) }
-    }) as unknown as typeof window.matchMedia
-    Object.defineProperty(document, 'fonts', { value: new EventTarget(), configurable: true })
-  })
-  afterEach(() => {
-    display(1)
-    Reflect.deleteProperty(window, 'matchMedia')
-    Reflect.deleteProperty(document, 'fonts')
+    // Frames arriving while hidden do not schedule canvas paints
+    const paintsBefore = painter.scenes.length
+    source.send(frame({ seq: 1, size: { cols: 20, rows: 5 }, rows: [row(0, 'hidden')] }))
+    runFrames()
+    expect(painter.scenes.length).toBe(paintsBefore)
+
+    // Making visible again sends visible: true and paints immediately
+    view.setVisible(true)
+    expect(source.hints.at(-1)?.visible).toBe(true)
+    const scene = painted()
+    expect(scene.rows[0]!.glyphs[0]!.text).toBe('hidden')
+    expect(source.acknowledged).toContain(1)
   })
 
-  /** A view drawing on a canvas whose characters measure 8.4 pixels, in a host 170 pixels wide and 80 tall */
-  function fitted() {
-    const { canvas, cell } = recordingContext(8.4)
-    const fits: Array<{ columns: number; rows: number; cellWidth: number }> = []
+  it('drives search incrementally via setSearch + SearchDelta without polling timers', async () => {
     const source = new FakeSource()
-    const view = new TerminalView(source, { font, theme, painter: (given) => new CanvasPainter(given, canvas), onFit: (fit) => fits.push(fit) })
-    const host = document.createElement('div')
-    Object.defineProperty(host, 'clientWidth', { value: 170 })
-    Object.defineProperty(host, 'clientHeight', { value: 80 })
-    document.body.appendChild(host)
+    const foundUpdates: Array<{ current: number; total: number; more: boolean }> = []
+    source.searchResult = {
+      epoch: 1,
+      matches: [
+        { start: { line: 0, col: 0 }, end: { line: 0, col: 2 } },
+        { start: { line: 2, col: 4 }, end: { line: 2, col: 6 } },
+      ],
+      truncated: false,
+    }
+    const { view, painted } = mountedView({ onFound: (f) => foundUpdates.push(f) }, source)
+    source.send(
+      frame({
+        seq: 1,
+        size: { cols: 20, rows: 4 },
+        rows: [row(0, 'foo one'), row(1, 'bar'), row(2, 'baz foo'), row(3, 'qux')],
+      }),
+    )
+    painted()
+
+    const count = await view.find('foo')
+    expect(count).toBe(2)
+    expect(source.searches).toEqual([{ query: 'foo', caseSensitive: false }])
+    // Newest match first -> line 2 is match 1 of 2
+    expect(view.found).toEqual({ current: 1, total: 2, more: false })
+
+    // Step to older match -> line 0
+    view.findNext(1)
+    expect(view.found).toEqual({ current: 2, total: 2, more: false })
+
+    // Push incremental SearchDelta replacing line 2..3 with two new matches (zero extra setSearch RPCs!)
+    source.pushSearchDelta({
+      epoch: 1,
+      fromLine: 2,
+      toLine: 4,
+      added: [
+        { start: { line: 2, col: 0 }, end: { line: 2, col: 2 } },
+        { start: { line: 3, col: 1 }, end: { line: 3, col: 3 } },
+      ],
+      truncated: false,
+    })
+    expect(view.found.total).toBe(3)
+    expect(source.searches).toHaveLength(1)
+    const scene = painted()
+    // Row 0 still highlighted
+    expect(scene.rows[0]!.backgrounds.length).toBeGreaterThan(0)
+
+    // Epoch reset preserves active SearchWatch needle so broker's new-epoch SearchMatches + SearchDelta work!
+    source.send(frame({ seq: 2, epoch: 2, size: { cols: 20, rows: 4 }, rows: [row(0, 'foo resized')] }))
+    source.pushSearchMatches({
+      epoch: 2,
+      matches: [{ start: { line: 0, col: 0 }, end: { line: 0, col: 2 } }],
+      truncated: false,
+    })
+    expect(view.found).toEqual({ current: 1, total: 1, more: false })
+    source.pushSearchDelta({
+      epoch: 2,
+      fromLine: 1,
+      toLine: 2,
+      added: [{ start: { line: 1, col: 0 }, end: { line: 1, col: 2 } }],
+      truncated: false,
+    })
+    expect(view.found.total).toBe(2)
+
+    // Clearing search sends empty query once
+    await view.find('')
+    expect(view.found).toEqual({ current: 0, total: 0, more: false })
+  })
+
+  it('blinks focused cursor and blinking text on injected TestClock and preserves unchanged RowDrawing identity', () => {
+    const clock = new TestClock()
+    const { source, view, painted } = mountedView({ clock })
+    view.setFocused(true)
+    source.send(
+      frame({
+        seq: 1,
+        size: { cols: 20, rows: 2 },
+        cursor: { col: 1, row: 0, shape: 'bar', blinking: true, hidden: false },
+        rows: [
+          row(0, 'steady'),
+          row(1, 'blink', { style: 1, hasBlink: true, styles: [{ flags: PackedStyleFlag.BLINK }] }),
+        ],
+      }),
+    )
+    const s1 = painted()
+    expect(s1.cursor?.shape).toBe('bar')
+    expect(s1.rows[1]!.glyphs).toHaveLength(1)
+
+    // Advance BLINK_MS -> cursor hides and blinking row hides, while steady row keeps exact object identity!
+    clock.advance(BLINK_MS)
+    const s2 = painted()
+    expect(s2.cursor).toBeUndefined()
+    expect(s2.rows[1]!.glyphs).toHaveLength(0)
+    expect(s2.rows[0]).toBe(s1.rows[0])
+
+    // Unfocus shows cursorInactive shape ('hollow') without blinking
+    view.setFocused(false)
+    const s3 = painted()
+    expect(s3.cursor?.shape).toBe('hollow')
+    clock.advance(BLINK_MS * 3)
+    expect(painted().cursor?.shape).toBe('hollow')
+  })
+
+  it('places what it puts over the text by the gutter as it is drawn, in whole device pixels', () => {
+    const before = window.devicePixelRatio
+    Object.defineProperty(window, 'devicePixelRatio', { value: 1.25, configurable: true })
+    try {
+      const { source, painter, field } = mountedView({ gutter: 6 })
+      const cursor = { ...frame().cursor, col: 2, row: 0 }
+      source.send(frame({ rows: [row(0, 'text')], cursor }))
+      runFrames()
+      // 6 pixels are 7.5 of the display's, drawn as 8
+      expect(field.style.left).toBe('26.4px')
+      expect(painter.gutter).toBe(6.4)
+    } finally {
+      Object.defineProperty(window, 'devicePixelRatio', { value: before, configurable: true })
+    }
+  })
+
+  it('renders CommandRecord gutter marks from live events and jumps between prompts via scrollToCommand', async () => {
+    const source = new FakeSource()
+    const c1: CommandRecord = {
+      id: 1,
+      command: 'ok',
+      cwd: '/tmp',
+      startedMs: 100,
+      finishedMs: 150,
+      outcome: { kind: 'exited', code: 0 },
+      promptLine: 0,
+      outputLine: 1,
+      endLine: 2,
+    }
+    const c2: CommandRecord = {
+      id: 2,
+      command: 'fail',
+      cwd: '/tmp',
+      startedMs: 200,
+      finishedMs: 250,
+      outcome: { kind: 'claimed', code: 0 },
+      promptLine: 3,
+      outputLine: 4,
+      endLine: 5,
+    }
+    source.commandList = [c1]
+    const { view, painted } = mountedView({ gutter: 6 }, source)
+    source.send(
+      frame({
+        seq: 1,
+        size: { cols: 20, rows: 4 },
+        firstActiveLine: 4,
+        scrollbackLines: 4,
+        rows: [row(4, 'out'), row(5, 'next'), row(6, 'a'), row(7, 'b')],
+      }),
+    )
+    await settled()
+    source.pushEvent({ kind: 'commandFinished', record: c2 })
+
+    // Jump back to prompt 3, then prompt 0
+    view.scrollToCommand(-1)
+    expect(view.viewport.top).toBe(3)
+    const s = painted()
+    // Claimed status always renders in yellow (palette[3]), never green
+    expect(s.marks).toEqual([{ row: 0, color: s.theme.palette[3] }])
+
+    view.scrollToCommand(-1)
+    expect(view.viewport.top).toBe(0)
+    expect(view.commandAt(1)?.id).toBe(1)
+    expect(view.commandAt(4)?.id).toBe(2)
+
+    view.dispose()
+  })
+
+  it('cancels and suppresses blink timers while setVisible(false) and fires onEnded at most once', () => {
+    const clock = new TestClock()
+    const endedReasons: Array<string | undefined> = []
+    const { source, view, painted, painter } = mountedView(
+      { clock, onEnded: (reason) => endedReasons.push(reason) },
+      undefined,
+    )
+    view.setFocused(true)
+    source.send(
+      frame({
+        seq: 1,
+        size: { cols: 20, rows: 2 },
+        cursor: { col: 0, row: 0, shape: 'bar', blinking: true, hidden: false },
+        rows: [
+          row(0, 'steady'),
+          row(1, 'blink', { style: 1, hasBlink: true, styles: [{ flags: PackedStyleFlag.BLINK }] }),
+        ],
+      }),
+    )
+    painted()
+    expect(clock.pending).toBeGreaterThan(0)
+
+    // Advance to mid-blink-off so we also verify hiding resets both cursor & text blink back to visible!
+    clock.advance(BLINK_MS)
+    const midBlinkOff = painted()
+    expect(midBlinkOff.cursor).toBeUndefined()
+    expect(midBlinkOff.rows[1]!.glyphs).toHaveLength(0)
+
+    // M12: hiding cancels both cursor and text blink timers immediately (clock.pending === 0),
+    // and neither focus changes nor incoming frames re-arm blink timers while hidden!
+    view.setVisible(false)
+    expect(clock.pending).toBe(0)
+    source.send(
+      frame({
+        seq: 2,
+        size: { cols: 20, rows: 2 },
+        cursor: { col: 1, row: 0, shape: 'bar', blinking: true, hidden: false },
+        rows: [
+          row(0, 'steady2'),
+          row(1, 'blink2', { style: 1, hasBlink: true, styles: [{ flags: PackedStyleFlag.BLINK }] }),
+        ],
+      }),
+    )
+    view.setFocused(false)
+    view.setFocused(true)
+    const paintsWhileHidden = painter.scenes.length
+    clock.advance(BLINK_MS * 5)
+    expect(clock.pending).toBe(0)
+    expect(painter.scenes.length).toBe(paintsWhileHidden)
+
+    // Showing again resets both cursor and blinking text to visible, then resumes both blink timers cleanly
+    view.setVisible(true)
+    const sShown = painted()
+    expect(sShown.cursor?.shape).toBe('bar')
+    expect(sShown.rows[1]!.glyphs.length).toBeGreaterThan(0)
+    clock.advance(BLINK_MS)
+    const sBlinked = painted()
+    expect(sBlinked.cursor).toBeUndefined()
+    expect(sBlinked.rows[1]!.glyphs).toHaveLength(0)
+
+    // M11: receiving both exited and streamClosed invokes onEnded at most once
+    source.pushEvent({ kind: 'exited', exitCode: 0, signal: null })
+    source.pushEvent({ kind: 'streamClosed', reason: 'session ended' })
+    expect(endedReasons).toEqual(['exited (0)'])
+
+    view.dispose()
+  })
+
+  it('preserves ended state across unmount/remount, bounds commands to MAX_COMMANDS, and stops drag-scroll on setVisible(false)', async () => {
+    const source = new FakeSource()
+    const endedReasons: Array<string | undefined> = []
+    const { view, host, painted, point } = mountedView({ onEnded: (r) => endedReasons.push(r) }, source)
+    source.send(
+      frame({
+        seq: 1,
+        size: { cols: 20, rows: 4 },
+        firstActiveLine: 20,
+        scrollbackLines: 20,
+        rows: [row(20, 'line-20'), row(21, 'line-21'), row(22, 'line-22'), row(23, 'line-23')],
+      }),
+    )
+    painted()
+
+    // 1. setVisible(false) cancels active drag-scroll rAF immediately
+    point('pointerdown', 2, 1, { button: 0, pointerId: 1, at: 100 })
+    // Move pointer above the canvas (row -3 => clientY < canvas top) to start drag-scroll rAF
+    point('pointermove', 2, -3, { button: 0, pointerId: 1, at: 120 })
+    expect(framesWaiting()).toBeGreaterThan(0)
+    view.setVisible(false)
+    expect(framesWaiting()).toBe(0)
+    point('pointerup', 2, -3, { button: 0, pointerId: 1, at: 140 })
+    view.setVisible(true)
+    painted()
+
+    // 2. Command list stays bounded at MAX_COMMANDS (retaining newest) across live upserts & snapshots
+    for (let id = 1; id <= MAX_COMMANDS + 25; id += 1) {
+      source.pushEvent({
+        kind: 'commandStarted',
+        record: {
+          id,
+          command: `cmd-${id}`,
+          cwd: '/tmp',
+          startedMs: id * 10,
+          finishedMs: null,
+          outcome: { kind: 'running' },
+          promptLine: id,
+          outputLine: null,
+          endLine: null,
+        },
+      })
+    }
+    expect(view.commands).toHaveLength(MAX_COMMANDS)
+    expect(view.commands[0]!.id).toBe(26)
+    expect(view.commands.at(-1)!.id).toBe(MAX_COMMANDS + 25)
+
+    // 3. Unmounting and remounting after session exit preserves `ended` without duplicate `onEnded` or dead RPCs
+    source.pushEvent({ kind: 'exited', exitCode: 7, signal: null })
+    expect(endedReasons).toEqual(['exited (7)'])
+    const hintsBeforeRemount = source.hints.length
+    const imagesBeforeRemount = source.imagesAsked
+    view.unmount()
     view.mount(host)
-    return { view, source, host, canvas, cell, fits }
-  }
+    await settled()
+    expect(endedReasons).toEqual(['exited (7)'])
+    expect(source.hints.length).toBe(hintsBeforeRemount)
+    expect(source.imagesAsked).toBe(imagesBeforeRemount)
+    // Final frame still repaints cleanly after remount, and setFocused after exit sends no focus RPC
+    const focusesBefore = source.focus_.length
+    view.setFocused(true)
+    view.setFocused(false)
+    expect(source.focus_.length).toBe(focusesBefore)
+    const remountScene = painted()
+    expect(remountScene.rows[0]!.glyphs.map((g) => g.text).join('')).toBe('line-20')
 
-  it('is counted in cells as the display draws them, from the first report', () => {
-    display(2)
-    const { fits } = fitted()
-    // 8.4 is 8.5 at two device pixels to one: twenty fit in 170, where twenty-one of a cell of 8 would
-    expect(fits[0]).toMatchObject({ columns: 20, rows: 4, cellWidth: 8.5 })
-    expect(fits.every((fit) => fit.columns === 20), 'reported first in the cells of some other display').toBe(true)
+    view.dispose()
+
+    // 4. Synchronous onEnded -> view.dispose() during mount()/subscribe() immediately runs unsubscribe (zero sink leak!)
+    const syncSource = new FakeSource()
+    let activeSubscribers = 0
+    let triggerSyncExit = false
+    const origSub = syncSource.subscribe.bind(syncSource)
+    syncSource.subscribe = (sink) => {
+      activeSubscribers += 1
+      const unsub = origSub(sink)
+      if (triggerSyncExit) sink.onEvent?.({ kind: 'exited', exitCode: 2, signal: null })
+      return () => {
+        activeSubscribers -= 1
+        unsub()
+      }
+    }
+    let selfDisposing!: ReturnType<typeof mountedView>['view']
+    const mSync = mountedView({ onEnded: () => selfDisposing.dispose() }, syncSource)
+    selfDisposing = mSync.view
+    selfDisposing.unmount()
+    expect(activeSubscribers).toBe(0)
+    triggerSyncExit = true
+    selfDisposing.mount(mSync.host)
+    expect(activeSubscribers).toBe(0)
   })
 
-  it('is counted again when the view comes to be on a display with other pixels, and the canvas is sized for it', () => {
-    display(2)
-    const { source, canvas, fits } = fitted()
-    source.send(frame({ rows: [row(0, 'x')] }))
-    runFrames()
-    expect(canvas.width).toBe(340)
-    expect(watched.at(-1)?.query).toBe('(resolution: 2dppx)')
-
-    display(1)
-    for (const heard of [...watched.at(-1)!.listeners]) heard()
-
-    expect(fits.at(-1)).toMatchObject({ columns: 21, cellWidth: 8 })
-    expect(canvas.width).toBe(160)
-    expect(framesWaiting(), 'a canvas that was sized, and so cleared, was not drawn again').toBe(1)
-    expect(watched.at(-1)?.query, 'the next change of display would go unheard').toBe('(resolution: 1dppx)')
-  })
-
-  it('is counted again when a font finishes loading after the view measured its fallback', () => {
-    const { source, cell, fits } = fitted()
-    source.send(frame({ rows: [row(0, 'x')] }))
-    runFrames()
-    expect(fits.at(-1)).toMatchObject({ columns: 21 })
-
-    cell.width = 10
-    document.fonts.dispatchEvent(new Event('loadingdone'))
-
-    expect(fits.at(-1)).toMatchObject({ columns: 17, cellWidth: 10 })
-    expect(framesWaiting()).toBe(1)
-  })
-
-  it('is not counted again for a font the view does not draw in', () => {
-    const { source, cell, fits } = fitted()
-    source.send(frame({ rows: [row(0, 'x')] }))
-    runFrames()
-    const reported = fits.length
-    const loaded = (family: string) => Object.assign(new Event('loadingdone'), { fontfaces: [{ family }] })
-
-    cell.width = 10
-    document.fonts.dispatchEvent(loaded('"Some Icons"'))
-    expect(fits, 'an icon font loading measured the terminal again').toHaveLength(reported)
+  it('guards take() against re-entrant dispose/unmount inside onSelectionChange & onFit, prevents stale fetchCommands clobbering, and releases thumb pointer capture (H4, M7, L9)', async () => {
+    // 1. H4: view.dispose() inside onSelectionChange during epoch reset aborts take() cleanly
+    const selSrc = new FakeSource()
+    let selView!: ReturnType<typeof mountedView>['view']
+    const selMount = mountedView(
+      {
+        onSelectionChange: (selected) => {
+          if (!selected) selView.dispose()
+        },
+      },
+      selSrc,
+    )
+    selView = selMount.view
+    selSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'hello world')] }))
+    selMount.painted()
+    // Create a selection so epoch reset triggers onSelectionChange(false) -> dispose()
+    selMount.point('pointerdown', 0, 0, { button: 0, pointerId: 1, at: 10 })
+    selMount.point('pointermove', 4, 0, { button: 0, pointerId: 1, at: 20 })
+    selMount.point('pointerup', 4, 0, { button: 0, pointerId: 1, at: 30 })
+    expect(selView.selection.span).not.toBeNull()
+    const cmdsBefore = selSrc.commandsAsked
+    // Epoch reset invokes selection.reset() -> onSelectionChange(false) -> selView.dispose() -> must abort before fetchCommands/schedule!
+    selSrc.send(frame({ seq: 2, epoch: 2, rows: [row(0, 'after reset')] }))
+    expect(selSrc.commandsAsked).toBe(cmdsBefore)
     expect(framesWaiting()).toBe(0)
 
-    document.fonts.dispatchEvent(loaded('"Monospace"'))
-    expect(fits.at(-1)).toMatchObject({ columns: 17 })
-  })
-
-  it('is counted again for another typeface', () => {
-    const { view, cell, fits } = fitted()
-    cell.width = 17
-    view.setFont({ family: 'serif', size: 20 })
-    expect(fits.at(-1)).toMatchObject({ columns: 10, cellWidth: 17 })
-  })
-
-  it('is not listened for by a view that is off the page', () => {
-    const { view, fits } = fitted()
-    view.unmount()
-    const reported = fits.length
-    expect(watched.every((query) => query.listeners.size === 0), 'still listening for the display to change').toBe(true)
-    document.fonts.dispatchEvent(new Event('loadingdone'))
-    expect(fits).toHaveLength(reported)
-  })
-})
-
-describe('the colours a view draws in', () => {
-  it('can be changed, and every row held is drawn again in them without being asked for', () => {
-    const view = mountedView()
-    view.source.send(frame({ rows: [row(0, 'red', { style: 1, styles: [{ ...PLAIN, fg: paletteColor(1) }] })] }))
-    expect(view.painted().rows[0]?.glyphs[0]?.color).toBe(PALETTE[1])
-
-    const light: Theme = { ...theme, background: 0xffffff, foreground: 0x000000, palette: PALETTE.map((color) => color ^ 0xffffff) }
-    view.view.setTheme(light)
-
-    expect(framesWaiting(), 'a change of theme did not ask to draw').toBe(1)
-    const scene = view.painted()
-    expect(scene.theme).toEqual(light)
-    expect(scene.rows[0]?.glyphs[0]?.color).toBe(light.palette[1])
-    expect(view.view.element.style.background).toBe('rgb(255, 255, 255)')
-    expect(view.source.fetched).toEqual([])
-  })
-})
-
-describe('a theme a host changed where it stands', () => {
-  it('is drawn in when it is given again, the background behind rows that are not there included', () => {
-    const changing = { ...theme }
-    const view = mountedView({ theme: changing })
-    view.source.send(frame({ rows: [row(0, 'x')] }))
-    const before = view.painted().theme
-
-    changing.background = 0xffffff
-    changing.foreground = 0x000000
-    view.view.setTheme(changing)
-
-    const scene = view.painted()
-    expect(scene.theme, 'a painter that knows a theme by what it is would take it for the same').not.toBe(before)
-    expect([scene.theme.background, scene.rows[0]?.glyphs[0]?.color]).toEqual([0xffffff, 0x000000])
-    expect(view.view.element.style.background).toBe('rgb(255, 255, 255)')
-  })
-})
-
-describe('the colours a program set for itself', () => {
-  const none = { foreground: null, background: null, cursor: null, palette: [] }
-  /** A view showing a plain character, one in the palette's second colour, and one in a colour of its own */
-  function coloured() {
-    const view = mountedView()
-    const rows = [row(0, 'p'), row(1, 'n', { style: 1, styles: [{ ...PLAIN, fg: paletteColor(1) }] }), row(2, 'x', { style: 1, styles: [{ ...PLAIN, fg: 0x123456, bg: 0x654321 }] })]
-    view.source.send(frame({ rows, colors: none, cursor: { column: 0, row: 3, shape: 'block', blinking: false, hidden: false } }))
-    const colours = () => {
-      const scene = view.painted()
-      return { background: scene.theme.background, cursor: scene.theme.cursor, glyphs: scene.rows.slice(0, 3).map((drawn) => drawn?.glyphs[0]?.color) }
-    }
-    return { ...view, colours }
-  }
-  const themed = { background: theme.background, cursor: theme.cursor, glyphs: [theme.foreground, PALETTE[1], 0x123456] }
-
-  it('are what its rows are drawn in, with no row sent again, until it puts them back', () => {
-    const view = coloured()
-    expect(view.colours()).toEqual(themed)
-
-    view.source.send(frame({ sequence: 2, colors: { foreground: 0xeeeeee, background: 0x102030, cursor: 0xff0000, palette: [] } }))
-    expect(framesWaiting(), 'a change of colour did not ask to draw').toBe(1)
-    expect(view.colours()).toEqual({ background: 0x102030, cursor: 0xff0000, glyphs: [0xeeeeee, PALETTE[1], 0x123456] })
-    expect(view.view.element.style.background, 'the page around the canvas stayed the theme\'s').toBe('rgb(16, 32, 48)')
-    expect(view.field.style.color).toBe('rgb(238, 238, 238)')
-
-    // All of them, every time: one this does not name is the theme's again
-    view.source.send(frame({ sequence: 3, colors: { ...none, cursor: 0x00ff00 } }))
-    expect(view.colours()).toEqual({ ...themed, cursor: 0x00ff00 })
-
-    view.source.send(frame({ sequence: 4, colors: none }))
-    expect(view.colours()).toEqual(themed)
-    expect(view.view.element.style.background).toBe('rgb(30, 30, 30)')
-  })
-
-  it('stay as they are through frames that do not say, a new numbering among them', () => {
-    const view = coloured()
-    view.source.send(frame({ sequence: 2, colors: { ...none, background: 0x102030 } }))
-    view.source.send(frame({ sequence: 3, rows: [row(0, 'q')] }))
-    expect(view.colours().background).toBe(0x102030)
-
-    view.source.send(frame({ sequence: 4, epoch: 2, rows: [row(0, 'q')] }))
-    expect(view.colours().background, 'a reflow put the colours back').toBe(0x102030)
-  })
-
-  it('include the numbered colours it redefined, which change how a character in one is drawn', () => {
-    const view = coloured()
-    view.source.send(frame({ sequence: 2, colors: { ...none, palette: [{ index: 1, rgb: 0xabcdef }, { index: 200, rgb: 0x010203 }] } }))
-    expect(view.colours().glyphs).toEqual([theme.foreground, 0xabcdef, 0x123456])
-    expect(view.painted().theme.palette[2], 'a colour it left alone').toBe(PALETTE[2])
-  })
-
-  it('stay the program\'s when the host changes its theme under them', () => {
-    const view = coloured()
-    view.source.send(frame({ sequence: 2, colors: { ...none, background: 0x102030, palette: [{ index: 1, rgb: 0xabcdef }] } }))
-    const light: Theme = { ...theme, background: 0xffffff, foreground: 0x000000, cursor: 0x333333, palette: PALETTE.map((color) => color ^ 0xffffff) }
-    view.view.setTheme(light)
-
-    expect(view.colours()).toEqual({ background: 0x102030, cursor: 0x333333, glyphs: [0x000000, 0xabcdef, 0x123456] })
-    view.source.send(frame({ sequence: 3, colors: none }))
-    expect(view.painted().theme).toEqual(light)
-  })
-
-  it('change places, the two defaults and nothing else, while it has the screen in reverse video', () => {
-    const view = coloured()
-    view.source.send(frame({ sequence: 2, reverseVideo: true }))
-    const scene = view.painted()
-    expect([scene.theme.background, scene.theme.foreground]).toEqual([theme.foreground, theme.background])
-    expect(scene.rows[0]?.glyphs[0]?.color, 'text with no colour of its own').toBe(theme.background)
-    expect(scene.rows[2]?.glyphs[0]?.color, 'text with a colour of its own').toBe(0x123456)
-    expect(scene.rows[2]?.backgrounds).toEqual([{ column: 0, cells: 1, color: 0x654321 }])
-    expect(view.view.element.style.background).toBe('rgb(212, 212, 212)')
-
-    // Over colours of the program's own, it is those that change places
-    view.source.send(frame({ sequence: 3, reverseVideo: true, colors: { ...none, foreground: 0xeeeeee, background: 0x102030 } }))
-    expect([view.painted().theme.background, view.painted().theme.foreground]).toEqual([0xeeeeee, 0x102030])
-
-    view.source.send(frame({ sequence: 4, reverseVideo: false }))
-    expect(view.colours().background).toBe(0x102030)
-  })
-})
-
-describe('an attachment\'s first frame', () => {
-  it('may say history is stale, and what a view kept of it from before is let go', async () => {
-    const { source, view } = mounted()
-    for (let line = 0; line < 100; line += 1) source.history.set(line, row(line, `line-${line}`))
-    // The first frame of all, for a session that already has history
-    source.send(frame({ firstActive: 100, scrollback: 100, staleFrom: 0, rows: [row(100, 'now')] }))
-    runFrames()
-    expect(view.store.row(100)?.text.join('')).toBe('now')
-    expect(view.store.missing(0, 100)).toEqual([[0, 100]])
-
-    view.scrollBy(-10)
-    runFrames()
-    await settled()
-    expect(view.store.row(90)?.text.join(''), 'history named stale was not fetched when scrolled to').toBe('line-90')
-  })
-})
-
-describe('scrolling back', () => {
-  /** A view over 100 lines of history, of which the store holds only the screen */
-  function withHistory() {
-    const made = mounted()
-    for (let line = 0; line < 100; line += 1) made.source.history.set(line, row(line, `line-${line}`))
-    made.source.send(frame({ firstActive: 100, scrollback: 100, rows: [row(100, 'now')] }))
-    runFrames()
-    return made
-  }
-
-  it('asks for the lines it does not hold, once, and draws them when they come', async () => {
-    const { source, view, painter } = withHistory()
-    view.scrollBy(-10)
-    runFrames()
-    // The whole of the page those lines are in that it lacks, which here is all the history there is
-    expect(source.fetched).toEqual([[0, 100]])
-    expect(textOf(painter.scenes.at(-1), 0), 'a line not yet held is drawn blank').toBeNull()
-
-    view.redraw()
-    runFrames()
-    expect(source.fetched, 'asked again for lines already on their way').toHaveLength(1)
-
-    await Promise.resolve()
-    await Promise.resolve()
-    runFrames()
-    expect(textOf(painter.scenes.at(-1), 0)).toBe("line-90")
-  })
-
-  it('asks a page at a time, however slowly the view moves through the history', async () => {
-    const made = mounted()
-    for (let line = 0; line < 2000; line += 1) made.source.history.set(line, row(line, `line-${line}`))
-    made.source.send(frame({ firstActive: 2000, scrollback: 2000, rows: [row(2000, 'now')] }))
-    runFrames()
-
-    // Three hundred lines, one line and one paint at a time
-    for (let step = 0; step < 300; step += 1) {
-      made.view.scrollBy(-1)
-      runFrames()
-      await Promise.resolve()
-      await Promise.resolve()
-    }
-    runFrames()
-
-    // The end of the page the screen's last history is in, then the whole page before it — each once
-    expect(made.source.fetched).toEqual([[1792, 208], [1536, 256]])
-    expect(textOf(made.painter.scenes.at(-1), 0)).toBe('line-1700')
-  })
-
-  it('does not ask again on every paint for lines an answer did not have', async () => {
-    const { source, view } = mounted()
-    // The owner says it holds a hundred lines of history, and answers for them with none
-    source.send(frame({ firstActive: 100, scrollback: 100, rows: [row(100, 'now')] }))
-    view.scrollBy(-10)
-    runFrames()
-    await settled()
-    for (let paint = 0; paint < 3; paint += 1) {
-      view.redraw()
-      runFrames()
-      await settled()
-    }
-    expect(source.fetched, 'asked again for what the owner does not have').toHaveLength(1)
-
-    // Until the owner says what it holds has changed
-    source.history.set(95, row(95, 'here after all'))
-    source.send(frame({ sequence: 2, firstActive: 100, scrollback: 100, staleFrom: 90 }))
-    runFrames()
-    expect(source.fetched).toHaveLength(2)
-  })
-
-  it('asks in the new numbering after a reflow, once, whenever the answer about the old one comes', async () => {
-    const answers: Array<() => void> = []
-    const source = new (class extends FakeSource {
-      override fetch(first: number, count: number): Promise<Fetched> {
-        const epoch = this.epoch
-        this.fetched.push([first, count])
-        return new Promise((resolve) => { answers.push(() => resolve({ epoch, first, count, rows: [] })) })
-      }
-    })()
-    const { view } = mountedView({}, source)
-    source.send(frame({ firstActive: 100, scrollback: 100 }))
-    view.scrollBy(-10)
-    runFrames()
-    expect(source.fetched).toHaveLength(1)
-
-    // Reflowed while that was on its way: the same lines are asked for as what they now are
-    source.epoch = 2
-    source.send(frame({ sequence: 2, epoch: 2, firstActive: 100, scrollback: 100 }))
-    runFrames()
-    expect(source.fetched).toHaveLength(2)
-
-    answers[0]!()
-    await settled()
-    view.redraw()
-    runFrames()
-    expect(source.fetched, 'the answer about the old lines let the new ones be asked for twice').toHaveLength(2)
-  })
-
-  it('asks again for the lines an answer did not reach, and not for the ones it reached and did not hold', async () => {
-    // An owner that answers for at most forty lines at a time, and holds only the even ones
-    const asked: Array<[number, number]> = []
-    const source = new (class extends FakeSource {
-      override async fetch(first: number, count: number): Promise<Fetched> {
-        asked.push([first, count])
-        const answered = await super.fetch(first, Math.min(count, 40))
-        return { ...answered, rows: answered.rows.filter((held) => held.line % 2 === 0) }
-      }
-    })()
-    for (let line = 0; line < 100; line += 1) source.history.set(line, row(line, `line-${line}`))
-    const { view, painter } = mountedView({}, source)
-    source.send(frame({ firstActive: 100, scrollback: 100, rows: [row(100, 'now')] }))
-    view.scrollBy(-10)
-    for (let round = 0; round < 6; round += 1) {
-      runFrames()
-      await settled()
-    }
-
-    expect(asked, 'each answer was followed by a question about what it left, and no other').toEqual([[0, 100], [40, 60], [80, 20]])
-    expect(painter.scenes.at(-1)?.rows.map((drawn) => drawn?.glyphs.map((glyph) => glyph.text).join('') ?? null))
-      .toEqual(['line-90', null, 'line-92', null])
-  })
-
-  it('asks in the numbering there is when an answer never came, without anyone being told it failed', async () => {
-    const source = new (class extends FakeSource {
-      refusing = true
-      override async fetch(first: number, count: number): Promise<Fetched> {
-        if (!this.refusing) return super.fetch(first, count)
-        this.fetched.push([first, count])
-        throw new Error('the lines have been numbered again')
-      }
-    })()
-    source.history.set(90, row(90, 'line-90'))
-    const { view, painter } = mountedView({}, source)
-    source.send(frame({ firstActive: 100, scrollback: 100 }))
-    view.scrollBy(-10)
-    // Twice over, so that everything else a first frame sets going has been drawn
-    for (let round = 0; round < 2; round += 1) {
-      runFrames()
-      await settled()
-    }
-    expect(framesWaiting(), 'a question with no answer was asked again in a circle').toBe(0)
-
-    source.refusing = false
-    view.redraw()
-    runFrames()
-    await settled()
-    runFrames()
-    expect(painter.scenes.at(-1)?.rows[0]?.glyphs.map((glyph) => glyph.text).join('')).toBe('line-90')
-  })
-
-  it('holds its place while output arrives, and says when it stops and starts following', () => {
-    const following: boolean[] = []
-    const { source, view, painter } = mounted({ onFollowingChange: (now) => following.push(now) })
-    source.send(frame({ firstActive: 100, scrollback: 100, rows: [row(95, 'reading-this')] }))
-    view.scrollTo(95)
-    runFrames()
-
-    source.send(frame({ sequence: 2, firstActive: 500, scrollback: 500 }))
-    runFrames()
-
-    expect(textOf(painter.scenes.at(-1), 0), 'output moved the view').toBe('reading-this')
-    view.follow()
-    expect(following).toEqual([false, true])
-  })
-
-  it('moves by a fraction of a row for a trackpad, and the scene says by how much', () => {
-    const { view, painter } = withHistory()
-    view.element.dispatchEvent(new WheelEvent('wheel', { deltaY: -30, deltaMode: 0, cancelable: true }))
-    runFrames()
-
-    expect(view.viewport.top).toBe(98.5)
-    expect(painter.scenes.at(-1)?.offset).toBeCloseTo(0.5)
-    expect(painter.scenes.at(-1)?.rows, 'between two lines needs a row more').toHaveLength(5)
-  })
-})
-
-describe('the cursor', () => {
-  const withCursor = (blinking: boolean) =>
-    frame({ rows: [row(0, 'ab')], cursor: { column: 1, row: 0, shape: 'bar', blinking, hidden: false } })
-
-  it('is hollow while the view does not have the keyboard, and takes its shape when it does', () => {
-    const { source, view, painter } = mounted()
-    source.send(withCursor(false))
-    runFrames()
-    expect(painter.scenes.at(-1)?.cursor).toMatchObject({ column: 1, row: 0, shape: 'hollow', text: { text: 'b' } })
-
-    view.setFocused(true)
-    runFrames()
-    expect(painter.scenes.at(-1)?.cursor?.shape).toBe('bar')
-    expect(source.focus_, 'the source was not told the view has the keyboard').toEqual([true])
-  })
-
-  describe('that blinks', () => {
-    function blinking() {
-      const clock = new TestClock()
-      const view = mountedView({ clock })
-      view.view.setFocused(true)
-      view.source.send(withCursor(true))
-      return { ...view, clock }
-    }
-
-    it('is shown and hidden in turn, and shown from the start of a turn by anything typed or printed', () => {
-      const view = blinking()
-      expect(view.painted().cursor).toBeDefined()
-      view.clock.advance(BLINK_MS)
-      expect(view.painted().cursor, 'did not blink').toBeUndefined()
-
-      // Typed half way through the hidden half: shown at once, and for a whole turn from then
-      view.clock.advance(BLINK_MS / 2)
-      view.key('keydown', { code: 'KeyA', key: 'a' })
-      expect(view.painted().cursor).toBeDefined()
-      view.clock.advance(BLINK_MS - 1)
-      expect(view.painted().cursor, 'hidden again part way through its turn').toBeDefined()
-      view.clock.advance(1)
-      expect(view.painted().cursor).toBeUndefined()
-
-      view.source.send({ ...withCursor(true), sequence: 2 })
-      expect(view.painted().cursor, 'output left the cursor hidden').toBeDefined()
-    })
-
-    it('stops with the frames when the view is taken off the page, and starts again with them', () => {
-      const view = blinking()
-      runFrames()
-      view.view.unmount()
-      expect(view.clock.pending, 'a view that is not on the page went on blinking').toBe(0)
-
-      view.view.mount(view.host)
-      view.view.setFocused(true)
-      view.source.send({ ...withCursor(true), sequence: 2 })
-      view.clock.advance(BLINK_MS)
-      expect(view.painted().cursor).toBeUndefined()
-    })
-  })
-
-  it('is drawn in the inactive style the view is given while the view does not have the keyboard', () => {
-    const { source, view, painter } = mountedView({ cursorInactive: 'underline' })
-    source.send(withCursor(false))
-    runFrames()
-    expect(painter.scenes.at(-1)?.cursor?.shape).toBe('underline')
-
-    view.setFocused(true)
-    runFrames()
-    expect(painter.scenes.at(-1)?.cursor?.shape, 'the program\'s shape once focused').toBe('bar')
-  })
-
-  describe('whose blink is the source\'s to say', () => {
-    function focused(blinking: boolean) {
-      const clock = new TestClock()
-      const view = mountedView({ clock })
-      view.view.setFocused(true)
-      view.source.send(withCursor(blinking))
-      return { ...view, clock }
-    }
-
-    it('blinks a cursor a frame says blinks', () => {
-      const view = focused(true)
-      expect(view.painted().cursor).toBeDefined()
-      view.clock.advance(BLINK_MS)
-      expect(view.painted().cursor, 'did not blink').toBeUndefined()
-    })
-
-    it('never hides a cursor a frame says is steady, and keeps no clock for it', () => {
-      const view = focused(false)
-      view.clock.advance(BLINK_MS * 3)
-      expect(view.painted().cursor, 'hidden').toBeDefined()
-      expect(view.clock.pending, 'a clock for a cursor that does not blink').toBe(0)
-    })
-
-    it('stops blinking when the next frame says the cursor is steady, and starts when one says it blinks', () => {
-      const view = focused(true)
-      view.source.send(withCursor(false))
-      view.clock.advance(BLINK_MS * 3)
-      expect(view.painted().cursor, 'still blinking a cursor the source steadied').toBeDefined()
-      expect(view.clock.pending).toBe(0)
-
-      view.source.send(withCursor(true))
-      view.clock.advance(BLINK_MS)
-      expect(view.painted().cursor, 'did not blink again').toBeUndefined()
-    })
-  })
-
-  it('is not drawn while the view is scrolled away from it', () => {
-    const { source, view, painter } = mounted()
-    source.send(frame({ firstActive: 100, scrollback: 100, cursor: { column: 0, row: 0, shape: 'block', blinking: false, hidden: false } }))
-    view.scrollTo(50)
-    runFrames()
-
-    expect(painter.scenes.at(-1)?.cursor).toBeUndefined()
-  })
-})
-
-describe('cursor settings changed on a view that is up', () => {
-  /** A view at the foot of a screen of history, with text selected: the state a remake would lose */
-  function working(options: Parameters<typeof mountedView>[0], focused: boolean) {
-    const clock = new TestClock()
-    const view = mountedView({ clock, ...options })
-    view.source.send(frame({ firstActive: 100, scrollback: 100, rows: [row(100, 'alpha beta'), row(101, 'gamma')], cursor: { column: 1, row: 1, shape: 'bar', blinking: true, hidden: false } }))
-    view.view.selection.select({ start: { line: 100, column: 0 }, end: { line: 100, column: 4 } })
-    view.view.setFocused(focused)
-    runFrames()
-    return view
-  }
-  const kept = (view: ReturnType<typeof working>) => ({ top: view.view.viewport.top, span: view.view.selection.span, element: view.view.element })
-
-  it('setCursorInactive: the next paint draws the new shape, and the view keeps its scroll and selection', () => {
-    const view = working({ cursorInactive: 'underline' }, false)
-    const before = kept(view)
-    expect(view.painted().cursor?.shape).toBe('underline')
-
-    view.view.setCursorInactive('bar')
-    expect(view.painted().cursor?.shape, 'the paint kept the old shape').toBe('bar')
-    expect(kept(view)).toEqual(before)
-
-    view.view.scrollTo(50)
-    const scrolled = kept(view)
-    view.view.setCursorInactive('block')
-    expect(kept(view), 'a scrolled-up view was moved').toEqual(scrolled)
-    expect(scrolled.top).toBe(50)
-  })
-})
-
-describe('text that blinks', () => {
-  /** `ab`, of which the `a` blinks */
-  const blinkingRow = () => ({ ...row(0, 'ab'), style: Uint16Array.from([1, 0]), styles: [PLAIN, { ...PLAIN, flags: StyleFlag.blink }] })
-  const drawn = (view: ReturnType<typeof mountedView>) => view.painted().rows[0]?.glyphs.map((glyph) => glyph.text)
-
-  it('is drawn and hidden in turn, by a clock that what is printed does not start over', () => {
-    const clock = new TestClock()
-    const view = mountedView({ clock })
-    view.source.send(frame({ rows: [blinkingRow()] }))
-    expect(drawn(view)).toEqual(['a', 'b'])
-    clock.advance(BLINK_MS)
-    expect(drawn(view), 'did not blink').toEqual(['b'])
-
-    // Printed half way through the hidden half: a program that keeps printing must not keep it shown
-    clock.advance(BLINK_MS / 2)
-    view.source.send(frame({ sequence: 2, rows: [blinkingRow()] }))
-    expect(drawn(view), 'output showed it again').toEqual(['b'])
-    clock.advance(BLINK_MS / 2)
-    expect(drawn(view)).toEqual(['a', 'b'])
-  })
-
-  it('costs no clock where none is in view, and is shown once the last of it has gone', () => {
-    const clock = new TestClock()
-    const view = mountedView({ clock })
-    view.source.send(frame({ rows: [row(0, 'ab')] }))
-    view.painted()
-    expect(clock.pending, 'a clock for text that does not blink').toBe(0)
-
-    view.source.send(frame({ sequence: 2, rows: [blinkingRow()] }))
-    view.painted()
-    expect(clock.pending).toBe(1)
-    clock.advance(BLINK_MS)
-
-    view.source.send(frame({ sequence: 3, rows: [row(0, 'ab')] }))
-    expect(drawn(view)).toEqual(['a', 'b'])
-    expect(clock.pending, 'the clock outlived the text').toBe(0)
-  })
-
-  it('stops with the frames when the view is taken off the page', () => {
-    const clock = new TestClock()
-    const view = mountedView({ clock })
-    view.source.send(frame({ rows: [blinkingRow()] }))
-    view.painted()
-    view.view.unmount()
-    expect(clock.pending, 'a view that is not on the page went on blinking').toBe(0)
-  })
-})
-
-describe('view lifecycle, guards, and edge-case regressions', () => {
-  it('guards screenRows === 0 in paint, marksIn, positionOf, and selectAll', () => {
-    const view = mountedView({ gutter: 6 })
-    view.source.send(frame({ screenRows: 0, columns: 20, rows: [] }))
-    expect(() => runFrames()).not.toThrow()
-    expect(() => view.view.selectAll()).not.toThrow()
-    expect(() => view.point('pointermove', 0, 0)).not.toThrow()
-    expect(view.view.selection.span).toBeNull()
-  })
-
-  it('reschedules fetch when an in-flight page was invalidated by staleFrom and absorbed nothing', async () => {
-    const resolvers: Array<(fetched: Fetched) => void> = []
-    const source = new (class extends FakeSource {
-      override fetch(first: number, count: number): Promise<Fetched> {
-        this.fetched.push([first, count])
-        return new Promise((resolve) => { resolvers.push(resolve) })
-      }
-    })()
-    const view = mountedView({}, source)
-    source.send(frame({ firstActive: 100, scrollback: 100, rows: [row(100, 'live')] }))
-    view.view.scrollTo(90)
-    runFrames()
-    expect(source.fetched).toHaveLength(1)
-
-    // staleFrom arrives while the first fetch is in flight
-    source.send(frame({ sequence: 2, firstActive: 100, scrollback: 100, staleFrom: 0 }))
-    runFrames()
-    // First fetch resolves with stale rows -> absorb returns [] (nothing kept), must reschedule!
-    resolvers[0]!({ epoch: 1, first: 0, count: 100, rows: [row(90, 'old')] })
-    await settled()
-    expect(framesWaiting(), 'view left invalidated lines permanently blank').toBe(1)
-    runFrames()
-    expect(source.fetched).toHaveLength(2)
-  })
-
-  it('ignores out-of-order commands() and images() responses within the same epoch', async () => {
-    const cmdResolvers: Array<(c: readonly import('../src/source.ts').Command[]) => void> = []
-    const imgResolvers: Array<(p: import('../src/source.ts').Placements) => void> = []
-    const source = new (class extends FakeSource {
-      override commands() { return new Promise<readonly import('../src/source.ts').Command[]>((r) => { cmdResolvers.push(r) }) }
-      override images() { return new Promise<import('../src/source.ts').Placements>((r) => { imgResolvers.push(r) }) }
-    })()
-    const view = mountedView({}, source)
-    source.send(frame({ sequence: 1, commands: 1, images: 1 }))
-    source.send(frame({ sequence: 2, commands: 2, images: 2 }))
-    const newerCmd = { id: 2, command: 'new', cwd: null, startedMs: null, finishedMs: null, outcome: { kind: 'running' as const }, prompt: 0, output: null, end: null }
-    const olderCmd = { id: 1, command: 'old', cwd: null, startedMs: null, finishedMs: null, outcome: { kind: 'running' as const }, prompt: 0, output: null, end: null }
-    cmdResolvers[1]!([newerCmd])
-    await settled()
-    cmdResolvers[0]!([olderCmd])
-    await settled()
-    expect(view.view.commands.map((c) => c.id)).toEqual([2])
-
-    imgResolvers[1]!({ cellWidth: 10, cellHeight: 20, placements: [{ image: 2, generation: 1, z: 0, line: 0, column: 0, columns: 1, rows: 1, offsetX: 0, offsetY: 0, width: 10, height: 20, sourceX: 0, sourceY: 0, sourceWidth: 10, sourceHeight: 20 }] })
-    await settled()
-    imgResolvers[0]!({ cellWidth: 10, cellHeight: 20, placements: [] })
-    await settled()
-    expect(source.picturesAsked).toContain(2)
-  })
-
-  it('does not emit onFit for zero-sized containers and deduplicates identical fit emissions', () => {
-    const fits: Array<{ columns: number; rows: number; cellWidth: number; cellHeight: number }> = []
-    const source = new FakeSource()
-    const painter = new RecordingPainter()
-    const view = new TerminalView(source, { font: { family: 'monospace', size: 14 }, theme, painter: () => painter, onFit: (fit) => fits.push(fit) })
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    // Zero-sized (hidden display:none) container emits nothing
-    view.mount(host)
-    expect(fits).toEqual([])
-
-    let w = 200
-    let h = 80
-    Object.defineProperty(host, 'clientWidth', { get: () => w, configurable: true })
-    Object.defineProperty(host, 'clientHeight', { get: () => h, configurable: true })
-    view.fit()
-    view.fit()
-    expect(fits).toEqual([{ columns: 20, rows: 4, cellWidth: 10, cellHeight: 20 }])
-    w = 210
-    view.fit()
-    expect(fits).toHaveLength(2)
-  })
-
-  it('cleans up thumb drag, mouse press, refresh timer on unmount, blocks mount after dispose, and guards find/paste after dispose', async () => {
-    const clock = new TestClock()
-    const source = new FakeSource()
-    let resolveSearch!: (f: import('../src/source.ts').Found) => void
-    source.search = () => new Promise((r) => { resolveSearch = r })
-    let resolvePaste!: (o: import('../src/source.ts').PasteOutcome) => void
-    source.paste = () => new Promise((r) => { resolvePaste = r })
-    const view = mountedView({ clock }, source)
-    source.send(frame({ firstActive: 100, scrollback: 100, modes: { alternateScreen: false, mouse: true }, rows: [row(100, 'hi')] }))
-    runFrames()
-
-    // Active mouse reporting press is released on unmount
-    view.point('pointerdown', 1, 0)
-    view.view.unmount()
-    expect(source.pointers.map((p) => p.action)).toEqual(['press', 'release'])
-    expect(clock.pending).toBe(0)
-
-    // Remount, start search & paste, then dispose before they resolve
-    view.view.mount(view.host)
-    const findPromise = view.view.find('hi')
-    const pastePromise = view.view.paste('abc')
-    view.view.scrollTo(50)
-    view.view.dispose()
-    expect(clock.pending).toBe(0)
-    // mount() after dispose is a no-op
-    const attachedBefore = source.attached
-    view.view.mount(view.host)
-    expect(source.attached).toBe(attachedBefore)
-
-    resolveSearch({ spans: [{ start: { line: 100, column: 0 }, end: { line: 100, column: 1 } }], more: false })
-    resolvePaste('pasted')
-    await Promise.all([findPromise, pastePromise])
-    expect(view.view.found.total).toBe(0)
-    expect(view.view.viewport.following).toBe(false)
-  })
-
-  it('notifies onFound on epoch reset when there was an active search and cancels refresh timer', async () => {
-    const clock = new TestClock()
-    const foundEvents: Array<{ current: number; total: number; more: boolean }> = []
-    const source = new FakeSource()
-    source.search = async () => ({ spans: [{ start: { line: 0, column: 0 }, end: { line: 0, column: 1 } }], more: false })
-    const view = mountedView({ clock, onFound: (f) => foundEvents.push(f) }, source)
-    source.send(frame({ sequence: 1, epoch: 1, rows: [row(0, 'ab')] }))
-    await view.view.find('ab')
-    // Schedule a refresh timer
-    source.send(frame({ sequence: 2, epoch: 1, rows: [row(0, 'ac')] }))
-    expect(clock.pending).toBe(1)
-    // Epoch reset cancels timer and notifies onFound
-    source.send(frame({ sequence: 3, epoch: 2, rows: [row(0, 'new')] }))
-    expect(clock.pending).toBe(0)
-    expect(foundEvents).toEqual([{ current: 0, total: 0, more: false }])
-  })
-
-  it('clamps pointer reporting coordinates, ignores secondary press while active, sanitizes link tooltips, and hides invisible/blinked cursor text & covers wide cursor', () => {
-    const view = mountedView({ linkPreview: 'osc8' })
-    const invisibleStyle = { ...PLAIN, flags: StyleFlag.invisible }
-    const wideRow = {
-      ...row(0, 'a日b', { links: ['https://example.com/\u202eevil\x07'] }),
-      column: Uint16Array.from([0, 1, 3]),
-      width: Uint8Array.from([1, 2, 1]),
-      style: Uint16Array.from([1, 0, 0]),
-      styles: [PLAIN, invisibleStyle],
-      link: Uint16Array.from([0, 0, 1]),
-    }
-    view.source.send(frame({
-      columns: 20, screenRows: 4,
-      modes: { alternateScreen: false, mouse: true },
-      cursor: { column: 0, row: 0, shape: 'block', blinking: false, hidden: false },
-      rows: [wideRow],
-    }))
-    // Invisible cell under block cursor reveals no text
-    expect(view.painted().cursor?.text).toBeUndefined()
-
-    // Cursor on second cell of wide character snaps to column 1 with width 2
-    view.source.send(frame({
-      sequence: 2, columns: 20, screenRows: 4,
-      modes: { alternateScreen: false, mouse: true },
-      cursor: { column: 2, row: 0, shape: 'block', blinking: false, hidden: false },
-      rows: [wideRow],
-    }))
-    expect(view.painted().cursor).toMatchObject({ column: 1, cells: 2, text: { text: '日' } })
-
-    // Pointer reporting clamps coordinates to [0, columns*cellWidth] x [0, rows*cellHeight] and ignores secondary button press
-    view.point('pointerdown', 100, 100, { button: 0 })
-    view.point('pointerdown', 2, 1, { button: 2 })
-    view.point('pointerup', 2, 1, { button: 2 })
-    view.point('pointerup', 100, 100, { button: 0 })
-    expect(view.source.pointers.map((p) => [p.action, p.button, p.x, p.y])).toEqual([
-      ['press', 0, 200, 80],
-      ['release', 0, 200, 80],
-    ])
-
-    // Hovering link strips bidi override and control chars from tooltip title
-    view.source.send(frame({ sequence: 3, columns: 20, screenRows: 4, modes: { alternateScreen: false, mouse: false }, rows: [wideRow] }))
-    runFrames()
-    view.point('pointermove', 3, 0)
-    expect(view.view.element.title).toBe('https://example.com/evil')
-  })
-
-  it('falls back to min/max-resolution and window resize when fractional DPR exact query does not match', () => {
-    const queries: string[] = []
-    const originalMatchMedia = window.matchMedia
-    Object.defineProperty(window, 'devicePixelRatio', { value: 1.25, configurable: true })
-    window.matchMedia = ((query: string) => {
-      queries.push(query)
-      return { matches: !query.startsWith('(resolution:'), addEventListener() {}, removeEventListener() {} }
-    }) as unknown as typeof window.matchMedia
-    try {
-      const { canvas } = recordingContext(8)
-      const fits: Array<{ cellWidth: number }> = []
-      const view = new TerminalView(new FakeSource(), { font: { family: 'monospace', size: 14 }, theme, painter: (f) => new CanvasPainter(f, canvas), onFit: (fit) => fits.push(fit) })
-      const host = document.createElement('div')
-      Object.defineProperty(host, 'clientWidth', { value: 200, configurable: true })
-      Object.defineProperty(host, 'clientHeight', { value: 80, configurable: true })
-      document.body.appendChild(host)
-      view.mount(host)
-      expect(queries.some((q) => q.includes('min-resolution') && q.includes('max-resolution'))).toBe(true)
-
-      Object.defineProperty(window, 'devicePixelRatio', { value: 1.5, configurable: true })
-      window.dispatchEvent(new Event('resize'))
-      expect(queries.at(-1)).toContain('min-resolution')
-      view.dispose()
-    } finally {
-      Object.defineProperty(window, 'devicePixelRatio', { value: 1, configurable: true })
-      window.matchMedia = originalMatchMedia
-    }
-  })
-
-  it('resubscribes matchMedia when ResizeObserver detects a DPR change before window resize', () => {
-    const originalMatchMedia = window.matchMedia
-    const originalResizeObserver = globalThis.ResizeObserver
-    let observerCallback: (() => void) | null = null
-    const subscriptions: Array<{ query: string; added: number; removed: number; fire: () => void }> = []
-    Object.defineProperty(window, 'devicePixelRatio', { value: 1, configurable: true })
-    window.matchMedia = ((query: string) => {
-      let listener: (() => void) | null = null
-      const entry = {
-        query,
-        added: 0,
-        removed: 0,
-        fire: () => { listener?.() },
-      }
-      subscriptions.push(entry)
-      return {
-        matches: true,
-        addEventListener(_type: string, fn: () => void) { entry.added += 1; listener = fn },
-        removeEventListener(_type: string, fn: () => void) { if (listener === fn) { entry.removed += 1; listener = null } },
-      }
-    }) as unknown as typeof window.matchMedia
-    globalThis.ResizeObserver = class {
-      constructor(cb: () => void) { observerCallback = cb }
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    } as unknown as typeof ResizeObserver
-    try {
-      const { canvas } = recordingContext(8)
-      const view = new TerminalView(new FakeSource(), { font: { family: 'monospace', size: 14 }, theme, painter: (f) => new CanvasPainter(f, canvas) })
-      const host = document.createElement('div')
-      document.body.appendChild(host)
-      view.mount(host)
-      expect(subscriptions.map((s) => s.query)).toEqual(['(resolution: 1dppx)'])
-
-      // DPR changes and ResizeObserver fires BEFORE window resize
-      Object.defineProperty(window, 'devicePixelRatio', { value: 2, configurable: true })
-      observerCallback!()
-      expect(subscriptions[0]!.removed, 'previous 1dppx matchMedia listener was not cleaned up').toBe(1)
-      expect(subscriptions.map((s) => s.query)).toEqual(['(resolution: 1dppx)', '(resolution: 2dppx)'])
-
-      // Subsequent window resize sees pixelRatio already updated on this view (its 2dppx listener stays active),
-      // and firing the new 2dppx listener handles future DPR changes cleanly
-      window.dispatchEvent(new Event('resize'))
-      expect(subscriptions[1]!.removed, 'window resize should not tear down the already-updated 2dppx listener').toBe(0)
-
-      Object.defineProperty(window, 'devicePixelRatio', { value: 3, configurable: true })
-      subscriptions[1]!.fire()
-      expect(subscriptions[1]!.removed).toBe(1)
-      expect(subscriptions.at(-1)?.query).toBe('(resolution: 3dppx)')
-
-      view.dispose()
-      expect(subscriptions.at(-1)?.removed).toBe(1)
-    } finally {
-      Object.defineProperty(window, 'devicePixelRatio', { value: 1, configurable: true })
-      window.matchMedia = originalMatchMedia
-      globalThis.ResizeObserver = originalResizeObserver
-    }
-  })
-
-  it('does not re-arm search refresh timer when an in-flight refresh finishes while unmounted or after unmount reset', async () => {
-    const clock = new TestClock()
-    const resolvers: Array<(f: import('../src/source.ts').Found) => void> = []
-    const foundEvents: Array<{ current: number; total: number; more: boolean }> = []
-    const source = new FakeSource()
-    source.search = () => new Promise((resolve) => { resolvers.push(resolve) })
-    const view = mountedView({ clock, onFound: (f) => foundEvents.push(f) }, source)
-    source.send(frame({ sequence: 1, rows: [row(0, 'hi')] }))
-
-    const initial = view.view.find('hi')
-    resolvers[0]!({ spans: [{ start: { line: 0, column: 0 }, end: { line: 0, column: 1 } }], more: false })
-    await initial
-
-    // Trigger refresh timer, advance to kick off in-flight runRefresh(), then send another frame to set refreshAgain
-    source.send(frame({ sequence: 2, rows: [row(0, 'hi there')] }))
-    expect(clock.pending).toBe(1)
-    clock.advance(200)
-    expect(resolvers).toHaveLength(2)
-    source.send(frame({ sequence: 3, rows: [row(0, 'hi again')] }))
-
-    // Unmount while refresh is in flight -> resets refreshAgain and sets listening = false
-    view.view.unmount()
-    resolvers[1]!({ spans: [{ start: { line: 0, column: 0 }, end: { line: 0, column: 1 } }, { start: { line: 0, column: 3 }, end: { line: 0, column: 4 } }], more: false })
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(clock.pending, 'in-flight refresh must not re-arm timer while unmounted').toBe(0)
-    expect(foundEvents, 'in-flight refresh must not notify onFound while unmounted').toEqual([])
-
-    // Remount, start another in-flight refresh with refreshAgain, unmount + remount before it resolves -> refreshAgain was cleared
-    view.view.mount(view.host)
-    source.send(frame({ sequence: 4, rows: [row(0, 'hi remounted')] }))
-    clock.advance(200)
-    expect(resolvers).toHaveLength(3)
-    source.send(frame({ sequence: 5, rows: [row(0, 'hi more')] }))
-    view.view.unmount()
-    view.view.mount(view.host)
-    resolvers[2]!({ spans: [{ start: { line: 0, column: 0 }, end: { line: 0, column: 1 } }], more: false })
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(clock.pending, 'unmount should have cleared stale refreshAgain flag').toBe(0)
-  })
-
-  it('clamps currentMatch to MATCH_HIGHLIGHTS when search refresh pushes the selected match past the highlight cap', async () => {
-    const clock = new TestClock()
-    const spanAt = (line: number) => ({ start: { line, column: 0 }, end: { line, column: 1 } })
-    // Initial search returns 1000 matches (lines 999 down to 0); navigate to the oldest match (index 999, line 0).
-    let spans = Array.from({ length: 1000 }, (_, i) => spanAt(999 - i))
-    const foundEvents: Array<{ current: number; total: number; more: boolean }> = []
-    const source = new FakeSource()
-    source.search = async () => ({ spans, more: false })
-    const { view } = mountedView({ clock, onFound: (f) => foundEvents.push(f) }, source)
-    source.send(frame({ sequence: 1, rows: [row(0, 'hi')] }))
-
-    await view.find('hi')
-    // Wrapping backwards from index 0 lands on index 999 (line 0, current = 1000).
-    view.findNext(-1)
-    expect(view.found).toEqual({ current: 1000, total: 1000, more: false })
-
-    // New output prepends 200 newer matches (lines 1199 down to 0, 1200 total), pushing line 0 to index 1199 (> 1000).
-    spans = Array.from({ length: 1200 }, (_, i) => spanAt(1199 - i))
-    source.send(frame({ sequence: 2, rows: [row(0, 'hi')] }))
-    await clock.advanceAsync(200)
-
-    expect(view.found.total).toBe(1000)
-    expect(view.found.more).toBe(true)
-    expect(view.found.current, 'current match must stay within held MATCH_HIGHLIGHTS bounds').toBeLessThanOrEqual(view.found.total)
-    expect(view.found.current).toBe(1000)
-    expect(foundEvents.at(-1)).toEqual({ current: 1000, total: 1000, more: true })
-  })
-
-  it('fires onFollowingChange(true) when setFolds snaps a scrolled-back view back to following', () => {
-    const following: boolean[] = []
-    const { source, view } = mounted({ onFollowingChange: (value) => following.push(value) })
-    // Lines 5..19 (oldest = 5, firstActive = 15, screenRows = 5)
-    source.send(frame({
-      sequence: 1,
-      screenRows: 5,
-      scrollback: 10,
-      firstActive: 15,
-      rows: Array.from({ length: 5 }, (_, i) => row(15 + i, `line ${15 + i}`)),
-    }))
-    runFrames()
-
-    // Scroll back into history -> following becomes false
-    view.scrollTo(5)
-    expect(following).toEqual([false])
-
-    // Fold starting before oldest (0..15) hides all remaining history (5..15), advancing visibleOldest past firstActive
-    view.setFolds([{ first: 0, last: 15, label: 'folded' }])
-    expect(following, 'setFolds snapping back to following must notify onFollowingChange(true)').toEqual([false, true])
-  })
-
-  it('drives cursor blink, text blink, search refresh, and key-text dedupe through one shared clock with zero leaks on teardown', async () => {
-    const clock = new TestClock()
-    const blinkingRow = { ...row(0, 'ab'), style: Uint16Array.from([1, 0]), styles: [PLAIN, { ...PLAIN, flags: StyleFlag.blink }] }
-    const sourceOne = new FakeSource()
-    let searches = 0
-    sourceOne.search = async () => {
-      searches += 1
-      return { spans: [{ start: { line: 0, column: 0 }, end: { line: 0, column: 1 } }], more: false }
-    }
-    const one = mountedView({ clock }, sourceOne)
-    const two = mountedView({ clock })
-
-    one.view.setFocused(true)
-    one.source.send(frame({ sequence: 1, rows: [blinkingRow], cursor: { column: 0, row: 0, shape: 'block', blinking: true, hidden: false } }))
-    two.view.setFocused(true)
-    two.source.send(frame({ sequence: 1, rows: [row(0, 'hi')], cursor: { column: 0, row: 0, shape: 'block', blinking: true, hidden: false } }))
-    runFrames()
-    // one has cursor blink + text blink; two has cursor blink
-    expect(clock.pending).toBe(3)
-
-    // Arm search refresh on `one` via the shared clock
-    await one.view.find('a')
-    one.source.send(frame({ sequence: 2, rows: [blinkingRow], cursor: { column: 0, row: 0, shape: 'block', blinking: true, hidden: false } }))
-    expect(clock.pending).toBe(4)
-
-    // Two rapid keypresses on `two` cancel-before-arm `keyTextTimer` (only 1 pending keyText timer, not 2)
-    two.key('keydown', { code: 'KeyA', key: 'a' })
-    two.key('keydown', { code: 'KeyB', key: 'b' })
-    expect(clock.pending).toBe(5)
-
-    // Unmounting `two` clears both its cursor blink and its deferred keyText timer
-    two.view.unmount()
-    expect(clock.pending).toBe(3)
-
-    // Advancing 200ms fires `one`'s search refresh; clearing search cancels any pending refresh timer
-    await clock.advanceAsync(200)
-    expect(searches).toBe(2)
-    one.source.send(frame({ sequence: 3, rows: [blinkingRow], cursor: { column: 0, row: 0, shape: 'block', blinking: true, hidden: false } }))
-    expect(clock.pending).toBe(3)
-    await one.view.find('')
-    expect(clock.pending, 'clearing search should cancel its pending refresh timer').toBe(2)
-
-    // Advancing blinks `one`, and disposing `one` clears every remaining timer on the shared clock
-    clock.advance(BLINK_MS)
-    expect(one.painted().cursor).toBeUndefined()
-    expect(one.painted().rows[0]?.glyphs.map((g) => g.text)).toEqual(['b'])
-    one.view.dispose()
-    two.view.dispose()
-    expect(clock.pending).toBe(0)
-  })
-
-  it('handles synchronous after(0) clocks, ignores stale/duplicate callbacks, and cancels re-entrant registrations', async () => {
-    let cancels = 0
-    const captured: Array<{ ms: number; run: () => void }> = []
-    const trickyClock: Clock = {
-      after(ms, run) {
-        if (ms === 0) {
-          // Fires synchronously before returning the cancel function
-          run()
-          return () => { cancels += 1 }
-        }
-        captured.push({ ms, run })
-        return () => { cancels += 1 }
+    // 2. H4: view.unmount() inside onFit during frame resize aborts take() cleanly (no dangling schedule)
+    const fitSrc = new FakeSource()
+    let fitView!: ReturnType<typeof mountedView>['view']
+    let unmountOnNextFit = false
+    const fitMount = mountedView(
+      {
+        onFit: () => {
+          if (unmountOnNextFit) {
+            unmountOnNextFit = false
+            fitView.unmount()
+          }
+        },
       },
+      fitSrc,
+    )
+    fitView = fitMount.view
+    Object.defineProperty(fitMount.host, 'clientWidth', { value: 200, configurable: true })
+    Object.defineProperty(fitMount.host, 'clientHeight', { value: 100, configurable: true })
+    const origResize = fitMount.painter.resize.bind(fitMount.painter)
+    fitMount.painter.resize = (cols, rows) => {
+      origResize(cols, rows)
+      if (unmountOnNextFit) {
+        ;(fitMount.painter as { metrics: { cellWidth: number; cellHeight: number; baseline: number } }).metrics = {
+          cellWidth: 12,
+          cellHeight: 20,
+          baseline: 16,
+        }
+      }
     }
-    let searches = 0
-    const source = new FakeSource()
-    source.search = async () => {
-      searches += 1
-      return { spans: [{ start: { line: 0, column: 0 }, end: { line: 0, column: 1 } }], more: false }
+    fitSrc.send(frame({ seq: 1, epoch: 1, size: { cols: 80, rows: 24 }, rows: [row(0, 'fit1')] }))
+    fitMount.painted()
+    unmountOnNextFit = true
+    fitSrc.send(frame({ seq: 2, epoch: 1, size: { cols: 100, rows: 30 }, rows: [row(0, 'fit2')] }))
+    expect(unmountOnNextFit).toBe(false)
+    expect(framesWaiting()).toBe(0)
+    fitView.dispose()
+
+    // 3. M7: Priority-3 CommandsReply started at epoch === -1 MUST NOT clobber newer Priority-2 commandStarted/commandFinished!
+    const cmdSrc = new FakeSource()
+    let resolveInitialCmds!: (cmds: CommandRecord[]) => void
+    cmdSrc.commands = () =>
+      new Promise<CommandRecord[]>((res) => {
+        resolveInitialCmds = res
+      })
+    const cmdMount = mountedView({}, cmdSrc)
+    // Before initial fetchCommands() resolves (still at epoch === -1!), a live P2 commandStarted arrives:
+    const liveCmd: CommandRecord = {
+      id: 99,
+      command: 'live-cmd',
+      cwd: '/tmp',
+      startedMs: 100,
+      finishedMs: null,
+      outcome: { kind: 'running' },
+      promptLine: 0,
+      outputLine: null,
+      endLine: null,
     }
-    const view = mountedView({ clock: trickyClock }, source)
-    view.view.setFocused(true)
-    view.source.send(frame({ sequence: 1, rows: [row(0, 'hi')], cursor: { column: 0, row: 0, shape: 'block', blinking: true, hidden: false } }))
-    runFrames()
-    const staleBlink = captured[0]!.run
+    cmdSrc.pushEvent({ kind: 'commandStarted', record: liveCmd })
+    expect(cmdMount.view.commands).toEqual([liveCmd])
+    // Now stale initial CommandsReply resolves with empty list -> MUST be ignored by commandsSeq!
+    resolveInitialCmds([])
+    await settled()
+    expect(cmdMount.view.commands).toEqual([liveCmd])
+    cmdMount.view.dispose()
 
-    // Keypress arms after(0) synchronously AND resets blink (superseding `staleBlink` while still mounted & focused)
-    view.key('keydown', { code: 'KeyA', key: 'a' })
-    const countBeforeStale = captured.length
-    // Invoking the superseded blink callback while mounted & focused exercises Timer's token guard directly
-    staleBlink()
-    expect(view.painted().cursor, 'superseded blink callback must not hide the cursor').toBeDefined()
-    expect(captured.length, 'superseded blink callback must not re-arm timer').toBe(countBeforeStale)
+    // 4. L9: thumbDown cleanup calls releasePointerCapture(pointerId)
+    const thumbSrc = new FakeSource()
+    const thumbMount = mountedView({}, thumbSrc)
+    thumbSrc.send(
+      frame({
+        seq: 1,
+        epoch: 1,
+        size: { cols: 20, rows: 4 },
+        firstActiveLine: 20,
+        scrollbackLines: 20,
+        rows: [row(20, 'a'), row(21, 'b'), row(22, 'c'), row(23, 'd')],
+      }),
+    )
+    thumbMount.painted()
+    const thumbEl = thumbMount.view.element.lastElementChild as HTMLElement
+    const releasedIds: number[] = []
+    thumbEl.setPointerCapture = () => {}
+    thumbEl.releasePointerCapture = (id: number) => {
+      releasedIds.push(id)
+    }
+    thumbEl.dispatchEvent(
+      Object.assign(new MouseEvent('pointerdown', { button: 0, clientY: 10, bubbles: true }), { pointerId: 7 }),
+    )
+    window.dispatchEvent(Object.assign(new MouseEvent('pointerup', { button: 0, clientY: 10 }), { pointerId: 7 }))
+    expect(releasedIds).toEqual([7])
+    thumbMount.view.dispose()
 
-    // Buggy clock invoking a one-shot refresh callback twice must only execute runRefresh once
-    await view.view.find('hi')
-    source.send(frame({ sequence: 2, rows: [row(0, 'hi again')], cursor: { column: 0, row: 0, shape: 'block', blinking: true, hidden: false } }))
-    const refreshEntry = [...captured].reverse().find((e) => e.ms === 200)!
-    refreshEntry.run()
-    refreshEntry.run()
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(searches, 'duplicate invocation of a one-shot timer must be ignored').toBe(2)
+    // 5. H4: Disposing/unmounting inside `onCommands` or `onFound` during epoch reset aborts take()
+    //    before `fetchCommands()` / `syncFrameImages()` / `schedule()`!
+    const cmdDispSrc = new FakeSource()
+    let cmdDispView!: ReturnType<typeof mountedView>['view']
+    let disposeOnNextCmds = false
+    const cmdDispMount = mountedView(
+      {
+        onCommands: () => {
+          if (disposeOnNextCmds) {
+            disposeOnNextCmds = false
+            cmdDispView.dispose()
+          }
+        },
+      },
+      cmdDispSrc,
+    )
+    cmdDispView = cmdDispMount.view
+    cmdDispSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'r1')] }))
+    cmdDispMount.painted()
+    cmdDispSrc.pushEvent({ kind: 'commandStarted', record: liveCmd })
+    const cmdDispAsked = cmdDispSrc.commandsAsked
+    const cmdDispImgs = cmdDispSrc.imagesAsked
+    disposeOnNextCmds = true
+    cmdDispSrc.send(frame({ seq: 2, epoch: 2, imagesGen: 2, rows: [row(0, 'r2')] }))
+    expect(disposeOnNextCmds).toBe(false)
+    expect(cmdDispSrc.commandsAsked).toBe(cmdDispAsked)
+    expect(cmdDispSrc.imagesAsked).toBe(cmdDispImgs)
+    expect(framesWaiting()).toBe(0)
 
-    // Subsequent unmount must NOT invoke a stale cancel handle for the already-fired synchronous after(0) timer
-    const cancelCountBefore = cancels
-    view.view.unmount()
-    expect(cancels, 'only the active blink timer should be cancelled, not an already-fired synchronous timer').toBe(cancelCountBefore + 1)
+    const foundDispSrc = new FakeSource()
+    let foundDispView!: ReturnType<typeof mountedView>['view']
+    let unmountOnNextFound = false
+    const foundDispMount = mountedView(
+      {
+        onFound: () => {
+          if (unmountOnNextFound) {
+            unmountOnNextFound = false
+            foundDispView.unmount()
+          }
+        },
+      },
+      foundDispSrc,
+    )
+    foundDispView = foundDispMount.view
+    foundDispSrc.searchResult = {
+      epoch: 1,
+      matches: [{ start: { line: 0, col: 0 }, end: { line: 0, col: 5 } }],
+      truncated: false,
+    }
+    foundDispSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'needle')] }))
+    foundDispMount.painted()
+    await foundDispView.find('needle')
+    foundDispMount.painted()
+    const foundAsked = foundDispSrc.commandsAsked
+    unmountOnNextFound = true
+    foundDispSrc.send(frame({ seq: 2, epoch: 2, rows: [row(0, 'reset')] }))
+    expect(unmountOnNextFound).toBe(false)
+    expect(foundDispSrc.commandsAsked).toBe(foundAsked)
+    expect(framesWaiting()).toBe(0)
+    // Verify frame 2 was acknowledged during pause() inside onFound (zero FrameAck credit leak!)
+    expect(foundDispSrc.acknowledged).toContain(2)
+    // Remounting paints coherent epoch-2 state (not stale epoch-1 frame or epoch-1 search highlights!):
+    // the remount resyncs the watch, and in epoch 2 'needle' matches nothing.
+    foundDispSrc.searchResult = { epoch: 2, matches: [], truncated: false }
+    foundDispView.mount(foundDispMount.host)
+    const remountedFound = foundDispMount.painted()
+    expect(remountedFound.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('reset')
+    expect(foundDispView.found.total).toBe(0)
+    foundDispView.dispose()
+
+    // 6. Unmounting inside onSelectionChange during epoch reset acks frame.seq AND clears epoch-1 commands & search
+    const selUnmountSrc = new FakeSource()
+    let selUnmountView!: ReturnType<typeof mountedView>['view']
+    let unmountOnSelClear = false
+    const selUnmountMount = mountedView(
+      {
+        onSelectionChange: (selected) => {
+          if (!selected && unmountOnSelClear) {
+            unmountOnSelClear = false
+            selUnmountView.unmount()
+          }
+        },
+      },
+      selUnmountSrc,
+    )
+    selUnmountView = selUnmountMount.view
+    selUnmountSrc.searchResult = {
+      epoch: 1,
+      matches: [{ start: { line: 0, col: 0 }, end: { line: 0, col: 4 } }],
+      truncated: false,
+    }
+    selUnmountSrc.send(frame({ seq: 1, epoch: 1, size: { cols: 20, rows: 4 }, rows: [row(0, 'epoch1')] }))
+    selUnmountMount.painted()
+    selUnmountSrc.pushEvent({ kind: 'commandStarted', record: liveCmd })
+    await selUnmountView.find('epoch')
+    selUnmountMount.painted()
+    selUnmountMount.point('pointerdown', 0, 0, { button: 0, pointerId: 1, at: 10 })
+    selUnmountMount.point('pointermove', 3, 0, { button: 0, pointerId: 1, at: 20 })
+    selUnmountMount.point('pointerup', 3, 0, { button: 0, pointerId: 1, at: 30 })
+    expect(selUnmountView.selection.span).not.toBeNull()
+    unmountOnSelClear = true
+    const imagesBefore = selUnmountSrc.imagesAsked
+    selUnmountSrc.send(frame({ seq: 2, epoch: 2, imagesGen: 2, size: { cols: 30, rows: 6 }, rows: [row(0, 'epoch2')] }))
+    expect(unmountOnSelClear).toBe(false)
+    expect(selUnmountSrc.acknowledged).toContain(2)
+    expect(selUnmountView.commands).toEqual([])
+    expect(selUnmountView.found.total).toBe(0)
+    // Painter was resized to 30x6 before the early return, while image RPC stayed suppressed until remount.
+    expect(selUnmountMount.painter.resizes.at(-1)).toEqual({ columns: 30, rows: 6 })
+    expect(selUnmountSrc.imagesAsked).toBe(imagesBefore)
+    selUnmountView.mount(selUnmountMount.host)
+    // Remounting re-syncs the skipped epoch-2 imagesGen placements and paints coherent epoch-2 state.
+    expect(selUnmountSrc.imagesAsked).toBe(imagesBefore + 1)
+    const remountedSel = selUnmountMount.painted()
+    expect(remountedSel.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('epoch2')
+    selUnmountView.dispose()
   })
 
-  it('uses the default setTimeout/clearTimeout clock when options.clock is omitted', () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-    try {
-      const view = mountedView()
-      view.view.setFocused(true)
-      view.source.send(frame({ sequence: 1, cursor: { column: 0, row: 0, shape: 'block', blinking: true, hidden: false } }))
-      expect(view.painted().cursor).toBeDefined()
-      vi.advanceTimersByTime(BLINK_MS)
-      expect(view.painted().cursor).toBeUndefined()
-      view.view.dispose()
-      expect(vi.getTimerCount()).toBe(0)
-    } finally {
-      vi.useRealTimers()
+  it('guards H2 reparenting during replay, H3 unmount in mount/onFit, M1 multi-frame replay unmount, and L1 following resync', async () => {
+    // Shared mini replay source mirroring BrokerSessionSource's multi-sink Set + onSubscribed + re-buffer semantics
+    class ReplaySource extends FakeSource {
+      readonly activeSinks = new Set<NonNullable<FakeSource['sink']>>()
+      buffered: Array<ReturnType<typeof frame>> = []
+      pendingEnded: Parameters<NonNullable<NonNullable<FakeSource['sink']>['onEvent']>>[0] | null = null
+      override subscribe(
+        sink: NonNullable<FakeSource['sink']>,
+        options?: { readonly manualAck?: boolean; readonly onSubscribed?: (unsubscribe: () => void) => void },
+      ): () => void {
+        this.activeSinks.add(sink)
+        this.sink = sink
+        this.subscribed += 1
+        const unsub = () => {
+          this.activeSinks.delete(sink)
+          if (this.sink === sink) this.sink = null
+        }
+        options?.onSubscribed?.(unsub)
+        while (this.activeSinks.has(sink) && this.buffered.length > 0) {
+          sink.onFrame(this.buffered.shift()!)
+        }
+        if (this.pendingEnded !== null && this.activeSinks.has(sink)) {
+          sink.onEvent?.(this.pendingEnded)
+        }
+        return unsub
+      }
+      override send(f: ReturnType<typeof frame>): void {
+        this.epoch = f.epoch
+        for (const s of [...this.activeSinks]) {
+          if (this.activeSinks.has(s)) s.onFrame(f)
+        }
+      }
     }
+
+    // 1. H2: Re-entrant unmount() + mount(host2) inside synchronous subscribe() replay must NOT leak a duplicate sink
+    const reparentSrc = new ReplaySource()
+    let reparentView!: ReturnType<typeof mountedView>['view']
+    const host2 = document.createElement('div')
+    document.body.appendChild(host2)
+    let reparentOnce = false
+    const reparentMount = mountedView(
+      {
+        onCommands: () => {
+          if (reparentOnce) {
+            reparentOnce = false
+            reparentView.unmount()
+            reparentView.mount(host2)
+          }
+        },
+      },
+      reparentSrc,
+    )
+    reparentView = reparentMount.view
+    reparentSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'reparent-1')] }))
+    reparentMount.painted()
+    reparentView.unmount()
+    reparentSrc.buffered.push(
+      frame({ seq: 2, epoch: 2, imagesGen: 2, rows: [row(0, 'reparent-2')] }),
+      frame({ seq: 3, epoch: 2, imagesGen: 3, rows: [row(0, 'reparent-3')] }),
+    )
+    const cmdsBeforeReparent = reparentSrc.commandsAsked
+    const imgsBeforeReparent = reparentSrc.imagesAsked
+    reparentOnce = true
+    reparentView.mount(reparentMount.host)
+    expect(reparentOnce).toBe(false)
+    expect(reparentSrc.activeSinks.size).toBe(1)
+    // Outer take(f2) must abort via listenGen without duplicating fetchCommands() or clobbering f3's imagesGen=3!
+    expect(reparentSrc.commandsAsked).toBe(cmdsBeforeReparent + 1)
+    expect(reparentSrc.imagesAsked).toBe(imgsBeforeReparent + 1)
+    const afterReparentScene = reparentMount.painted()
+    expect(afterReparentScene.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('reparent-3')
+    const paintsBeforeLive = reparentMount.painter.scenes.length
+    reparentSrc.send(frame({ seq: 4, epoch: 2, imagesGen: 3, rows: [row(0, 'live-after-reparent')] }))
+    const liveScene = reparentMount.painted()
+    expect(reparentMount.painter.scenes.length).toBe(paintsBeforeLive + 1)
+    expect(liveScene.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('live-after-reparent')
+    reparentView.dispose()
+    expect(reparentSrc.activeSinks.size).toBe(0)
+
+    // 2. H3: onFit calling view.unmount() inside mount() must NOT proceed into resume()
+    const fitUnmountSrc = new ReplaySource()
+    let fitUnmountView!: ReturnType<typeof mountedView>['view']
+    let unmountInFit = false
+    const fitUnmountMount = mountedView(
+      {
+        onFit: () => {
+          if (unmountInFit) {
+            unmountInFit = false
+            fitUnmountView.unmount()
+          }
+        },
+      },
+      fitUnmountSrc,
+    )
+    fitUnmountView = fitUnmountMount.view
+    fitUnmountView.unmount()
+    expect(fitUnmountSrc.activeSinks.size).toBe(0)
+    Object.defineProperty(fitUnmountMount.host, 'clientWidth', { value: 240, configurable: true })
+    Object.defineProperty(fitUnmountMount.host, 'clientHeight', { value: 120, configurable: true })
+    const cmdsBeforeFit = fitUnmountSrc.commandsAsked
+    unmountInFit = true
+    fitUnmountView.mount(fitUnmountMount.host)
+    expect(unmountInFit).toBe(false)
+    expect(fitUnmountSrc.activeSinks.size).toBe(0)
+    expect(fitUnmountSrc.commandsAsked).toBe(cmdsBeforeFit)
+    expect(framesWaiting()).toBe(0)
+    fitUnmountView.dispose()
+
+    // 3. M1: Re-entrant unmount() on f1 during multi-frame [f1, f2] + endedEvent replay re-buffers f2,
+    //    suppresses onEnded/onEvent/onCommands while unmounted, and delivers f2 + endedEvent cleanly on remount
+    const multiSrc = new ReplaySource()
+    let resolvePendingCmds!: (list: CommandRecord[]) => void
+    const liveCmd: CommandRecord = {
+      id: 99,
+      command: 'late-cmd',
+      cwd: null,
+      startedMs: 1,
+      finishedMs: null,
+      outcome: { kind: 'running' },
+      promptLine: 0,
+      outputLine: null,
+      endLine: null,
+    }
+    const endedSeen: string[] = []
+    const eventsSeen: string[] = []
+    let commandsCallbacks = 0
+    let multiView!: ReturnType<typeof mountedView>['view']
+    let unmountOnEpoch2 = false
+    const multiMount = mountedView(
+      {
+        onCommands: () => {
+          commandsCallbacks += 1
+          if (unmountOnEpoch2) {
+            unmountOnEpoch2 = false
+            multiView.unmount()
+          }
+        },
+        onEnded: (r) => endedSeen.push(r ?? ''),
+        onEvent: (ev) => eventsSeen.push(ev.kind),
+      },
+      multiSrc,
+    )
+    multiView = multiMount.view
+    multiSrc.commands = () =>
+      new Promise<CommandRecord[]>((resolve) => {
+        resolvePendingCmds = resolve
+      })
+    multiSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'ep1')] }))
+    multiMount.painted()
+    // Kick off an in-flight commands() RPC, then unmount before it resolves
+    multiView.unmount()
+    const callbacksBeforeResolve = commandsCallbacks
+    resolvePendingCmds([liveCmd])
+    await settled()
+    expect(commandsCallbacks).toBe(callbacksBeforeResolve)
+
+    // Queue [f2 (epoch 2), f3 (epoch 2)] + exited; unmount during f2 replay
+    multiSrc.buffered.push(
+      frame({ seq: 2, epoch: 2, rows: [row(0, 'ep2-first')] }),
+      frame({ seq: 3, epoch: 2, rows: [row(0, 'ep2-second')] }),
+    )
+    multiSrc.pendingEnded = { kind: 'exited', exitCode: 7, signal: null }
+    unmountOnEpoch2 = true
+    multiView.mount(multiMount.host)
+    expect(unmountOnEpoch2).toBe(false)
+    expect(multiSrc.acknowledged).toContain(2)
+    expect(multiSrc.buffered.map((f) => f.seq)).toEqual([3])
+    expect(endedSeen).toEqual([])
+    expect(eventsSeen).toEqual([])
+
+    // Remount delivers re-buffered f3 and pending exited event cleanly
+    multiView.mount(multiMount.host)
+    const afterRemount = multiMount.painted()
+    expect(afterRemount.rows[0]?.glyphs.map((g) => g.text).join('')).toBe('ep2-second')
+    expect(endedSeen).toEqual(['exited (7)'])
+    expect(eventsSeen).toEqual(['exited'])
+    multiView.dispose()
+
+    // 4. L1: Scrolled-back view unmounted inside epoch-reset callback resyncs `onFollowingChange(true)` on remount
+    const followSrc = new FakeSource()
+    const followingUpdates: boolean[] = []
+    let followView!: ReturnType<typeof mountedView>['view']
+    let unmountOnFollowSel = false
+    const followMount = mountedView(
+      {
+        onFollowingChange: (f) => followingUpdates.push(f),
+        onSelectionChange: (sel) => {
+          if (!sel && unmountOnFollowSel) {
+            unmountOnFollowSel = false
+            followView.unmount()
+          }
+        },
+      },
+      followSrc,
+    )
+    followView = followMount.view
+    followSrc.send(
+      frame({
+        seq: 1,
+        epoch: 1,
+        size: { cols: 20, rows: 4 },
+        firstActiveLine: 20,
+        scrollbackLines: 20,
+        rows: [row(20, 'active')],
+      }),
+    )
+    followMount.painted()
+    followView.scrollTo(5)
+    expect(followingUpdates).toEqual([false])
+    followMount.point('pointerdown', 0, 0, { button: 0, pointerId: 1, at: 10 })
+    followMount.point('pointermove', 3, 0, { button: 0, pointerId: 1, at: 20 })
+    followMount.point('pointerup', 3, 0, { button: 0, pointerId: 1, at: 30 })
+    unmountOnFollowSel = true
+    followSrc.send(
+      frame({
+        seq: 2,
+        epoch: 2,
+        size: { cols: 20, rows: 4 },
+        firstActiveLine: 0,
+        scrollbackLines: 0,
+        rows: [row(0, 'reset-following')],
+      }),
+    )
+    expect(unmountOnFollowSel).toBe(false)
+    followView.mount(followMount.host)
+    expect(followingUpdates).toEqual([false, true])
+    followView.dispose()
+  })
+
+  it('guards M1 phase-separated epoch callbacks, handleEvent listenGen, mount re-entrancy, and L14 disposed onPasteError', async () => {
+    // 1. M1a: Remounting inside onSelectionChange during epoch reset aborts stale onCommands/onFound/fetchCommands
+    const src1 = new FakeSource()
+    const log: string[] = []
+    let view1!: ReturnType<typeof mountedView>['view']
+    let remountOnSel = false
+    const m1 = mountedView(
+      {
+        onSelectionChange: (sel) => {
+          log.push(`sel:${sel}`)
+          if (!sel && remountOnSel) {
+            remountOnSel = false
+            view1.unmount()
+            view1.mount(m1.host)
+          }
+        },
+        onCommands: (cmds) => log.push(`cmds:${cmds.length}`),
+        onFound: (f) => log.push(`found:${f.total}`),
+      },
+      src1,
+    )
+    view1 = m1.view
+    src1.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'hello match')] }))
+    m1.painted()
+    src1.setSearch = async () => ({
+      epoch: 1,
+      matches: [{ start: { line: 0, col: 6 }, end: { line: 0, col: 10 } }],
+      truncated: false,
+    })
+    await view1.find('match')
+    m1.point('pointerdown', 0, 0, { button: 0, pointerId: 1, at: 10 })
+    m1.point('pointermove', 3, 0, { button: 0, pointerId: 1, at: 20 })
+    m1.point('pointerup', 3, 0, { button: 0, pointerId: 1, at: 30 })
+    log.length = 0
+    const cmdsBefore = src1.commandsAsked
+    remountOnSel = true
+    src1.send(frame({ seq: 2, epoch: 2, rows: [row(0, 'new epoch')] }))
+    // onSelectionChange(false) remounted (listenGen advanced): outer take() MUST abort before stale onCommands/onFound!
+    expect(log).toEqual(['sel:false'])
+    // Only the new mount's resume() called fetchCommands() (not outer take() too)
+    expect(src1.commandsAsked).toBe(cmdsBefore + 1)
+    expect(view1.commands).toEqual([])
+    expect(view1.found.total).toBe(0)
+    view1.dispose()
+
+    // 2. M1b: handleEvent() captures listenGen so remount inside onCommands/onEnded suppresses stale onEvent
+    const src2 = new FakeSource()
+    const events2: string[] = []
+    let view2!: ReturnType<typeof mountedView>['view']
+    let remountOnCmd = false
+    const m2 = mountedView(
+      {
+        onCommands: () => {
+          if (remountOnCmd) {
+            remountOnCmd = false
+            view2.unmount()
+            view2.mount(m2.host)
+          }
+        },
+        onEvent: (ev) => events2.push(ev.kind),
+      },
+      src2,
+    )
+    view2 = m2.view
+    src2.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'cmd')] }))
+    m2.painted()
+    remountOnCmd = true
+    src2.pushEvent({
+      kind: 'commandStarted',
+      record: {
+        id: 1,
+        command: 'ls',
+        cwd: null,
+        startedMs: 1,
+        finishedMs: null,
+        outcome: { kind: 'running' },
+        promptLine: 0,
+        outputLine: 1,
+        endLine: null,
+      },
+    })
+    expect(events2).toEqual([])
+    view2.dispose()
+
+    // 3. M1c: mount(hostB) checks disposed/mounted right after unmount() before attaching to hostB
+    const src3 = new FakeSource()
+    const hostB = document.createElement('div')
+    document.body.appendChild(hostB)
+    const m3 = mountedView({}, src3)
+    const origAck = src3.ackFrame.bind(src3)
+    src3.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'unacked')] }))
+    src3.ackFrame = (seq) => {
+      origAck(seq)
+      // Re-entrantly dispose during unmount()'s pause() -> ackFrame()
+      m3.view.dispose()
+    }
+    m3.view.mount(hostB)
+    expect(hostB.childElementCount).toBe(0)
+    expect(m3.view.element.parentElement).toBeNull()
+    hostB.remove()
+
+    // 4. L14: onPasteError is suppressed if view is disposed before paste() rejects
+    const src4 = new FakeSource()
+    let rejectPaste!: (err: unknown) => void
+    src4.paste = () =>
+      new Promise((_, reject) => {
+        rejectPaste = reject
+      })
+    const pasteErrors: unknown[] = []
+    const m4 = mountedView({ onPasteError: (err) => pasteErrors.push(err) }, src4)
+    src4.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'paste')] }))
+    m4.painted()
+    const textarea = m4.view.element.querySelector('textarea')!
+    const ev = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent
+    Object.defineProperty(ev, 'clipboardData', { value: { getData: () => 'payload' } })
+    textarea.dispatchEvent(ev)
+    m4.view.dispose()
+    rejectPaste(new Error('late paste failure'))
+    await settled()
+    expect(pasteErrors).toEqual([])
+  })
+
+  it('completes full dispose() cleanup even if TerminalSource throws during teardown and aligns MATCH_HIGHLIGHTS with MAX_SEARCH_MATCHES (M2, M3)', async () => {
+    const { MATCH_HIGHLIGHTS } = await import('../src/index.ts')
+    const { MAX_SEARCH_MATCHES } = await import('../src/wire/constants.ts')
+    expect(MATCH_HIGHLIGHTS).toBe(MAX_SEARCH_MATCHES)
+
+    // M2: Throwing sendFocus / ackFrame on a custom TerminalSource must never abort dispose()
+    const throwingSrc = new FakeSource()
+    let painterDisposed = false
+    const mounted = mountedView({}, throwingSrc)
+    const origDispose = mounted.painter.dispose.bind(mounted.painter)
+    mounted.painter.dispose = () => {
+      painterDisposed = true
+      origDispose()
+    }
+    throwingSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'live')] }))
+    mounted.view.setFocused(true)
+    throwingSrc.sendFocus = () => {
+      throw new Error('custom sendFocus failure')
+    }
+    throwingSrc.ackFrame = () => {
+      throw new Error('custom ackFrame failure')
+    }
+    expect(() => mounted.view.dispose()).toThrow(/custom (sendFocus|ackFrame) failure/)
+    expect(mounted.view.element.parentElement).toBeNull()
+    expect(painterDisposed).toBe(true)
+
+    // M3: View retains up to MAX_SEARCH_MATCHES (2000) without silently losing matches 1..1500
+    // when newer lines 1500..1999 are later cleared via SearchDelta.
+    const searchSrc = new FakeSource()
+    const foundUpdates: Array<{ current: number; total: number; more: boolean }> = []
+    const sm = mountedView({ onFound: (f) => foundUpdates.push(f) }, searchSrc)
+    searchSrc.send(frame({ seq: 1, epoch: 1, rows: [row(0, 'needle')] }))
+    sm.painted()
+    const initialMatches = Array.from({ length: 1500 }, (_, line) => ({
+      start: { line, col: 0 },
+      end: { line, col: 5 },
+    }))
+    searchSrc.setSearch = async () => ({ epoch: 1, matches: initialMatches, truncated: false })
+    await sm.view.find('needle')
+    expect(sm.view.found.total).toBe(1500)
+    expect(sm.view.found.more).toBe(false)
+
+    // Add 500 newer matches (total = 2000 == MATCH_HIGHLIGHTS), then clear lines 1500..2000
+    const newerMatches = Array.from({ length: 500 }, (_, i) => ({
+      start: { line: 1500 + i, col: 0 },
+      end: { line: 1500 + i, col: 5 },
+    }))
+    searchSrc.pushSearchDelta({ epoch: 1, fromLine: 1500, toLine: 2000, added: newerMatches, truncated: false })
+    expect(sm.view.found.total).toBe(2000)
+    expect(sm.view.found.more).toBe(false)
+
+    searchSrc.pushSearchDelta({ epoch: 1, fromLine: 1500, toLine: 2000, added: [], truncated: false })
+    expect(sm.view.found.total).toBe(1500)
+    expect(sm.view.found.more).toBe(false)
+    sm.view.dispose()
   })
 })

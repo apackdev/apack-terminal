@@ -56,14 +56,39 @@ function brokerBinaryPath() {
 /**
  * The broker binary, or `undefined` when it is not installed: this platform has no package (none is built for it,
  * or the install skipped optional dependencies), or not every file its package lists is there. All of them,
- * since a Windows binary without its ConPTY beside it runs on the system's.
+ * since the Windows broker requires its bundled ConPTY (`conpty.dll` and `OpenConsole.exe`) beside the
+ * executable and refuses to start without it.
  */
+function isSafePackageFile(directory, file) {
+  if (
+    typeof file !== 'string' ||
+    file.length === 0 ||
+    file.includes('\0') ||
+    file.includes('\\') ||
+    path.isAbsolute(file) ||
+    file.split('/').some((seg) => seg === '..')
+  ) {
+    return false;
+  }
+  try {
+    const realRoot = fs.realpathSync(directory);
+    const full = path.resolve(realRoot, file);
+    if (!fs.lstatSync(full).isFile()) return false;
+    const realFull = fs.realpathSync(full);
+    const rel = path.relative(realRoot, realFull);
+    return rel.length > 0 && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
+
 function brokerBinary() {
   const found = installed();
   if (found === undefined) return undefined;
-  const files = Array.isArray(found.manifest.files) ? found.manifest.files : [BINARY_NAME];
+  const fallback = process.platform === 'win32' ? [BINARY_NAME, 'conpty.dll', 'OpenConsole.exe'] : [BINARY_NAME];
+  const files = Array.isArray(found.manifest.files) ? found.manifest.files : fallback;
   if (!files.includes(BINARY_NAME)) return undefined;
-  return files.every((file) => fs.existsSync(path.join(found.directory, file)))
+  return files.every((file) => isSafePackageFile(found.directory, file))
     ? path.join(found.directory, BINARY_NAME)
     : undefined;
 }

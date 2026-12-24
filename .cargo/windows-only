@@ -1,10 +1,13 @@
-# The files whose mutants only Windows can answer, one a line: what a mutation of them could change is
-# compiled on Windows alone, so elsewhere a mutant of one changes nothing and the suite passes over it.
+# The files whose mutants only Windows can answer, one per line: compiled on Windows alone, so
+# elsewhere a mutant of one changes nothing and would be reported missed.
 #
-# Read by `cargo xtask pre-push` and by `.github/workflows/mutants.yml`, which leave these out of a run on
-# any other platform and mutate them on Windows; `cargo xtask check-exclusions` refuses a line naming a
-# file that is not there. A file holding Windows arms beside other code is not one of these: its Windows
-# arms are answered by a dispatch (`gh workflow run mutants.yml -f files=<file>`).
-src/listening/pipe.rs
-src/tree.rs
-src/vt/image_sources/windows.rs
+# Read by `cargo xtask pre-push` and by `.github/workflows/mutants.yml`, which leave these out of a
+# Linux run and mutate them on `windows-latest`; `cargo xtask check-exclusions` verifies every path exists.
+crates/apack-os/src/conpty_windows.rs
+crates/apack-os/src/image_sources/windows.rs
+crates/apack-os/src/pty_windows.rs
+crates/apack-os/src/security_windows.rs
+crates/apack-os/src/transport_windows.rs
+crates/apack-os/src/tree_windows.rs
+crates/apack-broker/src/shard_windows.rs
+crates/apack-broker/src/transport_windows.rs

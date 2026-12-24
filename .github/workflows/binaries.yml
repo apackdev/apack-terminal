@@ -3,7 +3,7 @@ name: binaries
 # **The broker as the app consumes it: built once per commit, published, and pinned by hash.** The app runs the
 # release build of a commit it pins, on each platform it ships for, and downloads it rather than building it —
 # so what a developer's app runs and what CI tested are the same bytes, and nobody working on the app needs a
-# Rust toolchain. Each `master` commit gets a release, `bin-<commit>`, holding every platform's files and a
+# Rust toolchain. Each `master` commit CI passed gets a release, `bin-<commit>`, holding every platform's files and a
 # `SHA256SUMS`; the app's `npm run pin:apack-terminal -- <commit>` copies those sums into its pin, and its
 # install verifies every file against them.
 #
@@ -24,9 +24,17 @@ name: binaries
 # fails when the binary needs a newer glibc, and the app's own Linux release holds its binaries to a floor of its own
 # (its build-linux.yml).
 #
-# A dispatch builds a commit that has none, such as one from before this workflow.
+# **A release is only ever of a commit CI passed.** This runs when CI (`ci.yml`) completes for a push to `master`,
+# rather than on the push itself: a commit pushed straight to `master` with red CI would otherwise get a release
+# the app could pin. `workflow_run` carries that run's conclusion and commit, so nothing here waits on or polls
+# CI; `ci-passed` reads both again, and refuses a commit `master` does not hold.
+#
+# A dispatch builds a commit that has none, such as one from before this workflow. It is held to the same gate:
+# the commit must be on `master` and CI's latest completed run of it must have passed.
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [master]
   workflow_dispatch:
     inputs:
@@ -38,16 +46,63 @@ permissions:
   contents: read
 
 concurrency:
-  group: binaries-${{ inputs.commit || github.sha }}
+  group: binaries-${{ inputs.commit || github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
 env:
-  COMMIT: ${{ inputs.commit || github.sha }}
+  COMMIT: ${{ inputs.commit || github.event.workflow_run.head_sha }}
   CARGO_TERM_COLOR: always
 
 jobs:
+  # **The gate every other job waits on.** A completed CI run that did not pass, or that was not this
+  # repository's own push to `master` (a fork's pull request from a branch named `master` completes CI too),
+  # skips the workflow. Then, for either event: the commit is a full SHA, `origin/master` holds it, and the
+  # latest completed CI run of it on a push passed.
+  ci-passed:
+    if: >-
+      github.event_name == 'workflow_dispatch' || (
+        github.event.workflow_run.conclusion == 'success'
+        && github.event.workflow_run.event == 'push'
+        && github.event.workflow_run.head_branch == 'master'
+        && github.event.workflow_run.head_repository.full_name == github.repository
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Validate commit SHA
+        run: |
+          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit must be a full 40-character lowercase hex SHA, got: $COMMIT"
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: The commit is on master
+        run: |
+          git fetch --no-tags origin master
+          if ! git merge-base --is-ancestor "$COMMIT" origin/master; then
+            echo "::error::$COMMIT is not on master; only a master commit is released"
+            exit 1
+          fi
+      - name: CI passed for the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          conclusion="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$COMMIT&event=push&per_page=100" \
+            --jq '[.workflow_runs[] | select(.status == "completed")] | sort_by(.run_started_at) | last | .conclusion // "none"')"
+          echo "CI's latest completed run of $COMMIT: $conclusion"
+          if [ "$conclusion" != success ]; then
+            echo "::error::CI did not pass for $COMMIT ($conclusion); it gets no release"
+            exit 1
+          fi
+
   build:
     name: build (${{ matrix.platform }})
+    needs: ci-passed
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -65,22 +120,24 @@ jobs:
             echo "::error::commit must be a full 40-character lowercase hex SHA, got: $COMMIT"
             exit 1
           fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.COMMIT }}
       - run: rustup show active-toolchain
       # Windows and Linux build the terminal core from source with the Zig its commit wants, for speed: nobody
       # publishes one for Windows, and the one published for Linux needs glibc 2.36. macOS links the prebuilt library
       - if: runner.os != 'macOS'
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.0
       - if: runner.os != 'macOS'
         shell: bash
         run: echo "GHOSTTY_VT_RS_SYS_OPTIMIZE=fast" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
+      # A completed CI run of `master` is the only event that saves a cache, in `master`'s scope (`workflow_run`
+      # runs there); a dispatch of an older commit restores one and saves nothing
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+          save-if: ${{ github.event_name == 'workflow_run' }}
       - if: runner.os != 'Linux'
         run: cargo build --release --locked --bin apack-terminal
       # In manylinux_2_28 (AlmaLinux 8, glibc 2.28): every object compiled and linked there is built against glibc
@@ -90,9 +147,16 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           zig=$(dirname "$(readlink -f "$(command -v zig)")")
-          docker run --rm -v "$PWD:/w" -w /w -v "$zig:/opt/zig:ro" -e CARGO_TERM_COLOR -e GHOSTTY_VT_RS_SYS_OPTIMIZE \
-            quay.io/pypa/manylinux_2_28_x86_64 bash -euc '
-            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          # Always restore ownership of workspace & `.zig-cache` even if the container fails midway,
+          # so `mlugg/setup-zig` post-job cleanup never hits EACCES on root-owned files.
+          trap 'sudo chown -R "$(id -u):$(id -g)" .' EXIT
+          # The image by digest and rustup by version and checksum, so the build environment changes only in a commit
+          docker run --rm -v "$PWD:/w" -w /w -v "$zig:/opt/zig:ro" -e CARGO_TERM_COLOR -e GHOSTTY_VT_RS_SYS_OPTIMIZE -e ZIG_GLOBAL_CACHE_DIR=/w/.zig-cache \
+            quay.io/pypa/manylinux_2_28_x86_64:2026.11.27-1@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f bash -euc '
+            curl --proto "=https" --tlsv1.2 -sSfo /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
+            echo "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  /tmp/rustup-init" | sha256sum -c -
+            chmod +x /tmp/rustup-init
+            /tmp/rustup-init -y --profile minimal --default-toolchain none
             export PATH="$HOME/.cargo/bin:/opt/zig:$PATH"
             git config --global --add safe.directory /w
             rustup toolchain install
@@ -102,7 +166,6 @@ jobs:
             cargo build --release --locked --bin apack-terminal
             target/release/apack-terminal 2>&1 | grep usage
           '
-          sudo chown -R "$(id -u):$(id -g)" .
       # The newest glibc symbol version the Linux binary needs, held to the floor stated above. A symbol left with no
       # version at all is one the C library it was linked against doesn't have, which a binary built against newer
       # headers than its library leaves (`__isoc23_strtol`)
@@ -126,13 +189,13 @@ jobs:
       # What isn't a crate it lists nowhere: libghostty-vt's C and Zig libraries, which a crate links as one static library, and on
       # Windows the ConPTY files shipped beside the binary (`conpty.dll`, `OpenConsole.exe`). THIRD-PARTY-NOTICES
       # credits them (`licenses/README.md`)
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-cyclonedx@0.5.10
       - name: SBOM
         shell: bash
         run: cargo cyclonedx --format json --spec-version 1.5 --describe binaries --no-build-deps --target ${{ matrix.target }}
-      # The binary and what `build.rs` placed beside it (the ConPTY on Windows), renamed for a release that has no
+      # The binary and what `crates/apack-os/build.rs` placed beside it (the ConPTY on Windows), renamed for a release that has no
       # folders
       - name: Collect this platform's files
         shell: bash
@@ -160,7 +223,7 @@ jobs:
           cp apack-terminal_bin.cdx.json "out/${{ matrix.platform }}__apack-terminal.cdx.json"
           ls -l out
           test -f "out/${{ matrix.platform }}__${{ matrix.binary }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: binaries-${{ matrix.platform }}
           path: out/*
@@ -179,13 +242,13 @@ jobs:
       packed: ${{ steps.pack.outputs.packed }}
       version: ${{ steps.pack.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.COMMIT }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: binaries-*
           merge-multiple: true
@@ -197,15 +260,14 @@ jobs:
             echo "packed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          node node/release/pack.mjs --commit "$COMMIT" --files assets --out packages --repo "$GITHUB_REPOSITORY"
           npm --prefix view ci --no-audit --no-fund
           npm --prefix view run build
-          (cd view && npm pack --pack-destination ../packages)
+          node node/release/pack.mjs --commit "$COMMIT" --files assets --view view --out packages --repo "$GITHUB_REPOSITORY"
           ls -l packages
           echo "packed=true" >> "$GITHUB_OUTPUT"
           echo "version=$(node -p 'require("./node/package.json").version')" >> "$GITHUB_OUTPUT"
       - if: steps.pack.outputs.packed == 'true'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: packages
           path: packages/*.tgz
@@ -229,13 +291,13 @@ jobs:
           - { platform: win32-x64, runner: windows-latest }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.COMMIT }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: packages
           path: packages
@@ -245,16 +307,16 @@ jobs:
         run: |
           mkdir smoke-project && cd smoke-project
           echo '{ "name": "smoke", "private": true }' > package.json
-          npm install --no-audit --no-fund "../packages/apackdev-terminal-${{ matrix.platform }}-$VERSION.tgz" "../packages/apackdev-terminal-$VERSION.tgz"
-          node ../node/release/smoke.mjs .
+          npm install --no-audit --no-fund "../packages/apackdev-terminal-${{ matrix.platform }}-$VERSION.tgz" "../packages/apackdev-terminal-$VERSION.tgz" "../packages/apackdev-terminal-view-$VERSION.tgz"
+          node ../node/release/smoke.mjs . --require-view
 
-  # From `master` or a dispatch alone: a release is what an app pins, and no other branch's build is one
+  # Of a `master` commit CI passed alone (`ci-passed`): a release is what an app pins
   publish:
-    needs: [build, package, smoke]
+    needs: [ci-passed, build, package, smoke]
     if: >-
-      !cancelled() && needs.build.result == 'success' && needs.package.result == 'success'
+      !cancelled() && needs.ci-passed.result == 'success'
+      && needs.build.result == 'success' && needs.package.result == 'success'
       && (needs.smoke.result == 'success' || needs.smoke.result == 'skipped')
-      && (github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch')
     permissions:
       contents: write
     runs-on: ubuntu-24.04
@@ -262,19 +324,24 @@ jobs:
     outputs:
       created: ${{ steps.publish.outputs.created }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: binaries-*
           merge-multiple: true
           path: out
       - if: needs.package.outputs.packed == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: packages
           path: out
       - name: Sums
         working-directory: out
-        run: sha256sum -- * | tee SHA256SUMS
+        run: |
+          export LC_ALL=C
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
       # **A release per commit, written once.** One that is published keeps its files: the pin of every app that
       # copied its sums is to those bytes, and replacing them would break each of those installs. A draft is what a run
       # stopped mid-upload leaves, which nobody can have pinned, so it is made again. Any other failure to read the
@@ -318,10 +385,10 @@ jobs:
           - { platform: win32-x64, runner: windows-latest }
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.COMMIT }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - shell: bash
@@ -330,8 +397,8 @@ jobs:
         run: |
           mkdir consume-project && cd consume-project
           echo '{ "name": "consume", "private": true }' > package.json
-          npm install --no-audit --no-fund "https://github.com/$GITHUB_REPOSITORY/releases/download/bin-$COMMIT/apackdev-terminal-$VERSION.tgz"
-          node ../node/release/smoke.mjs .
+          npm install --no-audit --no-fund "https://github.com/$GITHUB_REPOSITORY/releases/download/bin-$COMMIT/apackdev-terminal-$VERSION.tgz" "https://github.com/$GITHUB_REPOSITORY/releases/download/bin-$COMMIT/apackdev-terminal-view-$VERSION.tgz"
+          node ../node/release/smoke.mjs . --require-view
           rm -rf node_modules
           npm ci --no-audit --no-fund
-          node ../node/release/smoke.mjs .
+          node ../node/release/smoke.mjs . --require-view

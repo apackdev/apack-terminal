@@ -1,5 +1,6 @@
 // A view mounted on a page with a painter that records, cells ten pixels by twenty, for the suites that
 // drive it the way a person does.
+import { afterEach } from 'vitest'
 import type { Theme } from '../src/draw.ts'
 import type { Painter, Scene } from '../src/painter.ts'
 import { TerminalView, type ViewOptions } from '../src/view.ts'
@@ -16,15 +17,40 @@ export class RecordingPainter implements Painter {
   readonly canvas = document.createElement('canvas')
   readonly metrics = { cellWidth: 10, cellHeight: 20, baseline: 16 }
   readonly scenes: Scene[] = []
-  resize(): void {}
+  readonly releasedImages: string[] = []
+  readonly resizes: Array<{ columns: number; rows: number }> = []
+  gutter = 0
+  resize(columns: number, rows: number, _pixelRatio?: number, gutter = 0): void {
+    this.resizes.push({ columns, rows })
+    this.gutter = gutter
+  }
   setFont(): void {}
+  releaseImage(key: string): void { this.releasedImages.push(key) }
   paint(scene: Scene): void { this.scenes.push(scene) }
   dispose(): void {}
 }
 
+/**
+ * Every view `mountedView` made, disposed after each test. A view left mounted keeps its timers armed on the
+ * page's clock (the DOM mirror's is 200 ms on the system clock), and one firing after its file's page has
+ * gone throws where no test can catch it: vitest reports it as an unhandled error and fails the run.
+ */
+const mounted = new Set<TerminalView>()
+afterEach(() => {
+  for (const view of mounted) {
+    try {
+      view.dispose()
+    } catch {
+      // A test that made its source throw has already checked what it wanted; this only stops the timers
+    }
+  }
+  mounted.clear()
+})
+
 export function mountedView(options: Partial<ViewOptions> = {}, source = new FakeSource()) {
   const painter = new RecordingPainter()
   const view = new TerminalView(source, { font: { family: 'monospace', size: 14 }, theme, painter: () => painter, mac: true, ...options })
+  mounted.add(view)
   const host = document.createElement('div')
   document.body.appendChild(host)
   view.mount(host)
@@ -36,13 +62,13 @@ export function mountedView(options: Partial<ViewOptions> = {}, source = new Fak
    * second after the event before, which is too long after for any two to be one click.
    */
   let clock = 0
-  const point = (type: string, column: number, row: number, init: MouseEventInit & { at?: number } = {}) => {
-    const { at, ...rest } = init
+  const point = (type: string, column: number, row: number, init: MouseEventInit & { at?: number; pointerId?: number } = {}) => {
+    const { at, pointerId, ...rest } = init
     clock = at ?? clock + 1000
     // jsdom has no `PointerEvent`: a mouse event with what a pointer event adds that a view reads
     const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: column * 10 + 5, clientY: row * 20 + 10, ...rest, detail: 0 })
     Object.defineProperty(event, 'timeStamp', { value: clock })
-    Object.defineProperty(event, 'pointerId', { value: 1 })
+    Object.defineProperty(event, 'pointerId', { value: pointerId ?? 1 })
     view.element.dispatchEvent(event)
     return event
   }

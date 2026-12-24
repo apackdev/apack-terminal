@@ -69,3 +69,22 @@ fn nothing_is_removed_while_a_pass_is_running_here() {
     assert_eq!(clear_in(&root, &temp), Ok(1), "and it goes once the pass has ended");
     assert!(!running.exists());
 }
+
+#[test]
+fn nothing_is_removed_while_a_selection_pass_is_running_here() {
+    let work = tempfile::tempdir().expect("a directory");
+    let temp = work.path().join("temp");
+    let root = checkout(&work.path().join("checkouts"), "terminal-view", "apack-terminal");
+    let running = copy(&temp, "terminal-view", "eeeeee", "apack-terminal");
+    // `cargo xtask mutants-selection` writes to `target/mutants-selection/mutants.out/lock.json`.
+    std::fs::create_dir_all(root.join("target/mutants-selection/mutants.out")).expect("selection output dir");
+    let lock = std::fs::File::create(root.join("target/mutants-selection/mutants.out/lock.json")).expect("lock file");
+    lock.lock().expect("selection lock is taken");
+
+    assert_eq!(clear_in(&root, &temp), Ok(0));
+    assert!(running.exists(), "a running mutants-selection pass's copy was removed from under it");
+
+    drop(lock);
+    assert_eq!(clear_in(&root, &temp), Ok(1), "and it goes once the selection pass has ended");
+    assert!(!running.exists());
+}

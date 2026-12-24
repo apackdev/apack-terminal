@@ -10,72 +10,80 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 
-[dependencies.apack-terminal]
-path = ".."
+[dependencies.apack-proto]
+path = "../crates/apack-proto"
+
+[dependencies.apack-core]
+path = "../crates/apack-core"
+
+[dependencies.apack-os]
+path = "../crates/apack-os"
+
+[dependencies.apack-wal]
+path = "../crates/apack-wal"
+
+[dependencies.apack-sim]
+path = "../crates/apack-sim"
+
+[dependencies.apack-vt-ghostty]
+path = "../crates/apack-vt-ghostty"
 
 # Its own workspace, so cargo-fuzz's toolchain and flags stay here and the broker's build does not see them
 [workspace]
 members = ["."]
 
 [[bin]]
-name = "frames"
-path = "fuzz_targets/frames.rs"
+name = "v2_wire"
+path = "fuzz_targets/v2_wire.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "view_wire"
-path = "fuzz_targets/view_wire.rs"
+name = "v2_wal"
+path = "fuzz_targets/v2_wal.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "markers"
-path = "fuzz_targets/markers.rs"
+name = "v2_vt"
+path = "fuzz_targets/v2_vt.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "png"
-path = "fuzz_targets/png.rs"
+name = "v2_kitty_apc"
+path = "fuzz_targets/v2_kitty_apc.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "recording"
-path = "fuzz_targets/recording.rs"
+name = "v2_snapshot"
+path = "fuzz_targets/v2_snapshot.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "status"
-path = "fuzz_targets/status.rs"
+name = "v2_marks"
+path = "fuzz_targets/v2_marks.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "vt_screen"
-path = "fuzz_targets/vt_screen.rs"
+name = "v2_broker_core"
+path = "fuzz_targets/v2_broker_core.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "image_sources"
-path = "fuzz_targets/image_sources.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "keyframe"
-path = "fuzz_targets/keyframe.rs"
+name = "v2_session_status"
+path = "fuzz_targets/v2_session_status.rs"
 test = false
 doc = false
 bench = false

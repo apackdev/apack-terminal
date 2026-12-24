@@ -12,8 +12,10 @@
 
 use std::path::{Path, PathBuf};
 
-/// Where a pass writes what it found, which holds the lock a running pass keeps (`output` in `.cargo/mutants.toml`)
-const PASS_LOCK: &str = "target/mutants.out/lock.json";
+/// Lock files held by running cargo-mutants passes in this checkout:
+/// - `target/mutants.out/lock.json` (`output = "target"` in `.cargo/mutants.toml`)
+/// - `target/mutants-selection/mutants.out/lock.json` (`SELECTION_OUTPUT` in `xtask/src/mutants.rs`)
+const PASS_LOCKS: [&str; 2] = ["target/mutants.out/lock.json", "target/mutants-selection/mutants.out/lock.json"];
 
 /// The package a manifest names: its first `name = "…"`, which in a manifest that begins with `[package]`
 /// or `[workspace]` then `[package]` is the package's.
@@ -56,15 +58,20 @@ pub fn copies_of(root: &Path, temp: &Path) -> Vec<PathBuf> {
 /// Removes the copies earlier passes over `root` left in `temp`, answering how many: none, and nothing
 /// removed, while a pass is running here.
 pub fn clear_in(root: &Path, temp: &Path) -> Result<usize, String> {
-    // Held for the removal, so a pass that starts meanwhile waits for it rather than losing its copy
-    let _held = match std::fs::File::open(root.join(PASS_LOCK)) {
-        Ok(lock) => match lock.try_lock() {
-            Ok(()) => Some(lock),
+    // Hold every pass lock for the duration of the removal so neither a main pass nor a
+    // process-selection pass loses its working copy while running or starting.
+    let mut _held = Vec::with_capacity(PASS_LOCKS.len());
+    for lock_rel in PASS_LOCKS {
+        match std::fs::File::open(root.join(lock_rel)) {
+            Ok(lock) => match lock.try_lock() {
+                Ok(()) => _held.push(lock),
+                Err(_) => return Ok(0),
+            },
+            // No pass has ever written here, so none is running under this output directory.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Ok(0),
-        },
-        // No pass has ever written here, so none is running
-        Err(_) => None,
-    };
+        }
+    }
     let copies = copies_of(root, temp);
     for copy in &copies {
         std::fs::remove_dir_all(copy).map_err(|e| format!("{}: {e}", copy.display()))?;

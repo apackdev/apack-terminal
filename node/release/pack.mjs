@@ -1,7 +1,7 @@
 // Packs the npm packages a `bin-<commit>` release carries: one per platform from that platform's built files, and
 // `@apackdev/terminal` itself, as `.tgz` files a consumer installs by URL (`.github/workflows/binaries.yml`).
 //
-//   node node/release/pack.mjs --commit <sha> --files <dir> --out <dir> [--repo <owner/name>]
+//   node node/release/pack.mjs --commit <sha> --files <dir> --out <dir> [--view <dir>] [--repo <owner/name>]
 //
 // `--files` holds the release's `<platform>__<file>` assets for every platform.
 //
@@ -94,23 +94,111 @@ export function releasedMainManifest(main, repo, commit) {
   return { ...rest, optionalDependencies, gitHead: commit };
 }
 
+export function quoteCmdArg(value) {
+  const text = String(value);
+  // Reject characters that are illegal in Windows paths or trigger unsafe `cmd.exe` parsing
+  // (`"` / CR / LF / NUL for CVE-2024-24576 class, and `!` for `!VAR!` delayed expansion).
+  if (/["!\r\n\0]/.test(text)) {
+    throw new Error(`unsafe Windows cmd.exe argument: ${JSON.stringify(text)}`);
+  }
+  // Double backslashes immediately preceding `%` or end-of-argument so Windows CRT
+  // CommandLineToArgvW does not treat `\"` as an escaped quote, and break out of quotes around
+  // each `%` (`"^%"`) so non-batch `cmd.exe /c` cannot expand `%VAR%`.
+  const escaped = text
+    .replace(/(\\*)(%)/g, '$1$1"^%"')
+    .replace(/(\\+)$/g, '$1$1');
+  return `"${escaped}"`;
+}
+
 function npmPack(directory, out) {
-  const packed = spawnSync('npm', ['pack', '--json', '--pack-destination', out], {
-    cwd: directory,
-    encoding: 'utf8',
-    shell: process.platform === 'win32',
-  });
+  const dest = path.resolve(out);
+  const args = ['pack', '--json', '--pack-destination', dest];
+  let packed;
+  if (process.platform === 'win32') {
+    const envCli = process.env.npm_execpath;
+    const isNpmCli = Boolean(envCli && path.basename(envCli).toLowerCase() === 'npm-cli.js' && fs.existsSync(envCli));
+    const npmCli = isNpmCli
+      ? envCli
+      : path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    if (fs.existsSync(npmCli)) {
+      packed = spawnSync(process.execPath, [npmCli, ...args], {
+        cwd: directory,
+        encoding: 'utf8',
+      });
+    } else {
+      packed = spawnSync(`npm ${args.map(quoteCmdArg).join(' ')}`, {
+        cwd: directory,
+        encoding: 'utf8',
+        shell: true,
+      });
+    }
+  } else {
+    packed = spawnSync('npm', args, {
+      cwd: directory,
+      encoding: 'utf8',
+    });
+  }
+  if (packed.error) throw new Error(`npm pack in ${directory} failed to start: ${packed.error.message}`);
   if (packed.status !== 0) throw new Error(`npm pack in ${directory} failed: ${packed.stderr}`);
   const [{ filename }] = JSON.parse(packed.stdout);
-  return path.join(out, filename);
+  return path.join(dest, filename);
 }
 
 function stage(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `apack-terminal-${prefix}-`));
 }
 
-/** Packs every platform's package and `@apackdev/terminal` into `out`, and answers the tarballs' paths */
-export function packAll({ commit, files, out, repo }) {
+/** `@apackdev/terminal-view`'s manifest as the release packs it: stamped with `gitHead`, no dev/build scripts. */
+export function releasedViewManifest(viewManifest, commit) {
+  const { scripts: _scripts, devDependencies: _devDeps, ...rest } = viewManifest;
+  return { ...rest, gitHead: commit };
+}
+
+/** Packs `@apackdev/terminal-view` from a built `view/` directory with `gitHead` stamped on its manifest. */
+export function packView({ commit, viewDir, out }) {
+  const viewManifest = JSON.parse(fs.readFileSync(path.join(viewDir, 'package.json'), 'utf8'));
+  const released = releasedViewManifest(viewManifest, commit);
+  fs.mkdirSync(out, { recursive: true });
+  const directory = stage('view');
+  try {
+    for (const entry of viewManifest.files ?? []) {
+      const src = path.join(viewDir, entry);
+      if (!fs.existsSync(src)) throw new Error(`${viewDir} is missing required release entry ${entry}`);
+      fs.cpSync(src, path.join(directory, entry), { recursive: true });
+    }
+    for (const required of ['index.js', 'index.d.ts']) {
+      if (!fs.existsSync(path.join(directory, 'dist', required))) {
+        throw new Error(`${viewDir} has no built dist/${required} (run npm --prefix view run build first)`);
+      }
+    }
+    fs.writeFileSync(path.join(directory, 'package.json'), `${JSON.stringify(released, null, 2)}\n`);
+    return npmPack(directory, out);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+export function assertPortablePackageFilename(files, prefix, name) {
+  if (name.length === 0) throw new Error(`${files} has empty suffix for ${prefix}`);
+  if (
+    name === '.' ||
+    name === '..' ||
+    /[<>:"/\\|?*\x00-\x1f\x7f]/.test(name) ||
+    name.endsWith('.') ||
+    name.endsWith(' ') ||
+    WINDOWS_RESERVED_NAME.test(name)
+  ) {
+    throw new Error(`${files} has unsafe filename ${prefix}${name}`);
+  }
+  if (name.toLowerCase() === 'package.json') {
+    throw new Error(`${files} has ${prefix}${name} which collides with generated package.json`);
+  }
+}
+
+/** Packs every platform's package, `@apackdev/terminal`, and optionally `@apackdev/terminal-view` into `out`. */
+export function packAll({ commit, files, out, repo, viewDir }) {
   const main = JSON.parse(fs.readFileSync(path.join(NODE_DIR, 'package.json'), 'utf8'));
   const released = releasedMainManifest(main, repo, commit);
   fs.mkdirSync(out, { recursive: true });
@@ -122,23 +210,51 @@ export function packAll({ commit, files, out, repo }) {
       .readdirSync(files)
       .filter((file) => file.startsWith(prefix))
       .map((file) => file.slice(prefix.length));
-    for (const required of [target.binary, ...target.beside]) {
+    const seenLower = new Set();
+    for (const name of names) {
+      assertPortablePackageFilename(files, prefix, name);
+      const lower = name.toLowerCase();
+      if (seenLower.has(lower)) {
+        throw new Error(`${files} has case-insensitive duplicate filename ${prefix}${name}`);
+      }
+      seenLower.add(lower);
+      if (!fs.lstatSync(path.join(files, prefix + name)).isFile()) {
+        throw new Error(`${files} entry ${prefix}${name} is not a regular file`);
+      }
+    }
+    for (const required of [target.binary, ...target.beside, 'LICENSE-MIT', 'LICENSE-APACHE']) {
       if (!names.includes(required)) throw new Error(`${files} has no ${prefix}${required}`);
     }
     const ordered = [target.binary, ...names.filter((name) => name !== target.binary).sort()];
     const directory = stage(target.platform);
-    for (const name of ordered) fs.copyFileSync(path.join(files, prefix + name), path.join(directory, name));
-    // A download from a workflow's artifacts loses the mode it was built with; the tarball carries this one
-    fs.chmodSync(path.join(directory, target.binary), 0o755);
-    const manifest = platformManifest(main, target, ordered, commit);
-    fs.writeFileSync(path.join(directory, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-    tarballs.push(npmPack(directory, out));
+    try {
+      for (const name of ordered) fs.copyFileSync(path.join(files, prefix + name), path.join(directory, name));
+      // A download from a workflow's artifacts loses the mode it was built with; the tarball carries this one
+      fs.chmodSync(path.join(directory, target.binary), 0o755);
+      const manifest = platformManifest(main, target, ordered, commit);
+      fs.writeFileSync(path.join(directory, 'package.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+      tarballs.push(npmPack(directory, out));
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
   }
 
   const directory = stage('main');
-  for (const name of main.files) fs.copyFileSync(path.join(NODE_DIR, name), path.join(directory, name));
-  fs.writeFileSync(path.join(directory, 'package.json'), `${JSON.stringify(released, null, 2)}\n`);
-  tarballs.push(npmPack(directory, out));
+  try {
+    for (const name of main.files) fs.copyFileSync(path.join(NODE_DIR, name), path.join(directory, name));
+    fs.writeFileSync(path.join(directory, 'package.json'), `${JSON.stringify(released, null, 2)}\n`);
+    tarballs.push(npmPack(directory, out));
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+
+  if (viewDir) {
+    const viewPkg = JSON.parse(fs.readFileSync(path.join(viewDir, 'package.json'), 'utf8'));
+    if (viewPkg.version !== main.version) {
+      throw new Error(`view/package.json is at ${viewPkg.version}, not ${main.version}`);
+    }
+    tarballs.push(packView({ commit, viewDir, out }));
+  }
   return tarballs;
 }
 
@@ -148,16 +264,20 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       commit: { type: 'string' },
       files: { type: 'string' },
       out: { type: 'string' },
+      view: { type: 'string' },
       repo: { type: 'string', default: 'spankyed/apack-terminal' },
     },
   });
   for (const option of ['commit', 'files', 'out']) {
     if (!values[option]) {
-      console.error(`usage: node node/release/pack.mjs --commit <sha> --files <dir> --out <dir> [--repo <owner/name>]`);
+      console.error(
+        `usage: node node/release/pack.mjs --commit <sha> --files <dir> --out <dir> [--view <dir>] [--repo <owner/name>]`,
+      );
       process.exit(2);
     }
   }
-  for (const tarball of packAll({ ...values, files: path.resolve(values.files), out: path.resolve(values.out) })) {
+  const viewDir = values.view ? path.resolve(values.view) : undefined;
+  for (const tarball of packAll({ ...values, files: path.resolve(values.files), out: path.resolve(values.out), viewDir })) {
     console.log(tarball);
   }
 }
