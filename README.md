@@ -4,7 +4,7 @@ A sharded, sans-IO terminal broker: one process that owns PTYs and their process
 as the single VT authority, records sessions to an immutable segmented WAL, and serves a single multiplexed
 binary protocol — paired with the thin TypeScript renderer `@apackdev/terminal-view`.
 
-Written for [apack](https://github.com/spankyed/apack), whose backend is a separate Node process. Sessions
+Written for [apack](https://github.com/apackdev/apack), whose backend is a separate Node process. Sessions
 survive backend restarts via broker-wide and per-session leases with reconnect grace windows, and tear down
 deterministically through kernel-enforced ownership when the app exits.
 
@@ -63,7 +63,7 @@ code `2` and prints usage to stderr.
 ## Status & Building
 
 ```sh
-git clone https://github.com/spankyed/apack-terminal.git && cd apack-terminal
+git clone https://github.com/apackdev/apack-terminal.git && cd apack-terminal
 cargo build
 cargo nextest run --workspace
 npm --prefix view ci && npm --prefix view test && npm --prefix view run build

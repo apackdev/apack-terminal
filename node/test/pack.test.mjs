@@ -23,7 +23,7 @@ import {
 } from '../release/pack.mjs';
 
 const MAIN = JSON.parse(fs.readFileSync(path.join(NODE_DIR, 'package.json'), 'utf8'));
-const REPO = 'spankyed/apack-terminal';
+const REPO = 'apackdev/apack-terminal';
 const COMMIT = '0123456789abcdef0123456789abcdef01234567';
 
 test('the source manifest names each platform package at exactly its own version', () => {
@@ -49,7 +49,7 @@ test('names a tarball as npm pack does, and its release URL by commit', () => {
   assert.equal(tarballName('@apackdev/terminal', '0.1.0'), 'apackdev-terminal-0.1.0.tgz');
   assert.equal(
     releaseUrl(REPO, COMMIT, 'x.tgz'),
-    `https://github.com/spankyed/apack-terminal/releases/download/bin-${COMMIT}/x.tgz`,
+    `https://github.com/apackdev/apack-terminal/releases/download/bin-${COMMIT}/x.tgz`,
   );
 });
 

@@ -265,7 +265,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       files: { type: 'string' },
       out: { type: 'string' },
       view: { type: 'string' },
-      repo: { type: 'string', default: 'spankyed/apack-terminal' },
+      repo: { type: 'string', default: 'apackdev/apack-terminal' },
     },
   });
   for (const option of ['commit', 'files', 'out']) {
