@@ -23,7 +23,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/spankyed/apack-terminal.git",
+    "url": "git+https://github.com/apackdev/apack-terminal.git",
     "directory": "view"
   },
   "engines": {
