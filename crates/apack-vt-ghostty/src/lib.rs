@@ -17,7 +17,9 @@ mod command_tests;
 #[cfg(test)]
 mod tests;
 
-pub use engine::{GhosttyConfig, GhosttyEngine, NAMED_PROBE_ABANDON, NamedImageProbe, VtFeatures, features};
+pub use engine::{
+    GhosttyConfig, GhosttyEngine, KeyframeExport, NAMED_PROBE_ABANDON, NamedImageProbe, VtFeatures, features,
+};
 pub use error::GhosttyError;
 pub use image_store::{BlobChunk, ImageStore, decode_png_rgba, encode_png_rgba};
 

@@ -137,6 +137,9 @@ pub(crate) fn pack_style_flags(raw: u16) -> u32 {
     if raw & 64 != 0 {
         flags |= PackedStyle::FLAG_STRIKETHROUGH;
     }
+    if raw & 128 != 0 {
+        flags |= PackedStyle::FLAG_OVERLINE;
+    }
     let underline = u32::from((raw >> 8) & 7).min(5);
     flags |= underline << 2;
     flags

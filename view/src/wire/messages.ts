@@ -47,6 +47,7 @@ import {
   decodePasteOutcome,
   decodePointerInput,
   decodeProgressState,
+  decodeRecordingState,
   decodeResizePolicy,
   decodeSessionId,
   decodeSignalKind,
@@ -54,6 +55,7 @@ import {
   decodeSignalTarget,
   decodeStatusRecord,
   decodeSubFlags,
+  decodeTextCursor,
   decodeViewModes,
   decodeViewportHint,
   decodeWaitCondition,
@@ -81,6 +83,7 @@ import {
   encodePasteOutcome,
   encodePointerInput,
   encodeProgressState,
+  encodeRecordingState,
   encodeResizePolicy,
   encodeSessionId,
   encodeSignalKind,
@@ -88,6 +91,7 @@ import {
   encodeSignalTarget,
   encodeStatusRecord,
   encodeSubFlags,
+  encodeTextCursor,
   encodeViewModes,
   encodeViewportHint,
   encodeWaitCondition,
@@ -112,10 +116,12 @@ import {
   type PasteOutcome,
   type PointerInput,
   type ProgressState,
+  type RecordingState,
   type ResizePolicy,
   type SignalKind,
   type SignalScope,
   type StatusRecord,
+  type TextCursor,
   type ViewModes,
   type ViewportHint,
   type WaitCondition,
@@ -201,6 +207,7 @@ export const MsgType = {
   THROTTLED: 0x0321,
   OUTPUT_DROPPED: 0x0322,
   STREAM_CLOSED: 0x0323,
+  RECORDING: 0x0324,
 } as const
 
 export interface SpawnSpec {
@@ -273,6 +280,7 @@ export interface SessionSummary {
   readonly foreground: ForegroundProcess | null
   readonly createdMs: number
   readonly droppedEvents: number
+  readonly recording: RecordingState
 }
 
 function encodeSessionSummary(w: WireWriter, v: SessionSummary): void {
@@ -289,6 +297,7 @@ function encodeSessionSummary(w: WireWriter, v: SessionSummary): void {
     w.opt(v.foreground, encodeForegroundProcess)
     w.varU64(v.createdMs)
     w.varU64(v.droppedEvents)
+    encodeRecordingState(w, v.recording)
   })
 }
 function decodeSessionSummary(r: WireReader): SessionSummary {
@@ -304,6 +313,7 @@ function decodeSessionSummary(r: WireReader): SessionSummary {
     foreground: r.opt(decodeForegroundProcess),
     createdMs: r.varU64(),
     droppedEvents: r.varU64(),
+    recording: decodeRecordingState(r),
   }
 }
 
@@ -400,7 +410,7 @@ export type ClientMsg =
   | { readonly kind: 'textOfRect'; readonly epoch: number; readonly span: CellSpan }
   | { readonly kind: 'setSearch'; readonly query: string; readonly caseSensitive: boolean }
   | { readonly kind: 'commands' }
-  | { readonly kind: 'commandOutput'; readonly commandId: number }
+  | { readonly kind: 'commandOutput'; readonly commandId: number; readonly from: TextCursor | null }
   | { readonly kind: 'images' }
   | { readonly kind: 'getImageBlob'; readonly blob: Uint8Array; readonly offset: number; readonly maxBytes: number }
 
@@ -422,11 +432,11 @@ export type BrokerMsg =
   | { readonly kind: 'rows'; readonly epoch: number; readonly rows: readonly PackedRow[]; readonly truncated: boolean }
   | { readonly kind: 'pasted'; readonly outcome: PasteOutcome }
   | { readonly kind: 'spanReply'; readonly span: CellSpan | null }
-  | { readonly kind: 'textReply'; readonly text: string }
+  | { readonly kind: 'textReply'; readonly text: string; readonly next: CellPos | null }
   | { readonly kind: 'searchMatches'; readonly epoch: number; readonly matches: readonly CellSpan[]; readonly truncated: boolean }
   | { readonly kind: 'searchDelta'; readonly epoch: number; readonly fromLine: number; readonly toLine: number; readonly added: readonly CellSpan[]; readonly truncated: boolean }
   | { readonly kind: 'commandsReply'; readonly commands: readonly CommandRecord[] }
-  | { readonly kind: 'commandOutputReply'; readonly text: string | null }
+  | { readonly kind: 'commandOutputReply'; readonly text: string | null; readonly next: TextCursor | null }
   | { readonly kind: 'imagesReply'; readonly imagesGen: number; readonly placements: readonly ImagePlacement[] }
   | { readonly kind: 'imageBlobChunk'; readonly blob: Uint8Array; readonly encoding: ImageEncoding; readonly totalBytes: number; readonly offset: number; readonly data: Uint8Array }
   | { readonly kind: 'title'; readonly title: string }
@@ -444,6 +454,7 @@ export type BrokerMsg =
   | { readonly kind: 'throttled'; readonly waitedUs: number }
   | { readonly kind: 'outputDropped'; readonly bytes: number }
   | { readonly kind: 'streamClosed'; readonly reason: string }
+  | { readonly kind: 'recording'; readonly state: RecordingState }
 
 export function encodeClientPayload(msg: ClientMsg): { readonly msgType: number; readonly payload: Uint8Array } {
   if (msg === null || msg === undefined || typeof msg !== 'object') return assertUnreachable(msg as never, 'ClientMsg')
@@ -585,6 +596,7 @@ export function encodeClientPayload(msg: ClientMsg): { readonly msgType: number;
       return { msgType: MsgType.COMMANDS, payload: w.toBytes() }
     case 'commandOutput':
       w.varU64(msg.commandId)
+      w.opt(msg.from, encodeTextCursor)
       return { msgType: MsgType.COMMAND_OUTPUT, payload: w.toBytes() }
     case 'images':
       return { msgType: MsgType.IMAGES, payload: w.toBytes() }
@@ -874,6 +886,7 @@ export function decodeClientMsg(msgType: number, payload: Uint8Array): ClientMsg
       msg = {
         kind: 'commandOutput',
         commandId: r.varU64(),
+        from: r.opt(decodeTextCursor),
       }
       break
     }
@@ -981,6 +994,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       return { msgType: MsgType.SPAN_REPLY, payload: w.toBytes() }
     case 'textReply':
       w.str(msg.text)
+      w.opt(msg.next, encodeCellPos)
       return { msgType: MsgType.TEXT_REPLY, payload: w.toBytes() }
     case 'searchMatches':
       expectArray(msg.matches, 'search matches')
@@ -1011,6 +1025,7 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
       return { msgType: MsgType.COMMANDS_REPLY, payload: w.toBytes() }
     case 'commandOutputReply':
       w.opt(msg.text, (wr, item) => { wr.str(item) })
+      w.opt(msg.next, encodeTextCursor)
       return { msgType: MsgType.COMMAND_OUTPUT_REPLY, payload: w.toBytes() }
     case 'imagesReply':
       expectArray(msg.placements, 'image placements')
@@ -1085,6 +1100,9 @@ export function encodeBrokerPayload(msg: BrokerMsg): { readonly msgType: number;
     case 'streamClosed':
       w.str(msg.reason)
       return { msgType: MsgType.STREAM_CLOSED, payload: w.toBytes() }
+    case 'recording':
+      encodeRecordingState(w, msg.state)
+      return { msgType: MsgType.RECORDING, payload: w.toBytes() }
     default:
       return assertUnreachable(msg, 'BrokerMsg')
   }
@@ -1238,6 +1256,7 @@ export function decodeBrokerMsg(msgType: number, payload: Uint8Array): BrokerMsg
       msg = {
         kind: 'textReply',
         text: r.str(),
+        next: r.opt(decodeCellPos),
       }
       break
     }
@@ -1276,6 +1295,7 @@ export function decodeBrokerMsg(msgType: number, payload: Uint8Array): BrokerMsg
       msg = {
         kind: 'commandOutputReply',
         text: r.opt((rd) => rd.str()),
+        next: r.opt(decodeTextCursor),
       }
       break
     }
@@ -1404,6 +1424,13 @@ export function decodeBrokerMsg(msgType: number, payload: Uint8Array): BrokerMsg
       msg = {
         kind: 'streamClosed',
         reason: r.str(),
+      }
+      break
+    }
+    case MsgType.RECORDING: {
+      msg = {
+        kind: 'recording',
+        state: decodeRecordingState(r),
       }
       break
     }

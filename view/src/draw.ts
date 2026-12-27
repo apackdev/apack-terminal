@@ -1,4 +1,4 @@
-import { ensureContrast } from './contrast.ts'
+import { blend, ensureContrast } from './contrast.ts'
 import {
   PackedStyleFlag,
   RowFlag,
@@ -29,8 +29,9 @@ export interface Theme {
   readonly matchBackground?: number
   readonly currentMatchBackground?: number
   /**
-   * The least WCAG contrast ratio text is drawn at against what it sits on (`contrast.ts`). Left out, or 1, every colour
-   * is the program's own; 4.5 is the level WCAG asks for normal text. `setTheme` changes it while a view is up.
+   * The least WCAG contrast ratio text is drawn at against what it sits on (`contrast.ts`), faint text too. Left out,
+   * or 1, every colour is the program's own; 4.5 is the level WCAG asks for normal text. `setTheme` changes it while a
+   * view is up.
    */
   readonly minimumContrast?: number
 }
@@ -86,14 +87,13 @@ export interface GlyphRun {
   readonly column: number
   readonly cells: number
   readonly color: number
-  /** `0.5` for faint text, otherwise `1` */
+  /** `0.5` for faint text, otherwise `1`. With a minimum contrast it is always `1`: the colour is blended already. */
   readonly alpha: number
   readonly bold: boolean
   readonly italic: boolean
   /**
    * True when every character in `text` is printable ASCII (`0x20..=0x7E`) occupying 1 cell each,
-   * so `CanvasPainter` can draw the whole span in a single `fillText` call once its font-advance
-   * probe passes.
+   * so `CanvasPainter` can draw whole spans at a time once its font-advance probe passes.
    */
   readonly batchable: boolean
 }
@@ -240,6 +240,8 @@ export function drawRow(
       && !(blinkedOff && (flags & PackedStyleFlag.BLINK) !== 0)
     if (!visible) return
 
+    const faint = (flags & PackedStyleFlag.FAINT) !== 0
+    let alpha = faint ? 0.5 : 1
     if (useContrast) {
       let behind = isSelected ? theme.selectionBackground : (bg ?? theme.background)
       let bestOrder = -1
@@ -251,11 +253,12 @@ export function drawRow(
           behind = hl.color
         }
       }
-      fg = ensureContrast(fg, behind, theme.minimumContrast!)
+      // Faint text is drawn as the colour it blends to, since that is the one that has to stand out.
+      fg = ensureContrast(faint ? blend(fg, behind, 0.5) : fg, behind, theme.minimumContrast!)
+      alpha = 1
     }
 
     if (segText.length > 0 && !isAllSpaces(segText)) {
-      const alpha = (flags & PackedStyleFlag.FAINT) !== 0 ? 0.5 : 1
       const bold = (flags & PackedStyleFlag.BOLD) !== 0
       const italic = (flags & PackedStyleFlag.ITALIC) !== 0
       const last = glyphs.at(-1)
@@ -291,6 +294,9 @@ export function drawRow(
     }
     if ((flags & PackedStyleFlag.STRIKETHROUGH) !== 0) {
       extend(lines, { kind: 'strikethrough', column, cells, color: fg }, (last) => last.kind === 'strikethrough' && last.color === fg)
+    }
+    if ((flags & PackedStyleFlag.OVERLINE) !== 0) {
+      extend(lines, { kind: 'overline', column, cells, color: fg }, (last) => last.kind === 'overline' && last.color === fg)
     }
   }
 

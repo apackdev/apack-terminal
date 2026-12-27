@@ -3,26 +3,36 @@
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use apack_os::pty_windows::{ConPtyBridge, ConPtyOutput};
-use apack_proto::types::SessionId;
+use apack_os::pty::PtyMaster;
+use apack_os::pty_windows::{ConPtyBridge, ConPtyOutput, OUTPUT_CHANNEL_DEPTH, READ_CHUNK_BYTES};
+use apack_proto::types::{ErrorCode, SessionId};
 
 use crate::shard::{EndingStep, ExitDrainState, LivePty, LiveSession, ShardMailboxState, ShardRunner};
 
 const WIN_PTY_WRITE_CHUNK_BYTES: usize = 65_536;
 
-/// Maximum wall-clock duration to drain trailing ConPTY bytes after child process exit and
-/// `close_master_async()` before emitting `BrokerMsg::Exited`.
+/// How long an exited session's ConPTY may go without giving any output, or its EOF, before
+/// `BrokerMsg::Exited` is emitted without waiting for more.
 pub(crate) const WIN_CONPTY_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The most output a [`ConPtyBridge`] can have queued.
+pub(crate) const WIN_TAIL_BYTES: usize = OUTPUT_CHANNEL_DEPTH * READ_CHUNK_BYTES;
 
 /// Transitions a naturally exited Windows session into `DrainingConPtyToEof(deadline)` by closing
 /// the ConPTY master off-shard so `conhost.exe` flushes all trailing output through EOF before
 /// `BrokerMsg::Exited` is emitted. Returns `None` when exit finalization should wait for EOF, or
 /// `Some(parsed)` when the PTY is already at EOF / absent.
+///
+/// What the shell left running runs on, unless it uses the console, which ends it as it closes. The tree
+/// of a session that was asked to end is gone by now.
 pub(crate) fn finish_or_begin_win_exit_drain(
     sess: &mut LiveSession,
     parsed: (Option<i32>, Option<String>),
     now: Instant,
 ) -> Option<(Option<i32>, Option<String>)> {
+    if let Some(tree) = sess.tree.take() {
+        tree.release();
+    }
     if let Some(LivePty::Windows { bridge, eof: false, .. }) = &sess.pty {
         // Clear flow-control pauses so `drain_windows_ptys` flushes trailing ConPTY output through
         // EOF promptly instead of stalling behind a paused stream for the full 2s drain window.
@@ -68,22 +78,6 @@ pub(crate) fn wait_for_win_mailbox(mailbox: &Mutex<ShardMailboxState>, cond: &Co
     state.woken = false;
 }
 
-/// Clamps shard wait timeout when a writable Windows ConPTY session has pending input bytes to flush.
-pub(crate) fn clamp_win_write_timeout(
-    timeout: Duration,
-    has_writable_pty: bool,
-    pending_write_bytes: usize,
-) -> Duration {
-    if has_writable_pty && pending_write_bytes != 0 { timeout.min(Duration::from_millis(10)) } else { timeout }
-}
-
-/// Clamps shard wait timeout for `sess`, avoiding a 100 Hz idle spin on rewound sessions or broken
-/// ConPTY input pipes.
-pub(crate) fn clamp_win_session_write_timeout(timeout: Duration, sess: &LiveSession) -> Duration {
-    let has_writable_pty = matches!(sess.pty, Some(LivePty::Windows { eof: false, write_broken: false, .. }));
-    clamp_win_write_timeout(timeout, has_writable_pty, sess.machine.pty_write_len())
-}
-
 /// Returns `true` iff a Windows ConPTY write failure is transient backpressure (`WouldBlock`)
 /// rather than a broken/closed pipe.
 pub(crate) fn is_win_write_would_block(err: &apack_os::OsError) -> bool {
@@ -114,7 +108,8 @@ pub(crate) fn apply_win_write_result(
             sess.machine.consume_pty_write(written_len);
             true
         }
-        Err(err) if is_win_write_would_block(&err) => false, // WouldBlock: retain bytes for retry
+        // The queue is full: the writer thread wakes the shard as it takes the next chunk from it.
+        Err(err) if is_win_write_would_block(&err) => false,
         Err(_) => {
             if let Some(LivePty::Windows { write_broken, .. }) = sess.pty.as_mut() {
                 *write_broken = true;
@@ -143,6 +138,18 @@ pub(crate) fn drain_windows_pty_writes(sess: &mut LiveSession) {
 }
 
 impl ShardRunner {
+    /// Has the shard woken when there is output to read from `master`, which is given back if it cannot be.
+    pub(crate) fn watch_terminal(
+        &self,
+        _session_id: SessionId,
+        master: PtyMaster,
+    ) -> Result<LivePty, (PtyMaster, (ErrorCode, String))> {
+        let wake = self.self_wake.clone();
+        ConPtyBridge::start_returning_master(master, move || wake.wake())
+            .map(|bridge| LivePty::Windows { bridge, eof: false, write_broken: false })
+            .map_err(|(master, err)| (master, (err.error_code(), err.to_string())))
+    }
+
     /// Drains ready Windows ConPTY output (respecting `may_read_pty`) and pending input writes.
     /// Returns `true` when at least one unpaused session exhausted its per-turn read quantum,
     /// signalling the shard loop to immediately spin another turn without sleeping.
@@ -152,13 +159,17 @@ impl ShardRunner {
         let mut any_exhausted = false;
         for session_id in ids {
             let mut chunks = Vec::new();
+            let mut may_read = false;
             let (hit_eof, exhausted) = match self.sessions.get(&session_id) {
-                Some(sess) if sess.may_read_pty(turn) => match sess.pty.as_ref() {
-                    Some(LivePty::Windows { bridge, eof: false, .. }) => {
-                        drain_conpty_quantum(bridge, budget, |bytes| chunks.push(bytes.to_vec()))
+                Some(sess) if sess.may_read_pty(turn) => {
+                    may_read = true;
+                    match sess.pty.as_ref() {
+                        Some(LivePty::Windows { bridge, eof: false, .. }) => {
+                            drain_conpty_quantum(bridge, budget, |bytes| chunks.push(bytes.to_vec()))
+                        }
+                        _ => (false, false),
                     }
-                    _ => (false, false),
-                },
+                }
                 Some(sess) if sess.deferred_by_vt_budget(turn) => {
                     // `ConPtyBridge` wakeups are edge-triggered; if this session spent its turn
                     // budget finishing replay/images/backlog, spin immediately so ready output/EOF
@@ -168,6 +179,13 @@ impl ShardRunner {
                 _ => (false, false),
             };
             any_exhausted |= exhausted;
+            // Output that came, or that could not be read yet (an image is loading, or earlier output waits
+            // to be fed), is no sign that there is none left.
+            if (!may_read || !chunks.is_empty())
+                && let Some(drain) = self.sessions.get_mut(&session_id).and_then(|sess| sess.exit_drain.as_mut())
+            {
+                drain.deadline = Instant::now() + WIN_CONPTY_DRAIN_TIMEOUT;
+            }
             for chunk in chunks {
                 self.ingest_pty_bytes(session_id, &chunk);
             }
@@ -191,9 +209,9 @@ impl ShardRunner {
 /// session was asked to end; a leader still there at the grace is killed through its handle.
 pub(crate) fn progress_ending(sess: &mut LiveSession, now: Instant, grace: Duration) -> EndingStep {
     if let Some(ending) = sess.ending.as_mut()
-        && crate::shard::sweep_due(ending.since, now, grace, ending.swept)
+        && crate::shard::sweep_due(ending.since, now, grace, ending.swept.is_some())
     {
-        ending.swept = true;
+        ending.swept = Some(now);
         if let Some(killer) = sess.killer.as_mut() {
             let _ = killer.kill();
         }

@@ -19,8 +19,8 @@ use apack_proto::types::{
     BlobHash, BlockedKind, CellPos, CellPx, CellSpan, CommandOutcome, CommandRecord, Confirmed, CursorShape,
     CursorState, ErrorCode, ForegroundProcess, FrameCredit, GridSize, ImageEncoding, ImagePiece, ImagePlacement,
     KeyAction, KeyInput, LeaseKind, MetricsSnapshot, PackedRow, PackedRun, PackedStyle, PaletteOverrides, PasteOutcome,
-    PointerAction, PointerInput, ProgressState, ResizePolicy, Rgb, SignalKind, SignalScope, StatusRecord, StatusState,
-    UnknownReason, ViewModes, ViewportHint, WaitCondition, WaitOutcome,
+    PointerAction, PointerInput, ProgressState, RecordingState, ResizePolicy, Rgb, SignalKind, SignalScope,
+    StatusRecord, StatusState, TextCursor, UnknownReason, ViewModes, ViewportHint, WaitCondition, WaitOutcome,
 };
 
 /// A JSON value.
@@ -173,6 +173,24 @@ impl Coverage {
                 }
             }
         }
+        for (ty, occurrences) in &self.objects {
+            let mut seen: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+            for (name, value) in occurrences.iter().flatten() {
+                if let J::Bool(value) = value {
+                    let entry = seen.entry(name).or_default();
+                    entry.0 |= !*value;
+                    entry.1 |= *value;
+                }
+            }
+            for (name, (no, yes)) in seen {
+                if !no {
+                    gaps.push(format!("{ty}.{name} is never false"));
+                }
+                if !yes {
+                    gaps.push(format!("{ty}.{name} is never true"));
+                }
+            }
+        }
         for (site, (none, some)) in &self.options {
             if !none {
                 gaps.push(format!("{site} is never None"));
@@ -256,6 +274,22 @@ fn resize_policy(c: &mut Coverage, v: ResizePolicy) -> J {
         ResizePolicy::ExplicitOverride => "explicitOverride",
     };
     s(c.variant("ResizePolicy", ALL, name))
+}
+
+fn recording_state(c: &mut Coverage, v: RecordingState) -> J {
+    const ALL: &[&str] = &["off", "active", "failed"];
+    let name = match v {
+        RecordingState::Off => "off",
+        RecordingState::Active => "active",
+        RecordingState::Failed => "failed",
+    };
+    s(c.variant("RecordingState", ALL, name))
+}
+
+fn text_cursor(c: &mut Coverage, v: TextCursor) -> J {
+    let TextCursor { epoch, pos } = v;
+    let pos = cell_pos(c, pos);
+    c.obj("TextCursor", vec![("epoch", int(epoch)), ("pos", pos)])
 }
 
 fn cursor_shape(c: &mut Coverage, v: CursorShape) -> J {
@@ -804,8 +838,21 @@ fn spawn_spec(c: &mut Coverage, v: &SpawnSpec) -> J {
 }
 
 fn session_summary(c: &mut Coverage, v: &SessionSummary) -> J {
-    let SessionSummary { id, size, alive, kept, rewound, title, cwd, pid, foreground: fg, created_ms, dropped_events } =
-        v;
+    let SessionSummary {
+        id,
+        size,
+        alive,
+        kept,
+        rewound,
+        title,
+        cwd,
+        pid,
+        foreground: fg,
+        created_ms,
+        dropped_events,
+        recording,
+    } = v;
+    let recording = recording_state(c, *recording);
     let size = grid_size(c, *size);
     let cwd = c.opt("SessionSummary.cwd", cwd.as_deref(), |_, x| s(x));
     let pid = c.opt("SessionSummary.pid", *pid, |_, p| int(p.pid()));
@@ -824,6 +871,7 @@ fn session_summary(c: &mut Coverage, v: &SessionSummary) -> J {
             ("foreground", fg),
             ("createdMs", int(*created_ms)),
             ("droppedEvents", int(*dropped_events)),
+            ("recording", recording),
         ],
     )
 }
@@ -1056,7 +1104,10 @@ pub fn client_msg(c: &mut Coverage, msg: &ClientMsg) -> J {
             m(c, "setSearch", vec![("query", s(query)), ("caseSensitive", J::Bool(*case_sensitive))])
         }
         ClientMsg::Commands => m(c, "commands", vec![]),
-        ClientMsg::CommandOutput { command_id } => m(c, "commandOutput", vec![("commandId", int(*command_id))]),
+        ClientMsg::CommandOutput { command_id, from } => {
+            let from = c.opt("ClientMsg.commandOutput.from", *from, text_cursor);
+            m(c, "commandOutput", vec![("commandId", int(*command_id)), ("from", from)])
+        }
         ClientMsg::Images => m(c, "images", vec![]),
         ClientMsg::GetImageBlob { blob: hash, offset, max_bytes } => {
             m(c, "getImageBlob", vec![("blob", blob(hash)), ("offset", int(*offset)), ("maxBytes", int(*max_bytes))])
@@ -1104,6 +1155,7 @@ const BROKER_KINDS: &[&str] = &[
     "throttled",
     "outputDropped",
     "streamClosed",
+    "recording",
 ];
 
 /// `BrokerMsg` as `decodeBrokerMsg` returns it.
@@ -1199,7 +1251,10 @@ pub fn broker_msg(c: &mut Coverage, msg: &BrokerMsg) -> J {
             let span = c.opt("BrokerMsg.spanReply.span", *span, cell_span);
             m(c, "spanReply", vec![("span", span)])
         }
-        BrokerMsg::TextReply { text } => m(c, "textReply", vec![("text", s(text))]),
+        BrokerMsg::TextReply { text, next } => {
+            let next = c.opt("BrokerMsg.textReply.next", *next, cell_pos);
+            m(c, "textReply", vec![("text", s(text)), ("next", next)])
+        }
         BrokerMsg::SearchMatches { epoch, matches, truncated } => {
             let matches = J::Arr(matches.iter().map(|x| cell_span(c, *x)).collect());
             m(
@@ -1226,9 +1281,10 @@ pub fn broker_msg(c: &mut Coverage, msg: &BrokerMsg) -> J {
             let commands = J::Arr(commands.iter().map(|x| command_record(c, x)).collect());
             m(c, "commandsReply", vec![("commands", commands)])
         }
-        BrokerMsg::CommandOutputReply { text } => {
+        BrokerMsg::CommandOutputReply { text, next } => {
             let text = c.opt("BrokerMsg.commandOutputReply.text", text.as_deref(), |_, x| s(x));
-            m(c, "commandOutputReply", vec![("text", text)])
+            let next = c.opt("BrokerMsg.commandOutputReply.next", *next, text_cursor);
+            m(c, "commandOutputReply", vec![("text", text), ("next", next)])
         }
         BrokerMsg::ImagesReply { images_gen, placements } => {
             let placements = J::Arr(placements.iter().map(|x| image_placement(c, x)).collect());
@@ -1283,5 +1339,9 @@ pub fn broker_msg(c: &mut Coverage, msg: &BrokerMsg) -> J {
         BrokerMsg::Throttled { waited_us } => m(c, "throttled", vec![("waitedUs", int(*waited_us))]),
         BrokerMsg::OutputDropped { bytes } => m(c, "outputDropped", vec![("bytes", int(*bytes))]),
         BrokerMsg::StreamClosed { reason } => m(c, "streamClosed", vec![("reason", s(reason))]),
+        BrokerMsg::Recording { state } => {
+            let state = recording_state(c, *state);
+            m(c, "recording", vec![("state", state)])
+        }
     }
 }

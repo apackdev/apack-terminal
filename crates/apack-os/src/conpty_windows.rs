@@ -17,7 +17,7 @@
 
 #![cfg(windows)]
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle};
@@ -26,7 +26,7 @@ use std::sync::{Mutex, OnceLock};
 
 use portable_pty::{Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtySize};
 use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE, HMODULE, INVALID_HANDLE_VALUE, S_OK, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Console::{COORD, HPCON};
+use windows_sys::Win32::System::Console::{COORD, HPCON, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
     LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW, SetDefaultDllDirectories,
@@ -56,6 +56,10 @@ const PSEUDOCONSOLE_FLAGS: u32 = 0;
 
 /// The ConPTY DLL shipped beside every executable that links this crate (`crates/apack-os/build.rs`).
 const BUNDLED_CONPTY: &str = "conpty.dll";
+
+/// The console host the bundled `conpty.dll` starts, shipped beside it. Without it the DLL starts Windows' own
+/// `conhost.exe`, which strips Kitty graphics and OSC 52.
+const BUNDLED_CONSOLE_HOST: &str = "OpenConsole.exe";
 
 // SAFETY: (types only) the documented `WINAPI` signatures of the three exports; calls through them
 // are `unsafe` and each states its own contract.
@@ -88,7 +92,8 @@ fn to_wide_nul(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// Loads `conpty.dll` from `path` and resolves its pseudoconsole entry points.
+/// Loads `conpty.dll` from `path` and resolves its pseudoconsole entry points. Refuses one without its
+/// [`BUNDLED_CONSOLE_HOST`] beside it.
 ///
 /// By full path with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`: the DLL itself is
 /// never searched for, and its own imports resolve only beside it or from System32
@@ -96,11 +101,13 @@ fn to_wide_nul(text: &OsStr) -> Vec<u16> {
 /// `portable-pty` loaded it by bare name, which the standard search order looks for in the current
 /// directory and on `PATH` too, and fell back to the inbox ConPTY, which strips Kitty graphics and OSC 52.
 fn load_conpty_from(path: &Path) -> Result<ConPtyApi, String> {
-    if !path.is_file() {
-        return Err(format!(
-            "{} is missing: the broker ships its own ConPTY beside its executable and will not run without it",
-            path.display()
-        ));
+    for file in [path, &path.with_file_name(BUNDLED_CONSOLE_HOST)] {
+        if !file.is_file() {
+            return Err(format!(
+                "{} is missing: the broker ships its own ConPTY beside its executable and will not run without it",
+                file.display()
+            ));
+        }
     }
     let wide = to_wide_nul(path.as_os_str());
     // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call; `hFile` must be null.
@@ -160,11 +167,19 @@ fn conpty() -> io::Result<&'static ConPtyApi> {
 ///   here on a DLL loaded by name is looked for beside the executable and in System32 only, never in the
 ///   current directory (a broker started from inside a cloned repository) or on `PATH`
 ///   (<https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-setdefaultdlldirectories>).
+/// - `SetConsoleCtrlHandler(NULL, FALSE)`: a process started in a new process group, as the broker is by
+///   `spawn_detached`, ignores Ctrl+C, and so does every process it starts from then on
+///   (<https://learn.microsoft.com/en-us/windows/console/setconsolectrlhandler>). Cleared here, Ctrl+C
+///   interrupts what runs in a session.
 /// - Loads the bundled `conpty.dll` now, so a missing one fails the broker at start, by name, rather
 ///   than every session later.
 pub fn prepare_conpty_host() -> io::Result<()> {
     // SAFETY: takes a flags value only; documented to affect only this process's later loads.
     if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: without a handler routine this only sets whether this process ignores Ctrl+C.
+    if unsafe { SetConsoleCtrlHandler(None, 0) } == 0 {
         return Err(io::Error::last_os_error());
     }
     conpty().map(|_| ())
@@ -367,7 +382,7 @@ impl Launch {
         Ok(Self {
             application,
             command_line,
-            environment: environment_block(cmd)?,
+            environment: environment_block(cmd, std::env::vars_os().map(|(name, _)| name))?,
             current_directory: current_directory(cmd),
         })
     }
@@ -463,11 +478,10 @@ pub(crate) fn spawn(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
     let killer_handle = match process.try_clone() {
         Ok(h) => h,
         Err(err) => {
-            // Drop `job` (`KILL_ON_JOB_CLOSE`), terminate & wait the child, and ONLY then drop
-            // `master` (`readable` before `ClosePseudoConsole`) so `ClosePseudoConsole` never
-            // blocks on a live child.
+            // Drop `job` (which ends the child), wait for the child, and ONLY then drop `master`
+            // (`readable` before `ClosePseudoConsole`) so `ClosePseudoConsole` never blocks on a
+            // live child.
             drop(job);
-            let _ = terminate(&process);
             let _ = has_exited(&process, INFINITE);
             drop(master);
             return Err(OsError::io("duplicating the child process handle", err));
@@ -627,7 +641,7 @@ impl ChildKiller for ConPtyKiller {
 
 /// Returns `<System32>\cmd.exe` via Win32 `GetSystemDirectoryW` so default-shell resolution never
 /// falls back to a bare `"cmd.exe"` that `CreateProcessW(NULL, ...)` would resolve from CWD.
-fn system_cmd_exe() -> io::Result<std::ffi::OsString> {
+fn system_cmd_exe() -> io::Result<OsString> {
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buf = vec![0u16; 32_768];
     // SAFETY: `buf` is a writable heap buffer of `buf.len()` `u16` units (exceeding Win32 max path).
@@ -636,12 +650,12 @@ fn system_cmd_exe() -> io::Result<std::ffi::OsString> {
         return Err(io::Error::last_os_error());
     }
     buf.truncate(len);
-    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf)).join("cmd.exe").into_os_string())
+    Ok(PathBuf::from(OsString::from_wide(&buf)).join("cmd.exe").into_os_string())
 }
 
 /// Resolves the default shell when `CommandBuilder` has no explicit program: non-empty `%ComSpec%`,
 /// else non-empty `%SystemRoot%\System32\cmd.exe`, else `<GetSystemDirectoryW>\cmd.exe`.
-fn default_shell(cmd: &CommandBuilder) -> io::Result<std::ffi::OsString> {
+fn default_shell(cmd: &CommandBuilder) -> io::Result<OsString> {
     if let Some(comspec) = cmd.get_env("ComSpec").filter(|v| !v.is_empty()) {
         return Ok(comspec.to_owned());
     }
@@ -665,7 +679,7 @@ fn has_path_structure(exe: &OsStr) -> bool {
 /// instead of `Path::extension()`, so stemless dotfiles like `C:\dir\.bat` and `.cmd` (where
 /// `Path::extension()` returns `None` yet `CreateProcessInternalW` still launches `cmd.exe`) are
 /// caught identically to Rust stdlib's `has_bat_extension`.
-fn is_batch_file(exe: &OsStr) -> bool {
+pub(crate) fn is_batch_file(exe: &OsStr) -> bool {
     let units: Vec<u16> = exe.encode_wide().collect();
     let mut end = units.len();
     while end > 0 && (units[end - 1] == u16::from(b'.') || units[end - 1] == u16::from(b' ')) {
@@ -683,7 +697,9 @@ fn is_batch_file(exe: &OsStr) -> bool {
 
 /// Appends one argument for `cmd.exe /d /v:off /c "..."` wrapped in double quotes, rejecting
 /// characters (`\0`, `\r`, `\n`, `"`, `%`) that can split commands, break `cmd.exe` quote parity,
-/// or expand environment variables (CVE-2024-24576 / BatBadBut).
+/// or expand environment variables (CVE-2024-24576 / BatBadBut). Backslashes before the closing quote are
+/// doubled: the program a script hands its arguments to (`code.cmd`, `npm.cmd`) reads `\"` as a quote within
+/// the argument, and the arguments after it as part of it.
 fn append_bat_arg(arg: &OsStr, line: &mut Vec<u16>) -> io::Result<()> {
     if arg.encode_wide().any(|u| matches!(u, 0 | 0x0a | 0x0d | 0x22 | 0x25)) {
         return Err(io::Error::new(
@@ -693,6 +709,8 @@ fn append_bat_arg(arg: &OsStr, line: &mut Vec<u16>) -> io::Result<()> {
     }
     line.push(u16::from(b'"'));
     line.extend(arg.encode_wide());
+    let trailing_backslashes = arg.as_encoded_bytes().iter().rev().take_while(|&&b| b == b'\\').count();
+    line.extend(std::iter::repeat_n(u16::from(b'\\'), trailing_backslashes));
     line.push(u16::from(b'"'));
     Ok(())
 }
@@ -807,8 +825,7 @@ fn anchor_to_cwd(path: &Path, child_cwd: Option<&Path>) -> Option<PathBuf> {
         if rest.contains(&u16::from(b':')) {
             return None;
         }
-        return (drive_letter(cwd_drive_slice) == Some(path_drive))
-            .then(|| cwd.join(std::ffi::OsString::from_wide(rest)));
+        return (drive_letter(cwd_drive_slice) == Some(path_drive)).then(|| cwd.join(OsString::from_wide(rest)));
     }
     // Single leading separator (`\tool` or `/tool`): anchor to `child_cwd`'s drive (`C:\tool`).
     // Double leading separators (`\\foo`, `//foo`, `\/foo`, `/\foo`) are malformed UNC paths and
@@ -820,42 +837,38 @@ fn anchor_to_cwd(path: &Path, child_cwd: Option<&Path>) -> Option<PathBuf> {
         if drive_letter(cwd_drive_slice).is_some() {
             let mut rooted = cwd_drive_slice[..2].to_vec();
             rooted.extend_from_slice(&units);
-            return Some(PathBuf::from(std::ffi::OsString::from_wide(&rooted)));
+            return Some(PathBuf::from(OsString::from_wide(&rooted)));
         }
         return None;
     }
     Some(cwd.join(path))
 }
 
-/// Checks `base` as a regular file, then tries appending each validated `.ext` entry in
-/// `extensions` (preserving any dots already in `base`, e.g. `python3.12` -> `python3.12.EXE`).
-fn probe_with_pathext(base: &Path, extensions: &OsStr) -> Option<std::ffi::OsString> {
-    let base_os = base.as_os_str();
-    if base.is_file() {
-        return Some(base_os.to_owned());
-    }
-    for ext in std::env::split_paths(extensions) {
-        let ext_os = ext.as_os_str();
-        let Some(ext_str) = ext_os.to_str() else {
-            continue;
-        };
-        if !is_valid_pathext(ext_str) {
-            continue;
-        }
-        let mut with_ext = base_os.to_owned();
-        with_ext.push(ext_os);
-        if Path::new(&with_ext).is_file() {
-            return Some(with_ext);
-        }
-    }
-    None
+/// Finds the regular file `base` names: with a validated `.ext` entry of `extensions` appended (preserving
+/// any dots already in `base`, e.g. `python3.12` -> `python3.12.EXE`), or `base` itself, which comes first
+/// only when it already ends in one of them. A file without one is not a program to Windows: npm installs
+/// `npm`, a script for Unix shells that `CreateProcessW` refuses, beside the `npm.cmd` that `npm` means here.
+fn probe_with_pathext(base: &Path, extensions: &OsStr) -> Option<OsString> {
+    let exact = base.as_os_str();
+    let lowercase = exact.to_ascii_lowercase();
+    let extensions: Vec<OsString> = std::env::split_paths(extensions)
+        .filter(|ext| ext.to_str().is_some_and(is_valid_pathext))
+        .map(PathBuf::into_os_string)
+        .collect();
+    let has_extension = extensions
+        .iter()
+        .any(|ext| lowercase.as_encoded_bytes().ends_with(ext.to_ascii_lowercase().as_encoded_bytes()));
+    let mut names: Vec<OsString> =
+        extensions.iter().map(|ext| [exact, ext.as_os_str()].into_iter().collect()).collect();
+    names.insert(if has_extension { 0 } else { names.len() }, exact.to_owned());
+    names.into_iter().find(|name| Path::new(name).is_file())
 }
 
 /// Program search across `PATH` + `PATHEXT`: paths with separators/prefixes are anchored to the
 /// child's resolved working directory (never the broker's CWD) and checked directly as files (with
 /// `PATHEXT` fallback), while bare names search non-empty `PATH` entries (also anchored to the
 /// child's `cwd` when relative) with validated `PATHEXT` extensions (regular files only).
-fn search_path(cmd: &CommandBuilder, exe: &OsStr) -> Option<std::ffi::OsString> {
+fn search_path(cmd: &CommandBuilder, exe: &OsStr) -> Option<OsString> {
     if !has_normal_final_segment(exe) {
         return None;
     }
@@ -920,28 +933,41 @@ pub(crate) fn append_quoted(arg: &OsStr, line: &mut Vec<u16>) {
 /// registry's as `portable-pty` does), sorted in Win32 case-insensitive uppercase UTF-16 order
 /// (`A`-`Z` before `_`, as `CreateProcessW`'s `CREATE_UNICODE_ENVIRONMENT` requires), each
 /// `KEY=VALUE` NUL-terminated, and the block terminated by one more NUL. Rejects empty keys,
-/// interior NULs in keys or values, and `'='` after byte 0 of a key (preserving Windows per-drive
+/// interior NULs in keys or values, and `'='` after the first unit of a key (preserving Windows per-drive
 /// `=C:` hidden variables).
-fn environment_block(cmd: &CommandBuilder) -> io::Result<Vec<u16>> {
-    let mut entries: Vec<(&str, &str)> = cmd.iter_full_env_as_str().collect();
-    entries.sort_by(|(a, _), (b, _)| a.to_uppercase().encode_utf16().cmp(b.to_uppercase().encode_utf16()));
+///
+/// `CommandBuilder` lists only the variables whose name and value are valid Unicode, which Windows does not
+/// require (a path can hold half a surrogate pair). The others are asked for by name: `inherited` is the names
+/// of this process's variables.
+fn environment_block(cmd: &CommandBuilder, inherited: impl Iterator<Item = OsString>) -> io::Result<Vec<u16>> {
+    let not_unicode: Vec<(OsString, &OsStr)> = inherited
+        .filter_map(|key| cmd.get_env(&key).map(|value| (key, value)))
+        .filter(|(key, value)| key.to_str().is_none() || value.to_str().is_none())
+        .collect();
+    let mut entries: Vec<(&OsStr, &OsStr)> =
+        cmd.iter_full_env_as_str().map(|(key, value)| (OsStr::new(key), OsStr::new(value))).collect();
+    entries.extend(not_unicode.iter().map(|(key, value)| (key.as_os_str(), *value)));
+    entries.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase().encode_utf16().collect::<Vec<u16>>());
+    let equals = u16::from(b'=');
     let mut block = Vec::new();
     for (key, value) in entries {
-        if key.is_empty() || key == "=" || key.contains('\0') || key.as_bytes()[1..].contains(&b'=') {
+        let name: Vec<u16> = key.encode_wide().collect();
+        let after_first = name.get(1..).unwrap_or_default();
+        if name.is_empty() || name == [equals] || name.contains(&0) || after_first.contains(&equals) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("environment variable name {key:?} is invalid"),
             ));
         }
-        if value.contains('\0') {
+        if value.encode_wide().any(|unit| unit == 0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("environment variable {key:?} value contains a NUL"),
             ));
         }
-        block.extend(key.encode_utf16());
-        block.push(u16::from(b'='));
-        block.extend(value.encode_utf16());
+        block.extend(name);
+        block.push(equals);
+        block.extend(value.encode_wide());
         block.push(0);
     }
     if block.is_empty() {
@@ -955,11 +981,21 @@ fn environment_block(cmd: &CommandBuilder) -> io::Result<Vec<u16>> {
 /// The child's resolved working directory as `portable-pty` chose it: the configured one if it is
 /// a directory, else `%USERPROFILE%` if that is, made strictly absolute via Win32 `GetFullPathNameW`
 /// (`std::path::absolute`) so drive-relative values like `C:` or `C:subdir` are never left relative.
+///
+/// `\\?\C:\proj`, which is how `fs::canonicalize` writes `C:\proj`, becomes `C:\proj`: `cmd.exe` takes a
+/// directory that starts with `\\` for a network path, which it cannot start in, and starts in
+/// `C:\Windows` instead. It stays as it is when the plain form would name something else
+/// (`\\?\C:\ends.in.dot.`).
 fn resolved_child_cwd(cmd: &CommandBuilder) -> Option<PathBuf> {
     let is_dir = |dir: &&OsStr| Path::new(dir).is_dir();
     let home = cmd.get_env("USERPROFILE").filter(is_dir);
-    let configured = cmd.get_cwd().map(std::ffi::OsString::as_os_str).filter(is_dir);
+    let configured = cmd.get_cwd().map(OsString::as_os_str).filter(is_dir);
     let dir = configured.or(home)?;
+    let units: Vec<u16> = dir.encode_wide().collect();
+    let plain = PathBuf::from(OsString::from_wide(strip_verbatim_prefix(&units)));
+    if std::path::absolute(&plain).is_ok_and(|abs| abs.as_os_str() == plain.as_os_str()) {
+        return Some(plain);
+    }
     let abs = std::path::absolute(dir).ok()?;
     abs.is_absolute().then_some(abs)
 }
@@ -971,7 +1007,7 @@ fn current_directory(cmd: &CommandBuilder) -> Option<Vec<u16>> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
     use apack_proto::types::{CellPx, GridSize};
@@ -1105,13 +1141,14 @@ mod tests {
 
         let mut env_cmd = CommandBuilder::new("cmd.exe");
         env_cmd.env_clear();
-        assert_eq!(environment_block(&env_cmd).expect("empty"), vec![0, 0], "an empty block is two NULs");
+        let no_names = || std::iter::empty::<OsString>();
+        assert_eq!(environment_block(&env_cmd, no_names()).expect("empty"), vec![0, 0], "an empty block is two NULs");
         env_cmd.env("_VAR", "3");
         env_cmd.env("B_VAR", "2");
         env_cmd.env("a_var", "1");
         env_cmd.env("A_VAR", "one");
         env_cmd.env("=C:", r"C:\");
-        let block = String::from_utf16(&environment_block(&env_cmd).expect("block")).expect("utf-16");
+        let block = String::from_utf16(&environment_block(&env_cmd, no_names()).expect("block")).expect("utf-16");
         assert_eq!(
             block, "=C:=C:\\\0A_VAR=one\0B_VAR=2\0_VAR=3\0\0",
             "case-insensitive keys, drive vars kept, last write wins, uppercase UTF-16 sorted (A-Z before _), double NUL"
@@ -1122,11 +1159,27 @@ mod tests {
             bad_env.env_clear();
             bad_env.env(k, v);
             assert_eq!(
-                environment_block(&bad_env).expect_err("invalid env").kind(),
+                environment_block(&bad_env, no_names()).expect_err("invalid env").kind(),
                 io::ErrorKind::InvalidInput,
                 "must reject ({k:?}, {v:?})"
             );
         }
+
+        // Half a surrogate pair is no Unicode, but a variable (or a path in one) may hold it.
+        let half_pair = [u16::from(b'x'), 0xD800];
+        let half_pair_text = OsString::from_wide(&half_pair);
+        let mut not_unicode = CommandBuilder::new("cmd.exe");
+        not_unicode.env_clear();
+        not_unicode.env("B", &half_pair_text);
+        not_unicode.env(&half_pair_text, "named");
+        not_unicode.env("A", "plain");
+        let names = ["A", "B", "REMOVED"].map(OsString::from).into_iter().chain([half_pair_text]);
+        let mut expected: Vec<u16> = "A=plain\0B=".encode_utf16().collect();
+        expected.extend(half_pair);
+        expected.push(0);
+        expected.extend(half_pair);
+        expected.extend("=named\0\0".encode_utf16());
+        assert_eq!(environment_block(&not_unicode, names).expect("block"), expected);
 
         let dir = std::env::temp_dir();
         let mut cwd_cmd = CommandBuilder::new("cmd.exe");
@@ -1145,6 +1198,9 @@ mod tests {
         let missing = dir.path().join(BUNDLED_CONPTY);
         let err = load_conpty_from(&missing).err().expect("must refuse a missing conpty.dll");
         assert!(err.contains("conpty.dll") && err.contains("missing"), "unhelpful error: {err}");
+        std::fs::copy(bundled_conpty_path().expect("path"), &missing).expect("copy the DLL without its console host");
+        let err = load_conpty_from(&missing).err().expect("must refuse conpty.dll without OpenConsole.exe");
+        assert!(err.contains("OpenConsole.exe") && err.contains("missing"), "unhelpful error: {err}");
         assert!(bundled_conpty_path().expect("path").ends_with(BUNDLED_CONPTY));
         prepare_conpty_host().expect("the bundled conpty.dll sits beside this test executable");
     }
@@ -1225,6 +1281,63 @@ mod tests {
             std::fs::canonicalize(&got).expect("canon"),
             std::fs::canonicalize(base.path().join("rel")).expect("canon")
         );
+    }
+
+    /// `fs::canonicalize`'s form of a drive path is given to the child in its plain form, unless that names
+    /// something else.
+    #[test]
+    fn a_verbatim_working_directory_is_given_in_its_plain_form() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let verbatim = std::fs::canonicalize(base.path()).expect("canon");
+        let plain = verbatim.to_str().expect("utf-8").strip_prefix(r"\\?\").expect("verbatim").to_owned();
+        let resolved = |dir: &Path| {
+            let mut cmd = CommandBuilder::new("cmd.exe");
+            cmd.env_clear();
+            cmd.cwd(dir);
+            resolved_child_cwd(&cmd)
+        };
+        assert_eq!(resolved(&verbatim), Some(PathBuf::from(&plain)));
+        assert_eq!(resolved(Path::new(&plain)), Some(PathBuf::from(&plain)), "a plain path stays as it is");
+        // Only in its verbatim form does a path keep a trailing dot.
+        let dotted = verbatim.join("ends.in.dot.");
+        std::fs::create_dir(&dotted).expect("mkdir");
+        assert_eq!(resolved(&dotted), Some(dotted.clone()));
+        std::fs::remove_dir(&dotted).expect("rmdir");
+    }
+
+    /// A broker started in a new process group (`spawn_detached`) ignores Ctrl+C, which is stood in for here by
+    /// asking for the same. Its sessions do not.
+    #[test]
+    fn ctrl_c_interrupts_a_program_of_a_broker_that_was_started_ignoring_it() {
+        // SAFETY: without a handler routine this only sets whether this process ignores Ctrl+C.
+        assert_ne!(unsafe { SetConsoleCtrlHandler(None, 1) }, 0);
+        prepare_conpty_host().expect("prepare");
+        let mut ping = config(&["-n", "60", "127.0.0.1"]);
+        ping.shell = Some("ping.exe".to_owned());
+        let mut spawned = spawn(&ping).expect("spawn");
+        let mut writer = spawned.master.master.take_writer().expect("writer");
+        let mut reader = spawned.master.master.try_clone_reader().expect("reader");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                let _ = tx.send(buf[..n].to_vec());
+            }
+        });
+        // Its first line names the address, and it is ready to be interrupted by then.
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !String::from_utf8_lossy(&seen).contains("127.0.0.1") {
+            let left = deadline.saturating_duration_since(Instant::now());
+            seen.extend(rx.recv_timeout(left).expect("ping's first line"));
+        }
+        writer.write_all(b"\x03").expect("Ctrl+C");
+        writer.flush().expect("flush");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while spawned.child.try_wait().expect("try_wait").is_none() {
+            assert!(Instant::now() < deadline, "Ctrl+C did not end ping");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// LOW: after `prepare_conpty_host`, a DLL loaded by bare name is no longer looked for in the
@@ -1337,8 +1450,9 @@ mod tests {
 
         drop(tree);
         assert!(has_exited(&grandchild_handle, 10_000).expect("wait grandchild"), "grandchild outlived its tree");
-        // The job ended the leader too (ping's 30 s would outlast the test's deadline otherwise).
-        spawned.child.wait().expect("wait child");
+        // The job ended the leader too (ping's 30 s would outlast the test's deadline otherwise), and not as
+        // if it had succeeded.
+        assert_eq!(spawned.child.wait().expect("wait child").exit_code(), 1);
     }
 
     /// Medium 21: a child that exits at once still had its tree: it was in the job from its first
@@ -1614,6 +1728,7 @@ mod tests {
             ".cmd",
             "C:\\a\\run.bat.",
             "C:\\a\\run.cmd ",
+            "C:\\a\\run.cmd. ",
         ] {
             assert!(is_batch_file(OsStr::new(bat)), "must detect batch {bat:?}");
         }
@@ -1628,6 +1743,13 @@ mod tests {
         let mut quoted_bat = Vec::new();
         append_bat_arg(OsStr::new("build&calc.exe"), &mut quoted_bat).expect("safe bat arg");
         assert_eq!(String::from_utf16_lossy(&quoted_bat), "\"build&calc.exe\"");
+        for (arg, expected) in
+            [(r"C:\my dir\", r#""C:\my dir\\""#), (r"\\", r#""\\\\""#), (r"a\b", r#""a\b""#), ("", "\"\"")]
+        {
+            let mut line = Vec::new();
+            append_bat_arg(OsStr::new(arg), &mut line).expect("safe bat arg");
+            assert_eq!(String::from_utf16_lossy(&line), expected);
+        }
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let dotted = tmp.path().join("python3.12.EXE");
@@ -1671,6 +1793,19 @@ mod tests {
         let explicit_no_ext = tmp.path().join("mytool");
         let found_explicit = search_path(&cmd, explicit_no_ext.as_os_str()).expect("mytool.CMD");
         assert_eq!(Path::new(&found_explicit), explicit.as_path());
+
+        // As npm installs itself: a script for Unix shells beside the batch file. The name without an
+        // extension means the batch file; a name that has one, in whatever case, means itself.
+        std::fs::write(tmp.path().join("npm"), b"#!/bin/sh").expect("write npm");
+        std::fs::write(tmp.path().join("npm.CMD"), b"@echo off").expect("write npm.CMD");
+        std::fs::write(tmp.path().join("npm.cmd.EXE"), b"trap").expect("write npm.cmd.EXE");
+        for (name, expected) in [("npm", "npm.CMD"), ("npm.cmd", "npm.cmd"), ("npm.CMD", "npm.CMD")] {
+            let found = search_path(&cmd, OsStr::new(name)).expect("npm");
+            assert_eq!(Path::new(&found), tmp.path().join(expected).as_path());
+        }
+        // One that only exists without an extension is still found, for `CreateProcessW` to judge.
+        std::fs::write(tmp.path().join("bare"), b"stub").expect("write bare");
+        assert_eq!(search_path(&cmd, OsStr::new("bare")), Some(tmp.path().join("bare").into_os_string()));
 
         // Explicit path that already names an existing regular file resolves directly.
         let found_exact = search_path(&cmd, explicit.as_os_str()).expect("exact mytool.CMD");

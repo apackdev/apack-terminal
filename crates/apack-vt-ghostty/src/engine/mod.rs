@@ -7,6 +7,10 @@ mod ffi_queries;
 mod render;
 pub use render::NAMED_PROBE_ABANDON;
 mod snapshot;
+pub use snapshot::KeyframeExport;
+mod snapshot_cut;
+#[cfg(test)]
+mod snapshot_cut_tests;
 mod vt_impl;
 
 use std::cell::{Cell, RefCell};
@@ -30,7 +34,7 @@ pub(crate) use callbacks::copy_ghostty_string_capped;
 pub(crate) use callbacks::{escape_osc633_field, ffi_guard, sanitize_osc633_body};
 #[cfg(test)]
 pub(crate) use ffi_queries::{
-    checked_image_placement, clamp_row_cols, cols_aware_batch_rows, commit_resize_state, decode_osc7_cwd,
+    checked_image_placement, clamp_row_cols, cols_aware_batch_rows, commit_resize_state, decode_cwd,
     resolve_drawn_pixel_size,
 };
 pub(crate) use ffi_queries::{read_grapheme_codepoints, resolve_reconciled_size, safe_row_col_limit};
@@ -104,7 +108,8 @@ pub struct GhosttyConfig {
     pub size: GridSize,
     /// Initial cell pixel size (`0x0` for headless).
     pub cell_px: CellPx,
-    /// Scrollback line cap (`0` disables scrollback).
+    /// About how many lines of history to keep: the library drops them by whole pages, so it can hold more or
+    /// fewer, and keeps some even for `0`.
     pub scrollback_lines: usize,
     /// Whether Kitty graphics are accepted (`false` sets image storage limit to 0).
     pub allow_images: bool,
@@ -112,6 +117,9 @@ pub struct GhosttyConfig {
     pub terminfo_name: String,
     /// Optional shared broker-wide deduplicated [`ImageStore`].
     pub image_store: Option<Arc<Mutex<ImageStore>>>,
+    /// This machine's name, which shells put in the directories they report: one reported with any other
+    /// is on another machine. Empty if not known.
+    pub host_name: String,
 }
 
 impl GhosttyConfig {
@@ -124,6 +132,7 @@ impl GhosttyConfig {
             allow_images: true,
             terminfo_name: String::from("xterm-256color"),
             image_store: None,
+            host_name: String::new(),
         }
     }
 }
@@ -138,6 +147,8 @@ struct CallbackState {
     rows: u16,
     cell_px: CellPx,
     first_active_line: u64,
+    /// [`GhosttyConfig::host_name`].
+    host_name: String,
 }
 
 struct CallbackBox(NonNull<CallbackState>);
@@ -774,6 +785,22 @@ pub(super) struct KittyTransfers {
     aborted: u64,
 }
 
+/// Where the active screen's images stood when [`GhosttyEngine::images_moved`] last read their cells, and
+/// what tells it that they may have moved since.
+#[derive(Default)]
+struct ImagesSeen {
+    /// Hash of every image's line and column.
+    cells: u64,
+    /// Whether any image starts on the screen: one that starts in the history stays on its line.
+    on_screen: bool,
+    epoch: u64,
+    first_active_line: u64,
+    /// The render state's generation of the placements in view.
+    placements_gen: u64,
+    #[cfg(test)]
+    reads: u64,
+}
+
 /// `libghostty-vt` terminal emulator implementing [`VtEngine`].
 ///
 /// Field safety: `Drop` explicitly frees `anchors`, `active_top`, `render_rows`, `render_state`, and
@@ -804,6 +831,7 @@ pub struct GhosttyEngine {
     /// Last raw `libghostty-vt` Kitty graphics generation observed on `self.handle` (used to drive
     /// monotonic `self.gens.images` even across `restore_snapshot` handle swaps).
     raw_images_gen: u64,
+    images_seen: ImagesSeen,
     dirty_rows: BTreeSet<u16>,
     scroll_delta: i32,
     full_dirty: bool,
@@ -845,6 +873,9 @@ pub struct GhosttyEngine {
     placement_total_scans: Cell<u64>,
     /// Kitty transfers in flight, per screen ([`KittyTransfers`]).
     kitty: KittyTransfers,
+    /// Blobs of the image pixels the last keyframe left out of its snapshot, by the head of their
+    /// record there: the next one need not encode them again.
+    elided_blobs: RefCell<HashMap<[u8; snapshot_cut::ElidedPixels::HEAD], BlobHash>>,
     callbacks: CallbackBox,
 }
 
@@ -928,6 +959,7 @@ impl GhosttyEngine {
             rows: config.size.rows.get(),
             cell_px: config.cell_px,
             first_active_line: 0,
+            host_name: config.host_name,
         });
         let image_store = config.image_store.unwrap_or_else(|| Arc::new(Mutex::new(ImageStore::default())));
 
@@ -954,6 +986,7 @@ impl GhosttyEngine {
             palette: PaletteOverrides::default(),
             gens: VtGenerations::default(),
             raw_images_gen: 0,
+            images_seen: ImagesSeen::default(),
             dirty_rows: BTreeSet::new(),
             scroll_delta: 0,
             full_dirty: true,
@@ -975,6 +1008,7 @@ impl GhosttyEngine {
             #[cfg(test)]
             placement_total_scans: Cell::new(0),
             kitty: KittyTransfers::default(),
+            elided_blobs: RefCell::new(HashMap::new()),
             callbacks,
         };
         engine.configure_handle(engine.handle, false)?;
@@ -1130,6 +1164,11 @@ impl GhosttyEngine {
     #[cfg(test)]
     pub(crate) fn continuation_buf_for_test(&self, max_bytes: usize) -> Option<Vec<u8>> {
         ffi_queries::read_continuation_buf(self.handle, max_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_cell_reads(&self) -> u64 {
+        self.images_seen.reads
     }
 
     #[cfg(test)]

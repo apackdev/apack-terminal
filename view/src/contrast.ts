@@ -20,7 +20,7 @@ export function contrastRatio(a: number, b: number): number {
 }
 
 /** Blends `color` toward `target` by `amount` from 0 (unchanged) to 1 (the target) */
-function blend(color: number, target: number, amount: number): number {
+export function blend(color: number, target: number, amount: number): number {
   const mix = (shift: number) => Math.round(((color >> shift) & 0xff) * (1 - amount) + ((target >> shift) & 0xff) * amount)
   return (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }

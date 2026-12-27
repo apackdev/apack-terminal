@@ -26,7 +26,6 @@ import {
 } from '../wire/messages.ts'
 import {
   CONTROL_STREAM_ID,
-  DEFAULT_WORD_DELIMITERS,
   PUSH_REQ_ID,
   SubFlags,
   type CellPos,
@@ -46,6 +45,7 @@ import {
   type PackedRow,
   type PasteOutcome,
   type PointerInput,
+  type RecordingState,
   type SearchPatch,
   type SearchSnapshot,
   type SearchRegistration,
@@ -55,6 +55,7 @@ import {
   type SourceSink,
   type StatusRecord,
   type TerminalSource,
+  type TextCursor,
   type ViewportHint,
   type WaitCondition,
   type WaitOutcome,
@@ -88,8 +89,18 @@ export class DisconnectedError extends Error {
 
 export interface ConnectOptions {
   readonly clientName?: string
-  /** Optional 32-byte shared secret for mutual HMAC-SHA256 authentication. */
+  /**
+   * Optional 32-byte shared secret for mutual HMAC-SHA256 authentication: the SHA-256 of the UTF-8 bytes of
+   * the broker's `APACK_TERMINAL_AUTH_KEY`, `sha256(new TextEncoder().encode(key))`.
+   */
   readonly authSecret?: Uint8Array
+  /**
+   * How long the broker may take to complete the handshake before `connect` closes the transport and
+   * rejects, in milliseconds. Defaults to 10 s, the broker's own limit. Raise it for a transport that is
+   * still opening when `connect` is called, such as an SSH command that may ask for a passphrase first, to
+   * `Infinity` to wait for as long as that takes.
+   */
+  readonly handshakeTimeoutMs?: number
   /** Optional deterministic nonce supplier (defaults to `crypto.getRandomValues`). */
   readonly nonce?: () => Uint8Array
   /** Optional monotonic millisecond clock for BDP RTT EWMA (defaults to `performance.now`). */
@@ -160,6 +171,12 @@ const ADAPTIVE_MAX_FRAMES = 4
 const DEFAULT_MAX_BYTES = 262_144
 const IMAGE_PIPELINE_WINDOW = 8
 const MAX_IMAGE_BLOB_BYTES = 65 * 1024 * 1024
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000
+/** The longest a timer waits. One set for longer goes off at once. */
+const MAX_TIMER_MS = 0x7fff_ffff
+
+/** The longest text `textOf`, `textOfRect` and `commandOutput` return, in UTF-16 code units. Past it they reject. */
+export const MAX_TEXT_LENGTH = 64 * 1024 * 1024
 
 function defaultOnCallbackError(error: unknown): void {
   queueMicrotask(() => {
@@ -334,7 +351,9 @@ export class TerminalClient {
         if (item.kind === 'fin') {
           throw new DisconnectedError('broker sent FIN during handshake')
         }
-        if (item.header.streamId !== CONTROL_STREAM_ID || item.header.reqId !== expectedReqId) {
+        // The broker reports a timeout or a malformed frame as a push, which answers no request.
+        const answers = item.header.reqId === expectedReqId || item.msg.kind === 'error'
+        if (item.header.streamId !== CONTROL_STREAM_ID || !answers) {
           throw new WireError(
             'InvalidValue',
             `unexpected handshake header (stream=${item.header.streamId}, req=${item.header.reqId})`,
@@ -365,6 +384,12 @@ export class TerminalClient {
         handshakeReject = reject
       })
     }
+
+    const timeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS
+    const timeout = setTimeout(() => {
+      failEarly(new DisconnectedError(`broker did not complete the handshake within ${timeoutMs} ms`))
+      safeCloseTransport(stream)
+    }, Math.min(timeoutMs, MAX_TIMER_MS))
 
     try {
       // 1. Send Hello (reqId = 1)
@@ -411,7 +436,7 @@ export class TerminalClient {
 
       const client = new TerminalClient(
         stream,
-        first.wordDelimiters || DEFAULT_WORD_DELIMITERS,
+        first.wordDelimiters,
         first.capabilities,
         nowMs,
         onCallbackError,
@@ -436,6 +461,8 @@ export class TerminalClient {
       unsubClose()
       safeCloseTransport(stream)
       throw err
+    } finally {
+      clearTimeout(timeout)
     }
   }
 
@@ -890,7 +917,10 @@ export class TerminalClient {
       if (reply.kind !== 'attached') throw new WireError('InvalidTag', `expected attached, got ${reply.kind}`)
       return source
     } catch (err) {
-      this.streams.delete(streamId)
+      // An error reply left nothing attached. Any other failure may have come after the broker attached
+      // the stream, such as a reply that does not decode, so the broker is told to let go of it.
+      if (err instanceof BrokerError) this.streams.delete(streamId)
+      else this.detachStream(streamId)
       throw err
     }
   }
@@ -958,14 +988,39 @@ interface Subscription {
   readonly sink: SourceSink
   readonly manualAck: boolean
   active: boolean
+  /** Whether it has yet to be given the screen the frames before it joined added up to. */
+  joining: boolean
   owedAckSeq: number
   pendingEnded: SessionEvent | null
+}
+
+function isAfter(a: CellPos, b: CellPos): boolean {
+  return a.line > b.line || (a.line === b.line && a.col > b.col)
+}
+
+function withPage(text: string, page: string): string {
+  if (text.length + page.length > MAX_TEXT_LENGTH) {
+    throw new WireError('LimitExceeded', `text is longer than ${MAX_TEXT_LENGTH} UTF-16 code units`)
+  }
+  return text + page
+}
+
+/** SHA-256 off the page's thread where WebCrypto exists (a secure context), and on it elsewhere. */
+async function sha256Of(bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
+  const subtle = globalThis.crypto?.subtle as SubtleCrypto | undefined
+  return subtle ? new Uint8Array(await subtle.digest('SHA-256', bytes)) : sha256(bytes)
 }
 
 /** Line numbers count from the top of one screen, so a screen change makes the ones a view holds name other rows. */
 function withoutCommandLines(record: CommandRecord): CommandRecord {
   if (record.promptLine === null && record.outputLine === null && record.endLine === null) return record
   return { ...record, promptLine: null, outputLine: null, endLine: null }
+}
+
+/** Someone who subscribed after the stream had ended. */
+interface ReplayReader {
+  readonly sink: SourceSink
+  joining: boolean
 }
 
 interface InitialHandoff {
@@ -999,7 +1054,12 @@ type QueuedDelivery =
 export class BrokerSessionSource implements TerminalSource {
   private readonly subs = new Set<Subscription>()
   private readonly bufferedFrames: FrameUpdate[] = []
-  private replayReaders?: Set<{ sink: SourceSink }>
+  /**
+   * The screen every frame delivered so far adds up to, as one full sync. A subscriber that joins later is
+   * given it first, because the broker sends only what changes.
+   */
+  private screen: FrameUpdate | null = null
+  private replayReaders?: Set<ReplayReader>
   // Attach and the first pushes can share a read. Hold side effects only until the first subscriber.
   // Frame sequence numbers keep them in order even when newer frames supersede buffered frames.
   private handoff: InitialHandoff | null = { events: [], payloadBytes: 0, closeAfterExit: null }
@@ -1012,9 +1072,14 @@ export class BrokerSessionSource implements TerminalSource {
   private draining = false
   private lastSeq = 0
   private lastAckedSeq = 0
+  /** The frames the last ack granted, or `null` before the first. */
+  private grantedFrames: number | null = null
   private lastFrameAtMs: number | null = null
   private ewmaIntervalMs = 16
   private visible: boolean
+  /** The hint each visible view sent last, the latest at the end. The broker sees one view per stream. */
+  private readonly hints = new Map<symbol | undefined, ViewportHint>()
+  private sentHint: ViewportHint | null = null
   private everGrantedCredit: boolean
   private disposed = false
   /**
@@ -1035,6 +1100,7 @@ export class BrokerSessionSource implements TerminalSource {
   } | null | undefined
   private endedEvent: SessionEvent | null = null
   private _initialStatuses: readonly StatusRecord[] = []
+  private _recording: RecordingState | undefined
 
   constructor(
     private readonly client: TerminalClient,
@@ -1063,6 +1129,10 @@ export class BrokerSessionSource implements TerminalSource {
 
   get initialCommandEpoch(): number | undefined {
     return this._initialCommandEpoch
+  }
+
+  get recording(): RecordingState | undefined {
+    return this._recording
   }
 
   /** @internal Populated by `TerminalClient.attachSession` from the `Attached` reply. */
@@ -1179,10 +1249,17 @@ export class BrokerSessionSource implements TerminalSource {
     }
     if (frame) {
       this.bufferedFrames.shift()
+      this.addToScreen(frame)
       return { kind: 'frame', frame }
     }
     this.handoff = null
     return undefined
+  }
+
+  /** Adds a frame that is about to be delivered to `screen`. */
+  private addToScreen(frame: FrameUpdate): void {
+    const merged = this.screen === null ? frame : coalesceFrameUpdate(this.screen, frame)
+    this.screen = { ...merged, palette: frame.palette ?? this.screen?.palette ?? null, scrollDelta: 0, fullSync: true }
   }
 
   private pushBufferedFrame(frame: FrameUpdate): void {
@@ -1215,6 +1292,19 @@ export class BrokerSessionSource implements TerminalSource {
     try {
       while (!this.disposed) {
         if (this.subs.size > 0) {
+          const joined = [...this.subs].find((sub) => sub.joining)
+          if (joined) {
+            joined.joining = false
+            if (this.screen) {
+              try {
+                // No ack is owed for it: the broker waits for the frames it is made of, not for this one.
+                joined.sink.onFrame(this.screen)
+              } catch (err) {
+                this.onCallbackError(err)
+              }
+            }
+            continue
+          }
           const buffered = this.nextBuffered()
           if (buffered) {
             this.forEachActiveSub((sub) => {
@@ -1246,6 +1336,7 @@ export class BrokerSessionSource implements TerminalSource {
             break
           case 'frame':
             if (this.subs.size > 0) {
+              this.addToScreen(item.frame)
               this.forEachActiveSub((sub) => this.deliverFrame(sub, item.frame))
             } else {
               this.pushBufferedFrame(item.frame)
@@ -1330,7 +1421,7 @@ export class BrokerSessionSource implements TerminalSource {
       case 'commandsReply':
         // Ordered after the last frame and before Exited. Install silently so
         // finalCommands() can reconcile once, even for a late mount.
-        this.replaceCommandHistory(msg.commands, false)
+        this.replaceCommandHistory(msg.commands)
         break
       case 'output':
       case 'outputDropped':
@@ -1391,6 +1482,8 @@ export class BrokerSessionSource implements TerminalSource {
       case 'commandStarted':
       case 'commandFinished':
       case 'cwdChanged':
+      case 'recording':
+        if (msg.kind === 'recording') this._recording = msg.state
         if (msg.kind === 'commandStarted' || msg.kind === 'commandFinished') {
           // A screen change can overtake a queued finish, whose lines are then the
           // old screen's. An event carries no epoch, so a finish that names the
@@ -1422,7 +1515,7 @@ export class BrokerSessionSource implements TerminalSource {
         // Without SUB_RAW_OUTPUT, `exited` is the final frame on this stream (no trailing
         // `streamClosed` follows): dispose locally while retaining any unconsumed final frame
         // and `endedEvent` for late `subscribe()` callers, without emitting a synthetic `streamClosed`.
-        const event = msg as SessionEvent
+        const event: SessionEvent = msg
         const terminal = onRawOutput === undefined
         if (this.draining) {
           this.liveQueue.push({ kind: 'exited', event, terminal })
@@ -1498,16 +1591,16 @@ export class BrokerSessionSource implements TerminalSource {
   // A callback may subscribe another reader before the current delivery has finished. Let
   // that reader join this drain without taking the remaining frames away from its siblings.
   private replayClosed(sink: SourceSink, onSubscribed?: (unsubscribe: () => void) => void): () => void {
-    const readers = this.replayReaders ?? new Set<{ sink: SourceSink }>()
-    const reader = { sink }
+    const readers = this.replayReaders ?? new Set<ReplayReader>()
+    const reader: ReplayReader = { sink, joining: true }
     const unsubscribe = () => {
       if (readers.delete(reader) && readers.size === 0) this.handoff = null
     }
     readers.add(reader)
     const nested = this.replayReaders !== undefined
     this.replayReaders = readers
-    const deliver = (fn: (s: SourceSink) => void) => {
-      for (const item of [...readers]) {
+    const deliver = (fn: (s: SourceSink) => void, to: readonly ReplayReader[] = [...readers]) => {
+      for (const item of to) {
         if (!readers.has(item)) continue
         try {
           fn(item.sink)
@@ -1521,6 +1614,13 @@ export class BrokerSessionSource implements TerminalSource {
       if (nested) return unsubscribe
       const close = this.handoff?.closeAfterExit
       while (readers.size > 0) {
+        const joined = [...readers].find((item) => item.joining)
+        if (joined) {
+          joined.joining = false
+          const { screen } = this
+          if (screen) deliver((s) => s.onFrame(screen), [joined])
+          continue
+        }
         const item = this.nextBuffered()
         if (!item) break
         deliver((s) => item.kind === 'frame' ? s.onFrame(item.frame) : s.onEvent?.(item.event))
@@ -1552,6 +1652,7 @@ export class BrokerSessionSource implements TerminalSource {
       sink,
       manualAck: Boolean(options?.manualAck),
       active: true,
+      joining: true,
       owedAckSeq: 0,
       pendingEnded,
     }
@@ -1577,26 +1678,32 @@ export class BrokerSessionSource implements TerminalSource {
   ackFrame(seq: number): void {
     if (this.disposed) return
     const nextSeq = Math.max(this.lastAckedSeq, seq)
+    const credit = this.currentCredit()
+    const news = nextSeq !== this.lastAckedSeq || credit.maxFrames !== this.grantedFrames
     this.lastAckedSeq = nextSeq
+    this.grantedFrames = credit.maxFrames
     for (const sub of this.subs) {
       if (sub.owedAckSeq <= nextSeq) sub.owedAckSeq = 0
     }
-    const credit = this.currentCredit()
     if (credit.maxFrames > 0) this.everGrantedCredit = true
-    this.client.sendPush(this.streamId, {
-      kind: 'frameAck',
-      seq: nextSeq,
-      credit,
-    })
+    // Several views, and a hint beside a paint, can each ack one frame.
+    if (news) this.client.sendPush(this.streamId, { kind: 'frameAck', seq: nextSeq, credit })
     // Reconcile any newer frames whose subscriber threw after an earlier unacked frame succeeded.
     this.reconcileFrameCredit()
   }
 
-  sendViewportHint(hint: ViewportHint): void {
+  sendViewportHint(own: ViewportHint, view?: symbol): void {
     if (this.disposed) return
+    this.hints.delete(view)
+    if (own.visible) this.hints.set(view, own)
+    // Chosen as the broker chooses between streams: the focused view's, or else the latest.
+    const latest = [...this.hints.values()].reverse()
+    const hint = latest.find((h) => h.focused) ?? latest[0] ?? own
+    if (hint === this.sentHint) return
     const visibilityChanged = this.visible !== hint.visible
     this.visible = hint.visible
     this.client.sendPush(this.streamId, { kind: 'viewportHint', hint })
+    this.sentHint = hint
     // Send an out-of-band FrameAck when visibility changes if either:
     // - at least one frame has been observed (`lastSeq > 0`), or
     // - we attached hidden (`!everGrantedCredit`, so the broker cannot have sent frame 1 yet)
@@ -1697,18 +1804,30 @@ export class BrokerSessionSource implements TerminalSource {
     return reply.span
   }
 
-  async textOf(epoch: number, span: CellSpan): Promise<string> {
-    this.ensureActive()
-    const reply = await this.client.request(this.streamId, { kind: 'textOf', epoch, span })
-    if (reply.kind !== 'textReply') throw new WireError('InvalidTag', `expected textReply, got ${reply.kind}`)
-    return reply.text
+  textOf(epoch: number, span: CellSpan): Promise<string> {
+    return this.readText('textOf', epoch, span, (next) => next)
   }
 
-  async textOfRect(epoch: number, span: CellSpan): Promise<string> {
-    this.ensureActive()
-    const reply = await this.client.request(this.streamId, { kind: 'textOfRect', epoch, span })
-    if (reply.kind !== 'textReply') throw new WireError('InvalidTag', `expected textReply, got ${reply.kind}`)
-    return reply.text
+  textOfRect(epoch: number, span: CellSpan): Promise<string> {
+    return this.readText('textOfRect', epoch, span, (next) => ({ line: next.line, col: span.start.col }))
+  }
+
+  /** Reads a span's text page by page. `startOf` is where the rest of the span starts, given a page's `next`. */
+  private async readText(
+    kind: 'textOf' | 'textOfRect', epoch: number, span: CellSpan, startOf: (next: CellPos) => CellPos,
+  ): Promise<string> {
+    let text = ''
+    let start = span.start
+    for (;;) {
+      this.ensureActive()
+      const reply = await this.client.request(this.streamId, { kind, epoch, span: { start, end: span.end } })
+      if (reply.kind !== 'textReply') throw new WireError('InvalidTag', `expected textReply, got ${reply.kind}`)
+      text = withPage(text, reply.text)
+      if (reply.next === null) return text
+      const next = startOf(reply.next)
+      if (!isAfter(next, start)) throw new WireError('InvalidValue', 'text reply made no progress')
+      start = next
+    }
   }
 
   /**
@@ -1769,9 +1888,9 @@ export class BrokerSessionSource implements TerminalSource {
     }
   }
 
-  private replaceCommandHistory(records: readonly CommandRecord[], moved: boolean): void {
+  private replaceCommandHistory(records: readonly CommandRecord[]): void {
     this.commandHistory.clear()
-    for (const record of records) this.commandHistory.set(record.id, moved ? withoutCommandLines(record) : record)
+    for (const record of records) this.commandHistory.set(record.id, record)
   }
 
   finalCommands(): readonly CommandRecord[] | undefined {
@@ -1789,22 +1908,36 @@ export class BrokerSessionSource implements TerminalSource {
       // still be the last snapshot before a process exits, but it cannot
       // supply current coordinates or replace a replay's post-seek state.
       const moved = epoch !== this.commandEpoch
-      this.replaceCommandHistory(msg.commands, moved)
+      this.replaceCommandHistory(moved ? msg.commands.map(withoutCommandLines) : msg.commands)
       // Replies and command events share a FIFO. Publish every current snapshot
       // before its promise settles, even if another reader is awaiting a reply.
       if (!moved) this.deliverSearch({ kind: 'commandsSnapshot', commands: msg.commands })
     })
     if (reply.kind !== 'commandsReply') throw new WireError('InvalidTag', `expected commandsReply, got ${reply.kind}`)
-    return reply.commands
+    // Frames in the same read as the reply were dispatched before this continuation ran.
+    return epoch === this.commandEpoch ? reply.commands : reply.commands.map(withoutCommandLines)
   }
 
   async commandOutput(commandId: number): Promise<string | null> {
-    this.ensureActive()
-    const reply = await this.client.request(this.streamId, { kind: 'commandOutput', commandId })
-    if (reply.kind !== 'commandOutputReply') {
-      throw new WireError('InvalidTag', `expected commandOutputReply, got ${reply.kind}`)
+    let text = ''
+    let from: TextCursor | null = null
+    for (;;) {
+      this.ensureActive()
+      const reply = await this.client.request(this.streamId, { kind: 'commandOutput', commandId, from })
+      if (reply.kind !== 'commandOutputReply') {
+        throw new WireError('InvalidTag', `expected commandOutputReply, got ${reply.kind}`)
+      }
+      if (reply.text === null) {
+        if (from === null) return null
+        throw new WireError('InvalidValue', `the output of command ${commandId} went away while it was read`)
+      }
+      text = withPage(text, reply.text)
+      if (reply.next === null) return text
+      if (from !== null && (reply.next.epoch !== from.epoch || !isAfter(reply.next.pos, from.pos))) {
+        throw new WireError('InvalidValue', 'command output reply made no progress')
+      }
+      from = reply.next
     }
-    return reply.text
   }
 
   async images(): Promise<{ readonly imagesGen: number; readonly placements: readonly ImagePlacement[] }> {
@@ -1835,7 +1968,7 @@ export class BrokerSessionSource implements TerminalSource {
     }
     if (total === 0) {
       const empty = new Uint8Array(0)
-      if (!ctEq32(sha256(empty), blob)) {
+      if (!ctEq32(await sha256Of(empty), blob)) {
         throw new WireError('InvalidValue', 'image blob SHA-256 mismatch')
       }
       return { blob, encoding, bytes: empty }
@@ -1849,7 +1982,7 @@ export class BrokerSessionSource implements TerminalSource {
     }
     if (first.data.length === total) {
       const single = first.data.slice()
-      if (!ctEq32(sha256(single), blob)) {
+      if (!ctEq32(await sha256Of(single), blob)) {
         throw new WireError('InvalidValue', 'image blob SHA-256 mismatch')
       }
       return { blob, encoding, bytes: single }
@@ -1898,7 +2031,7 @@ export class BrokerSessionSource implements TerminalSource {
     const concurrency = Math.min(IMAGE_PIPELINE_WINDOW, offsets.length)
     for (let i = 0; i < concurrency; i += 1) workers.push(worker())
     await Promise.all(workers)
-    if (!ctEq32(sha256(out), blob)) {
+    if (!ctEq32(await sha256Of(out), blob)) {
       throw new WireError('InvalidValue', 'image blob SHA-256 mismatch')
     }
     return { blob, encoding, bytes: out }
@@ -1920,6 +2053,7 @@ export class BrokerSessionSource implements TerminalSource {
   dispose(): void {
     this.handoff = null
     this.bufferedFrames.length = 0
+    this.screen = null
     this.liveQueue.length = 0
     if (this.endedEvent === null) {
       this.endedEvent = { kind: 'streamClosed', reason: 'stream disposed' }

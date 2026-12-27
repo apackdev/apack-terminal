@@ -41,11 +41,12 @@ export {
   type ViewOptions,
 } from './view.ts'
 export { Selection, type Granularity, type Shape } from './selection.ts'
-export { linkAt, linkRuns, urls, type Detector, type Link, type LinkRun } from './links.ts'
+export { linkAt, linkRuns, urls, type Detector, type Link, type LinkRun, type RowAt } from './links.ts'
 export {
   BrokerError,
   BrokerSessionSource,
   DisconnectedError,
+  MAX_TEXT_LENGTH,
   TerminalClient,
   type AttachOptions,
   type ByteStream,

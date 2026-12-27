@@ -383,6 +383,55 @@ fn raw_output_flow_utf8_splits_chunking_debt_backpressure_and_best_effort() {
     }
 }
 
+/// What was shed is counted in the bytes the program printed, whatever they decoded to.
+#[test]
+fn shed_output_is_counted_in_the_ptys_own_bytes() {
+    let mut budget = MemoryBudget::new(16 * 1024 * 1024);
+    // Five characters of 1, 3, 1, 3 and 2 bytes, two of them put for the invalid bytes among the first six.
+    let raw = b"a\xFFb\xE2\x82c\xC3\xA9";
+    let texts = ["a", "\u{FFFD}", "b", "\u{FFFD}", "c", "\u{E9}"];
+    for (credit, sent, shed) in [(0, 0, 8), (1, 1, 7), (4, 2, 6), (5, 3, 5), (8, 4, 3), (9, 5, 2), (11, 6, 0)] {
+        for backpressure in [false, true] {
+            // Room for nothing beyond the credit
+            let mut flow = RawOutputFlow::with_limits(credit, backpressure, 0, 16);
+            let delta = flow.ingest(raw, ts(1), &mut budget);
+            assert_eq!(delta.emit_chunks.concat(), texts[..sent].concat(), "credit {credit}");
+            assert_eq!(delta.dropped_bytes, shed, "credit {credit}");
+        }
+    }
+    // A character still arriving is not shed until it is whole.
+    let mut flow = RawOutputFlow::with_limits(0, false, 0, 16);
+    assert_eq!(flow.ingest(b"x\xF0\x9F", ts(1), &mut budget).dropped_bytes, 1);
+    assert_eq!(flow.ingest(b"\x9A\x80", ts(1), &mut budget).dropped_bytes, 4);
+}
+
+/// The buffer moves its text down once half of it is sent: sooner would cost its length for every chunk, never
+/// would keep what was sent for as long as anything waits.
+#[test]
+fn a_raw_buffer_lets_go_of_what_it_sent_by_halves() {
+    let mut budget = MemoryBudget::new(16 * 1024 * 1024);
+    let mut flow = RawOutputFlow::with_limits(0, true, 100, 16);
+    let text: String = ('a'..='z').cycle().take(100).collect();
+    assert_eq!(flow.ingest(text.as_bytes(), ts(1), &mut budget).dropped_bytes, 0);
+    let mut sent = String::new();
+    for (credit, held) in [(0, 100), (30, 100), (19, 100), (1, 50), (24, 50), (2, 24), (24, 0)] {
+        let delta = flow.grant_credit(credit, ts(2), &mut budget);
+        sent.extend(delta.emit_chunks);
+        assert_eq!(sent, text[..sent.len()]);
+        assert_eq!(flow.pending_bytes(), 100 - sent.len());
+        assert_eq!(flow.pending_utf8.len(), held, "after {} bytes", sent.len());
+        assert_eq!(budget.used_bytes(), crate::flow::pending_budget_bytes(flow.pending_bytes(), 16));
+    }
+    assert_eq!(sent, text);
+
+    // What was sent takes no room from what comes next, and is not sent again on exit.
+    assert_eq!(flow.ingest(text.as_bytes(), ts(3), &mut budget).dropped_bytes, 0);
+    assert_eq!(flow.grant_credit(40, ts(4), &mut budget).emit_chunks.concat(), text[..40]);
+    assert_eq!(flow.ingest(&[b'!'; 41], ts(5), &mut budget).dropped_bytes, 1);
+    assert_eq!(flow.flush_on_exit(&mut budget).concat(), text[40..].to_owned() + &"!".repeat(40));
+    assert_eq!((flow.pending_bytes(), budget.used_bytes()), (0, 0));
+}
+
 #[test]
 fn outbound_queue_priority_frame_caps_wfq_and_stream_removal() {
     let mut budget = MemoryBudget::new(150);
@@ -471,7 +520,7 @@ fn outbound_queue_priority_frame_caps_wfq_and_stream_removal() {
         OutboundPriority::Bulk,
         s1,
         RequestId::from_raw(1),
-        BrokerMsg::TextReply { text: "b1a".into() },
+        BrokerMsg::TextReply { text: "b1a".into(), next: None },
         10,
         &mut budget,
     )
@@ -480,7 +529,7 @@ fn outbound_queue_priority_frame_caps_wfq_and_stream_removal() {
         OutboundPriority::Bulk,
         s1,
         RequestId::from_raw(2),
-        BrokerMsg::TextReply { text: "b1b".into() },
+        BrokerMsg::TextReply { text: "b1b".into(), next: None },
         10,
         &mut budget,
     )
@@ -489,7 +538,7 @@ fn outbound_queue_priority_frame_caps_wfq_and_stream_removal() {
         OutboundPriority::Bulk,
         s2,
         RequestId::from_raw(3),
-        BrokerMsg::TextReply { text: "b2a".into() },
+        BrokerMsg::TextReply { text: "b2a".into(), next: None },
         10,
         &mut budget,
     )
@@ -543,9 +592,9 @@ fn outbound_queue_priority_frame_caps_wfq_and_stream_removal() {
     assert_eq!(q.frame_bytes(), 0);
     assert_eq!(q.pop_next(&mut budget).unwrap().stream_id, s1); // Bell s1
     assert_eq!(q.pop_next(&mut budget).unwrap().stream_id, s2); // Bell s2
-    assert_eq!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::TextReply { text: "b1a".into() });
-    assert_eq!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::TextReply { text: "b2a".into() });
-    assert_eq!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::TextReply { text: "b1b".into() });
+    assert_eq!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::TextReply { text: "b1a".into(), next: None });
+    assert_eq!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::TextReply { text: "b2a".into(), next: None });
+    assert_eq!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::TextReply { text: "b1b".into(), next: None });
     assert_eq!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::Output { text: "r1a".into() });
     assert_eq!(q.ordered_bytes(), 20);
     assert_eq!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::Output { text: "r2a".into() });
@@ -565,7 +614,7 @@ fn outbound_queue_priority_frame_caps_wfq_and_stream_removal() {
         OutboundPriority::Bulk,
         s2,
         RequestId::PUSH,
-        BrokerMsg::TextReply { text: "keep_bulk".into() },
+        BrokerMsg::TextReply { text: "keep_bulk".into(), next: None },
         5,
         &mut budget,
     )
@@ -591,10 +640,126 @@ fn outbound_queue_priority_frame_caps_wfq_and_stream_removal() {
     assert_eq!(budget.used_bytes(), 40);
     assert_eq!(q.pop_next(&mut budget).unwrap().stream_id, s2); // frame
     assert_eq!(q.pop_next(&mut budget).unwrap().stream_id, s2); // event
-    assert_eq!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::TextReply { text: "keep_bulk".into() });
+    assert_eq!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::TextReply { text: "keep_bulk".into(), next: None });
     assert_eq!(q.pop_next(&mut budget).unwrap().msg, BrokerMsg::Output { text: "keep_raw".into() });
     assert!(q.is_empty());
     assert_eq!(budget.used_bytes(), 0);
+}
+
+/// A client whose network broke comes back before the broker has seen its old connection close.
+#[test]
+fn a_resume_token_takes_the_lease_over_from_the_connection_that_holds_it() {
+    let mut broker = BrokerCore::new(AuthConfig::None);
+    let mut actions = Vec::new();
+    handshake_ready(&mut broker, conn(1), ts(0));
+    handshake_ready(&mut broker, conn(2), ts(0));
+    broker.register_session(sid(1), crate::broker::SessionLifetime::LeaseBound, false, &mut actions);
+    let acquire = |grace_ms: u32| {
+        let resume_token = ResumeToken::new([0x33; 32]).unwrap();
+        let kind = LeaseKind::BrokerGrace { grace_ms: LeaseGraceMs::new(grace_ms).unwrap(), resume_token };
+        encode_client(StreamId::CONTROL, 1, &ClientMsg::AcquireLease { kind })
+    };
+    broker.feed_bytes(conn(1), &acquire(5_000), ts(10), &mut actions);
+    let BrokerMsg::LeaseAck { lease_id, resumed: false } = broker.pop_outbound(conn(1)).unwrap().msg else {
+        panic!("the first connection gets a new lease");
+    };
+    // The session is paused for the first connection, which has given it no credit to send its output on.
+    let stream_id = nz_stream(1);
+    let attach = ClientMsg::Attach {
+        session: sid(1),
+        stream_id,
+        flags: SubFlags::from_bits(SubFlags::RAW_OUTPUT | SubFlags::BACKPRESSURE_PTY).unwrap(),
+        initial_viewport: None,
+        initial_output_credit: 0,
+        initial_frame_credit: FrameCredit { max_frames: 1, max_bytes: 65_536 },
+    };
+    broker.feed_bytes(conn(1), &encode_client(StreamId::CONTROL, 2, &attach), ts(11), &mut actions);
+    let attachment = broker.stream_attachment(conn(1), stream_id).unwrap();
+    assert!(broker.confirm_attach(conn(1), stream_id, attachment));
+    broker.publish_raw_output(sid(1), b"output", ts(12), &mut actions);
+    assert!(actions.contains(&BrokerAction::SetPtyPaused { session: sid(1), paused: true }), "{actions:?}");
+
+    // Closed, the first connection ends nothing, starts no grace, and holds the session up no longer.
+    actions.clear();
+    broker.feed_bytes(conn(2), &acquire(9_000), ts(20), &mut actions);
+    assert_eq!(broker.pop_outbound(conn(2)).unwrap().msg, BrokerMsg::LeaseAck { lease_id, resumed: true });
+    let superseded = |a: &BrokerAction| matches!(a, BrokerAction::CloseConn { conn: c, reason: CloseReason::Superseded, .. } if *c == conn(1));
+    assert!(actions.iter().any(superseded), "{actions:?}");
+    assert_eq!(broker.connection_count(), 1);
+    assert!(actions.contains(&BrokerAction::SetPtyPaused { session: sid(1), paused: false }), "{actions:?}");
+    assert!(!actions.contains(&BrokerAction::TeardownNonKeptSessions), "{actions:?}");
+    assert!(broker.has_active_broker_lease());
+    assert_eq!(broker.next_deadline(), None);
+
+    // The second connection's close does, with the grace that connection asked for
+    broker.close_connection(conn(2), CloseReason::TransportClosed, ts(50), &mut actions);
+    assert_eq!(broker.next_deadline(), Some(ts(9_050)));
+    assert!(!actions.contains(&BrokerAction::TeardownNonKeptSessions), "{actions:?}");
+    broker.poll_timers(ts(9_050), &mut actions);
+    assert!(actions.contains(&BrokerAction::TeardownNonKeptSessions), "{actions:?}");
+}
+
+/// The shard gets the teardown of the non-kept sessions before a session that is still starting exists.
+#[test]
+fn a_session_still_starting_when_the_others_are_torn_down_is_torn_down_too() {
+    let torn_down = |kept: bool, end: fn(&mut BrokerCore, &mut Vec<BrokerAction>)| {
+        let mut broker = BrokerCore::new(AuthConfig::None);
+        let mut actions = Vec::new();
+        for c in 1..=3 {
+            handshake_ready(&mut broker, conn(c), ts(0));
+        }
+        let kind = LeaseKind::BrokerImmediate;
+        broker.feed_bytes(
+            conn(1),
+            &encode_client(StreamId::CONTROL, 1, &ClientMsg::AcquireLease { kind }),
+            ts(1),
+            &mut actions,
+        );
+        broker.feed_bytes(
+            conn(1),
+            &encode_client(StreamId::CONTROL, 2, &ClientMsg::Spawn(sample_spawn())),
+            ts(2),
+            &mut actions,
+        );
+        let teardowns = actions
+            .iter()
+            .find_map(|a| match a {
+                BrokerAction::SpawnSession { teardowns, .. } => Some(*teardowns),
+                _ => None,
+            })
+            .expect("the spawn is passed on");
+        end(&mut broker, &mut actions);
+        actions.clear();
+        broker.register_spawned_session(sid(1), kept, teardowns, &mut actions);
+        assert_eq!(broker.is_session_kept(sid(1)), kept);
+        actions == [BrokerAction::TeardownSession(sid(1))]
+    };
+
+    let holder_gone: fn(&mut BrokerCore, &mut Vec<BrokerAction>) =
+        |broker, actions| broker.close_connection(conn(1), CloseReason::TransportClosed, ts(3), actions);
+    assert!(torn_down(false, holder_gone), "the other clients do not own it");
+    assert!(!torn_down(true, holder_gone), "a kept session outlives every client");
+    // A lease taken after the teardown is not the lease the session was started under
+    assert!(torn_down(false, |broker, actions| {
+        broker.feed_bytes(
+            conn(1),
+            &encode_client(StreamId::CONTROL, 3, &ClientMsg::ReleaseLease { lease_id: 1 }),
+            ts(3),
+            actions,
+        );
+        assert!(actions.contains(&BrokerAction::TeardownNonKeptSessions), "{actions:?}");
+        let kind = LeaseKind::BrokerImmediate;
+        broker.feed_bytes(
+            conn(2),
+            &encode_client(StreamId::CONTROL, 4, &ClientMsg::AcquireLease { kind }),
+            ts(4),
+            actions,
+        );
+    }));
+    assert!(!torn_down(false, |_, _| {}), "nothing was torn down while it started");
+    assert!(!torn_down(false, |broker, actions| {
+        broker.close_connection(conn(3), CloseReason::TransportClosed, ts(3), actions);
+    }));
 }
 
 #[test]
@@ -647,16 +812,16 @@ fn lease_table_caps_immediate_grace_resume_stale_timer_and_session_cleanup() {
     assert_eq!(table.in_grace_count(), 0);
     assert!(table.release(conn(21), lb.lease_id).unwrap().teardown_non_kept);
 
-    // Remote BrokerGrace: TokenInUse blocks live duplicate; resume decrements in_grace_count
+    // Remote BrokerGrace: the token resumes the lease from grace, and decrements in_grace_count
     let tok = ResumeToken::new([0x77; 32]).unwrap();
     let lg = table.acquire(conn(3), LeaseKind::BrokerGrace { grace_ms: grace, resume_token: tok }).unwrap();
-    assert_eq!(
-        table.acquire(conn(4), LeaseKind::BrokerGrace { grace_ms: grace, resume_token: tok }),
-        Err(LeaseError::TokenInUse)
-    );
-    let dc = table.on_disconnect(conn(3), ts(1_000), |id, at| wheel.schedule(at, id));
+    let mut graces = Vec::new();
+    let dc = table.on_disconnect(conn(3), ts(1_000), |id, at| {
+        graces.push((id, at));
+        wheel.schedule(at, id)
+    });
     assert!(!dc.teardown_non_kept);
-    assert_eq!(dc.schedule_grace, vec![(lg.lease_id, ts(31_000))]);
+    assert_eq!(graces, vec![(lg.lease_id, ts(31_000))]);
     assert_eq!(table.in_grace_count(), 1);
 
     let resumed = table.acquire(conn(4), LeaseKind::BrokerGrace { grace_ms: grace, resume_token: tok }).unwrap();
@@ -1235,7 +1400,7 @@ fn broker_leases_grace_expiry_multi_stream_backpressure_and_limits() {
         BrokerMsg::Error { code: ErrorCode::NoSuchSession, .. }
     ));
 
-    // Acquire BrokerGrace lease, check TokenInUse from conn(2) and LimitExceeded from conn(1)
+    // Acquire BrokerGrace lease, and check LimitExceeded from conn(1)
     let tok = ResumeToken::new([0x33; 32]).unwrap();
     let grace = LeaseGraceMs::new(5_000).unwrap();
     let acq = encode_client(
@@ -1255,9 +1420,6 @@ fn broker_leases_grace_expiry_multi_stream_backpressure_and_limits() {
         broker.pop_outbound(conn(1)).unwrap().msg,
         BrokerMsg::Error { code: ErrorCode::ResourceLimit, .. }
     ));
-    broker.feed_bytes(conn(2), &acq, ts(22), &mut actions);
-    assert!(matches!(broker.pop_outbound(conn(2)).unwrap().msg, BrokerMsg::Error { code: ErrorCode::Busy, .. }));
-
     // Invalid ReleaseLease (0 and non-owned)
     broker.feed_bytes(
         conn(1),
@@ -1962,7 +2124,7 @@ fn pr4_stream_attachment_phase_decoders_unified_budget_and_exited_suppression() 
         nz_stream(1).as_stream_id(),
         RequestId::from_raw(77),
         OutboundPriority::Bulk,
-        BrokerMsg::TextReply { text: String::from("bulk-before-exit") },
+        BrokerMsg::TextReply { text: String::from("bulk-before-exit"), next: None },
         ts(27),
         &mut actions,
     );
@@ -1997,7 +2159,7 @@ fn pr4_stream_attachment_phase_decoders_unified_budget_and_exited_suppression() 
     // P3 Bulk drains strictly BEFORE P4 Exited!
     let bulk_msg = broker.pop_outbound(conn(1)).unwrap();
     assert_eq!(bulk_msg.stream_id, nz_stream(1).as_stream_id());
-    assert_eq!(bulk_msg.msg, BrokerMsg::TextReply { text: String::from("bulk-before-exit") });
+    assert_eq!(bulk_msg.msg, BrokerMsg::TextReply { text: String::from("bulk-before-exit"), next: None });
     // Still in closing_streams while Exited remains queued:
     broker.feed_bytes(
         conn(1),
@@ -2841,6 +3003,7 @@ fn final_view_headers_are_charged_through_detach_and_reuse() {
 #[test]
 fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
     use crate::broker::{FrameStallReason, INSPECT_CLIENT_NAME, SessionLifetime, estimate_frame_approx_bytes};
+    use crate::session::FinalView;
 
     // 1. FramePacer::can_send_any fast pre-check before payload measurement
     let pacer = FramePacer::new(FrameCredit { max_frames: 0, max_bytes: 65_536 });
@@ -2854,7 +3017,7 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
     let _ = pacer2.on_send(100, ts(3));
     assert!(!pacer2.can_send_any(), "in_flight.len() == max_frames cannot send any more");
 
-    // 2. BrokerCore::publish_final_frame delivers ordered full_sync frame strictly ahead of Exited
+    // 2. BrokerCore::publish_final_view delivers ordered full_sync frames strictly ahead of Exited
     //    even when pacer has max_frames == 0 and a stale P1 frame is queued.
     let mut broker = BrokerCore::new(AuthConfig::None);
     let mut actions = Vec::new();
@@ -2901,7 +3064,7 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
     broker.release_stalled_frame_bytes(conn(1), approx);
     assert_eq!(broker.connection_budget_used(conn(1)).unwrap(), used_before);
 
-    // publish_final_frame bypasses pacer, forces full_sync=true & scroll_delta=0, and queues strictly ahead of Exited!
+    // publish_final_view bypasses pacer, forces full_sync=true & scroll_delta=0, and queues strictly ahead of Exited!
     let mut final_f = sample_frame();
     final_f.full_sync = false;
     final_f.scroll_delta = -3;
@@ -2916,7 +3079,7 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
     });
     assert!(estimate_frame_approx_bytes(&final_f) > approx);
     actions.clear();
-    broker.publish_final_frame(conn(1), nz_stream(1), att1, final_f, ts(13), &mut actions);
+    broker.publish_final_view(conn(1), nz_stream(1), att1, &FinalView::new(*final_f), ts(13), &mut actions);
     assert!(actions.contains(&BrokerAction::OutboundReady(conn(1))));
     broker.enqueue_message(
         conn(1),
@@ -2940,7 +3103,7 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
         matches!(&msgs[1], BrokerMsg::Exited { exit_code: Some(0), signal: None, survivors } if survivors.is_empty())
     );
 
-    // Also verify publish_final_frame + Exited + unregister_session on SUB_VIEW | SUB_RAW_OUTPUT:
+    // Also verify publish_final_view + Exited + unregister_session on SUB_VIEW | SUB_RAW_OUTPUT:
     let attach2 = encode_client(
         StreamId::CONTROL,
         2,
@@ -2957,10 +3120,10 @@ fn pr3_final_frame_delivery_stalled_budget_pacer_precheck_and_inspect_client() {
     confirm_attach_stream(&mut broker, conn(1), nz_stream(2));
     let att2 = broker.stream_attachment(conn(1), nz_stream(2)).expect("att2");
     assert!(broker.can_publish_frame_now(conn(1), nz_stream(2), att2));
-    // Queue a stale P1 frame first, then publish_final_frame must replace/drop it and survive unregister_session.
+    // Queue a stale P1 frame first, then publish_final_view must replace/drop it and survive unregister_session.
     assert!(broker.try_publish_frame(conn(1), nz_stream(2), att2, sample_frame(), ts(14), &mut actions).is_ok());
     assert!(!broker.can_publish_frame_now(conn(1), nz_stream(2), att2));
-    broker.publish_final_frame(conn(1), nz_stream(2), att2, sample_frame(), ts(15), &mut actions);
+    broker.publish_final_view(conn(1), nz_stream(2), att2, &FinalView::new(*sample_frame()), ts(15), &mut actions);
     broker.enqueue_message(
         conn(1),
         nz_stream(2).as_stream_id(),

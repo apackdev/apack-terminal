@@ -21,6 +21,7 @@ use apack_proto::types::{
 use apack_vt_ghostty::ImageStore;
 use apack_wal::{RecordingRegistry, WalConfig, WalReaper};
 
+use super::is_mutating_stream_msg;
 use super::opening::OpenedRecording;
 
 // One in-flight byte credit covers everything a session's PTY output makes the shard send the
@@ -126,6 +127,8 @@ impl Drop for InflightCredit {
 /// Control Reactor when the connection is waiting on `ClientFin` half-close drain.
 pub struct ShardCmdPermit {
     counter: Arc<AtomicUsize>,
+    /// The connection's count of request bytes in flight, and this command's part of it.
+    payload: Option<(Arc<AtomicUsize>, usize)>,
     fin_pending: Option<Arc<AtomicBool>>,
     wake_reactor: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -153,12 +156,26 @@ impl ShardCmdPermit {
         counter
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| (cur < limit).then_some(cur + 1))
             .ok()
-            .map(|_| Self { counter: Arc::clone(counter), fin_pending, wake_reactor })
+            .map(|_| Self { counter: Arc::clone(counter), payload: None, fin_pending, wake_reactor })
+    }
+
+    /// Adds `payload` request bytes to `held` for as long as the permit lives. Returns `None`, giving the
+    /// slot up as well, if that would make more than `limit`.
+    pub(crate) fn holding(mut self, held: &Arc<AtomicUsize>, payload: usize, limit: usize) -> Option<Self> {
+        held.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            cur.checked_add(payload).filter(|&sum| sum <= limit)
+        })
+        .ok()?;
+        self.payload = Some((Arc::clone(held), payload));
+        Some(self)
     }
 }
 
 impl Drop for ShardCmdPermit {
     fn drop(&mut self) {
+        if let Some((held, payload)) = &self.payload {
+            held.fetch_sub(*payload, Ordering::AcqRel);
+        }
         // SeqCst Dekker pair with `BrokerAction::ClientFin` (`fin_pending.store(true, SeqCst)`
         // followed by `has_inflight_cmds()` `SeqCst` load) so a fire-and-forget command finishing
         // concurrently with `ClientFin` can never lose its reactor wakeup on ARM64.
@@ -268,7 +285,19 @@ pub enum ReactorEvent {
         kept: bool,
     },
     /// Notify the Control Reactor that a pending `Spawn` or `Rewind` failed before registration.
-    SpawnOrRewindFailed,
+    SpawnOrRewindFailed {
+        /// The session ID it was assigned, which no session will have.
+        session: SessionId,
+    },
+    /// Notify the Control Reactor that an `Attach` was refused, so its stream was never attached.
+    AttachRefused {
+        /// Connection that asked for it.
+        conn: ConnId,
+        /// The stream it would have had.
+        stream_id: NonZeroStreamId,
+        /// The attachment it was assigned.
+        attachment_id: StreamAttachmentId,
+    },
     /// Notify the Control Reactor that `session` exited (or rewound session closed) and was removed.
     SessionEnded {
         /// Ended session ID.
@@ -500,9 +529,10 @@ pub enum ShardCmd {
         /// Completed load result, or `None` when timed out / circuit-breaker tripped.
         loaded: Option<Loaded>,
     },
-    /// The recordings a `Spawn` or `Rewind` names are open (or could not be), off the shard.
+    /// What a `Spawn`, `Rewind` or `Seek` had opened, read or started off the shard is ready (or
+    /// could not be).
     RecordingOpened {
-        /// The session they were opened for.
+        /// The session it was done for.
         session_id: SessionId,
         /// What was opened, or the error to answer the request with.
         opened: Result<OpenedRecording, (ErrorCode, String)>,
@@ -524,17 +554,86 @@ pub(crate) enum Lane {
     Client(ConnId),
 }
 
+/// Who is owed an answer to a command, by the shape the answer has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Owed {
+    /// A `Spawn` or `Rewind`, which the reactor also counts until it is registered or refused.
+    Start { session_id: SessionId, conn: ConnId, req_id: RequestId },
+    /// An `Attach`, whose stream the reactor holds open until it is confirmed or refused.
+    Attach { conn: ConnId, stream_id: NonZeroStreamId, attachment_id: StreamAttachmentId, req_id: RequestId },
+    /// Any other request on the control stream.
+    Control { conn: ConnId, req_id: RequestId },
+    /// A request on an attached stream.
+    Stream { conn: ConnId, stream_id: NonZeroStreamId, attachment_id: StreamAttachmentId, req_id: RequestId },
+    /// This shard's part of a `ListSessions`.
+    List { list_id: u64 },
+}
+
+impl Owed {
+    /// Whether `event` is the answer.
+    pub(crate) fn answered_by(self, event: &ReactorEvent) -> bool {
+        match (self, event) {
+            (
+                Self::Start { session_id, .. },
+                ReactorEvent::SessionRegistered { session, .. } | ReactorEvent::SpawnOrRewindFailed { session },
+            ) => *session == session_id,
+            (
+                Self::Attach { conn, req_id, .. } | Self::Control { conn, req_id } | Self::Stream { conn, req_id, .. },
+                ReactorEvent::SendMsg { conn: to, req_id: answered, .. },
+            ) => *to == conn && *answered == req_id,
+            (Self::List { list_id }, ReactorEvent::SessionListPart { list_id: answered, .. }) => *answered == list_id,
+            _ => false,
+        }
+    }
+}
+
 impl ShardCmd {
-    /// The session whose screen this command reads or moves, if it does: what it must not be run
-    /// against while that session is replaying a recording part way ([`ShardMailboxState::pop_client_unblocked`]).
-    pub(crate) fn reads_session(&self) -> Option<SessionId> {
-        match self {
-            Self::Seek { session_id, .. }
-            | Self::Attach { session_id, .. }
-            | Self::Wait { session_id, .. }
-            | Self::StreamMsg { session_id, .. } => Some(*session_id),
+    /// Who is owed an answer to this command, if anyone is.
+    pub(crate) fn owed(&self) -> Option<Owed> {
+        match *self {
+            Self::Spawn { session_id, conn, req_id, .. } | Self::Rewind { session_id, conn, req_id, .. } => {
+                Some(Owed::Start { session_id, conn, req_id })
+            }
+            Self::Seek { conn, req_id, .. }
+            | Self::Kill { conn, req_id, .. }
+            | Self::Signal { conn, req_id, .. }
+            | Self::Owns { conn, req_id, .. }
+            | Self::SetKept { conn, req_id, .. }
+            | Self::Wait { conn, req_id, .. } => Some(Owed::Control { conn, req_id }),
+            Self::Attach { conn, stream_id, attachment_id, req_id, .. } => {
+                Some(Owed::Attach { conn, stream_id, attachment_id, req_id })
+            }
+            Self::StreamMsg { conn, stream_id, attachment_id, req_id, .. } => {
+                Some(Owed::Stream { conn, stream_id, attachment_id, req_id })
+            }
+            Self::ListSessions { list_id, .. } => Some(Owed::List { list_id }),
             _ => None,
         }
+    }
+
+    /// The session whose screen this command reads, or writes to, if it does: what it must not be run
+    /// against while that session is replaying a recording part way ([`ShardMailboxState::pop_client_unblocked`]).
+    /// A `Seek` is not held back: it replaces the replay.
+    pub(crate) fn reads_session(&self) -> Option<SessionId> {
+        match self {
+            Self::Attach { session_id, .. } | Self::Wait { session_id, .. } | Self::StreamMsg { session_id, .. } => {
+                Some(*session_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether this is what a client typed (or otherwise did to the session) on `attachment`, which
+    /// must reach the session although the stream is being left.
+    fn is_input_on(&self, attachment: StreamAttachmentId) -> bool {
+        matches!(self, Self::StreamMsg { attachment_id, msg, .. }
+            if *attachment_id == attachment && is_mutating_stream_msg(msg))
+    }
+
+    /// Whether this only asks `attachment`'s stream for something, which nobody hears once it is left.
+    fn is_query_on(&self, attachment: StreamAttachmentId) -> bool {
+        matches!(self, Self::StreamMsg { attachment_id, msg, .. }
+            if *attachment_id == attachment && !is_mutating_stream_msg(msg))
     }
 
     /// The session targeted by this client command, if any, used to preserve per-`(conn, session_id)`
@@ -548,6 +647,7 @@ impl ShardCmd {
             | Self::Owns { session_id, .. }
             | Self::Wait { session_id, .. }
             | Self::Attach { session_id, .. }
+            | Self::Detach { session_id, .. }
             | Self::StreamMsg { session_id, .. } => Some(*session_id),
             _ => None,
         }
@@ -561,7 +661,8 @@ impl ShardCmd {
     /// pipelined requests answered out of order (a `Kill` before the `ListSessions` sent ahead of it).
     /// Exceptions: `SetKept` rides the priority lane so a client's "keep this" can never be overtaken
     /// by the teardown its own disconnect triggers; `Detach` does so that a client leaving a stream
-    /// stops its queued work at once (`ShardRunner::detach` handles a `Detach` that overtakes its
+    /// stops its queued work at once, unless something it typed on that stream is still queued
+    /// ([`ShardMailboxState::push_back`]; `ShardRunner::detach` handles a `Detach` that overtakes its
     /// `Attach`); and `ViewSlotFree` is internal flow-control feedback from the reactor, not a
     /// client request, so it never head-of-line blocks behind client commands.
     pub(crate) fn lane(&self) -> Lane {
@@ -599,6 +700,16 @@ impl ShardCmd {
 /// One queued mailbox entry: a command and the permit (if any) it holds.
 pub(crate) type QueuedCmd = (ShardCmd, Option<Arc<ShardCmdPermit>>);
 
+/// What a shard does with the next client command ([`ShardMailboxState::pop_client_unblocked`]).
+#[derive(Debug)]
+pub(crate) enum NextCmd {
+    /// Run it.
+    Run(QueuedCmd),
+    /// Answer it as a request to a session that has ended: it waits for a replay to finish, and its
+    /// client has asked since for the session to be killed.
+    Refuse(QueuedCmd),
+}
+
 /// A shard's mailbox: a priority lane and one client lane per connection, paired with a `woken`
 /// flag under the same mutex so Windows `ConPtyBridge` notifications can never be lost between
 /// draining output and waiting on `Condvar`.
@@ -613,7 +724,19 @@ pub(crate) struct ShardMailboxState {
 
 impl ShardMailboxState {
     /// Queues `cmd` in its lane ([`ShardCmd::lane`]).
+    ///
+    /// A `Detach` of a stream with input still queued goes right behind the last of that input
+    /// instead, so what a client typed before leaving the stream reaches the program. What the stream
+    /// was only asked for goes unanswered, as the client has left it.
     pub(crate) fn push_back(&mut self, cmd: ShardCmd, permit: Option<Arc<ShardCmdPermit>>) {
+        if let ShardCmd::Detach { conn, attachment_id, .. } = cmd
+            && let Some(queue) = self.clients.get_mut(&conn)
+            && let Some(last_input) = queue.iter().rposition(|(queued, _)| queued.is_input_on(attachment_id))
+        {
+            queue.insert(last_input + 1, (cmd, permit));
+            queue.retain(|(queued, _)| !queued.is_query_on(attachment_id));
+            return;
+        }
         match cmd.lane() {
             Lane::Priority => self.priority.push_back((cmd, permit)),
             Lane::Client(conn) => {
@@ -664,44 +787,44 @@ impl ShardMailboxState {
     /// commands blocked on a replaying session (`is_replaying(sid)`) while preserving strict FIFO
     /// order within each `(conn, session_id)` so a replaying tab never freezes sibling tabs on the
     /// same connection.
-    pub(crate) fn pop_client_unblocked(
-        &mut self,
-        mut is_replaying: impl FnMut(SessionId) -> bool,
-    ) -> Option<QueuedCmd> {
+    ///
+    /// A `Kill` is not blocked: it ends the replay. What it waits behind is handed out to be refused,
+    /// and then the `Kill` itself.
+    pub(crate) fn pop_client_unblocked(&mut self, mut is_replaying: impl FnMut(SessionId) -> bool) -> Option<NextCmd> {
         for _ in 0..self.client_order.len() {
             let conn = self.client_order.pop_front()?;
             let Some(queue) = self.clients.get_mut(&conn) else {
                 continue;
             };
-            let mut blocked_sessions = HashSet::new();
-            let mut pick_idx = None;
+            // Each session commands are blocked on, with the first of them.
+            let mut blocked: HashMap<SessionId, usize> = HashMap::new();
+            let mut pick = None;
             for (idx, (cmd, _)) in queue.iter().enumerate() {
+                let first_blocked = cmd.target_session().and_then(|sid| blocked.get(&sid).copied());
+                if let Some(first) = first_blocked {
+                    if matches!(cmd, ShardCmd::Kill { .. }) {
+                        pick = Some((first, true));
+                        break;
+                    }
+                    continue;
+                }
                 if let Some(sid) = cmd.reads_session()
                     && is_replaying(sid)
                 {
-                    blocked_sessions.insert(sid);
+                    blocked.insert(sid, idx);
                     continue;
                 }
-                if let Some(sid) = cmd.target_session()
-                    && blocked_sessions.contains(&sid)
-                {
-                    continue;
-                }
-                pick_idx = Some(idx);
+                pick = Some((idx, false));
                 break;
             }
-            if let Some(idx) = pick_idx {
-                let entry = queue.remove(idx);
-                if queue.is_empty() {
-                    self.clients.remove(&conn);
-                } else {
-                    self.client_order.push_back(conn);
-                }
-                if entry.is_some() {
-                    return entry;
-                }
+            let entry = pick.and_then(|(idx, refuse)| Some((queue.remove(idx)?, refuse)));
+            if queue.is_empty() {
+                self.clients.remove(&conn);
             } else {
                 self.client_order.push_back(conn);
+            }
+            if let Some((entry, refuse)) = entry {
+                return Some(if refuse { NextCmd::Refuse(entry) } else { NextCmd::Run(entry) });
             }
         }
         None
@@ -710,6 +833,12 @@ impl ShardMailboxState {
     /// Takes the next command in the order a turn runs them: priority lane first, then clients.
     pub(crate) fn pop_front(&mut self) -> Option<QueuedCmd> {
         self.pop_priority().or_else(|| self.pop_client())
+    }
+
+    /// Number of commands waiting in the client lanes.
+    #[cfg(all(test, unix))]
+    pub(crate) fn client_len(&self) -> usize {
+        self.clients.values().map(VecDeque::len).sum()
     }
 
     /// Drops every queued command.
@@ -722,7 +851,8 @@ impl ShardMailboxState {
 
     /// Removes and returns every queued client command of `conn` except `Spawn`, `Rewind` and `Kill`,
     /// which stay queued: what they do outlives the request (a kept session started, or ended), and
-    /// the reactor counts spawns and rewinds until they report back.
+    /// the reactor counts spawns and rewinds until they report back. A `Detach` among them
+    /// ([`Self::push_back`]) is still to be run.
     pub(crate) fn take_client_commands(&mut self, conn: ConnId) -> Vec<QueuedCmd> {
         let Some(queue) = self.clients.remove(&conn) else {
             return Vec::new();
@@ -748,7 +878,7 @@ impl ShardMailboxState {
 
 /// Platform-neutral wake handle for notifying a sleeping shard thread.
 #[derive(Clone)]
-pub(super) enum ShardWake {
+pub(crate) enum ShardWake {
     #[cfg(unix)]
     Poller(PtyWaker),
     #[cfg(windows)]
@@ -756,7 +886,7 @@ pub(super) enum ShardWake {
 }
 
 impl ShardWake {
-    pub(super) fn wake(&self) {
+    pub(crate) fn wake(&self) {
         match self {
             #[cfg(unix)]
             Self::Poller(w) => {
@@ -916,7 +1046,7 @@ pub struct ShardShared {
     pub image_store: Arc<Mutex<ImageStore>>,
     /// Global WAL directory single-writer + rewind pin registry.
     pub wal_registry: RecordingRegistry,
-    /// Bounded non-blocking background reaper for asynchronously closed WAL workers.
+    /// Non-blocking background reaper for asynchronously closed WAL workers.
     pub wal_reaper: WalReaper,
     /// WAL defaults for recorded sessions.
     pub wal_config: WalConfig,

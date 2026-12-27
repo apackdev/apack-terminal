@@ -15,6 +15,20 @@ go to `onCallbackError`. If a custom error handler throws, the client makes a be
 Once the last reader unsubscribes, a remount can receive the terminal outcome without repeating old
 side effects.
 
+The broker sends each stream only what changed, so the source keeps the screen that the delivered frames
+add up to, as one coalesced full frame. A subscriber that joins later (a remount, or a second view of the
+source) receives it before anything else, also after the session has ended. No ack is owed for it: it holds
+no frame credit, and the acks of the frames it is made of are unaffected.
+
+Views that share a source report their viewport separately (`sendViewportHint(hint, view)`), and the broker
+is told one hint: the focused view's, or else the latest visible one's, as it chooses between streams itself.
+It hears `visible: false`, which pauses frames, once no view is visible. Unmounting reports the view hidden
+and mounting reports it as it is. An ack that would repeat the last one's sequence number and frame credit
+is not sent.
+
+`TerminalClient.connect` gives the broker `handshakeTimeoutMs` (10 s unless set) to complete the handshake,
+then closes the transport and rejects.
+
 The view records the reason for exit or stream closure before publishing final results. If a final
 callback unmounts the view, the next mount delivers `onEnded`. If that callback throws, the active
 mount still delivers `onEnded`. Re-entering from `onEnded` cannot deliver it twice. Disposing the
@@ -54,6 +68,25 @@ got a reply. A changed list triggers `onCommands` once. A later mount sees the s
 without replaying notifications for individual commands. A stream closure alone cannot restore
 history, since a replay seek may have replaced it.
 
+`BrokerMsg::Recording` reaches subscribers as a `recording` event, and the source keeps the last state in
+`source.recording`. An attach reply does not carry it, so it is `undefined` before the first event; a host
+that has to know earlier reads `SessionSummary.recording`. The view draws nothing for it.
+
+The view passes every event on to `onEvent` as it came and acts on neither the clipboard nor the directory:
+- `clipboard` with empty `data` is a program clearing the clipboard. A host treats it as any other write, under
+  the same policy, and does not skip it as nothing to copy.
+- `cwdChanged` holds a path only for a directory on the broker's machine. It is `file://host/path` for one on
+  another machine and empty when the shell has none, and a host resolves no relative path (one a `Detector` of
+  its own found, for instance) against either.
+
+### After the session ends
+
+The broker removes an ended session, so nothing more can be asked about it. From `exited` or `streamClosed`
+on, a view takes the rows it holds as they are: they can be scrolled, selected and copied, and their links
+opened, and the cursor stops blinking. History that was never loaded is drawn as *history unavailable*, on
+the page and in the accessibility mirror, never as blank rows. A word or line selected beside it ends there,
+and a selection that crosses it copies nothing, since its text would have an unmarked gap.
+
 EOF, a broker FIN or a failed write stops new I/O immediately. The client dispatches messages
 it has already decoded in receive order, including replies on other streams, before rejecting
 unanswered requests and closing streams. This also applies if returning credit triggers the
@@ -83,7 +116,8 @@ Because the broker is the sole VT authority:
 - Screen text, scrollback search, word/line selection, shell markers, and rendered pixels can **never diverge**.
 - Structured `Key`, `Text`, `Pointer`, `Focus`, and `Paste` messages flow back to the broker, which encodes
   escape sequences using the live terminal modes (Kitty keyboard flags, DECCKM, SGR/UTF-8 mouse modes,
-  bracketed paste) directly inside `crates/apack-vt-ghostty/src/input.rs`.
+  bracketed paste) directly inside `crates/apack-vt-ghostty/src/input.rs`. The last mouse mode a program set or
+  reset decides what it is sent, and `ViewModes.mouse` is `true` exactly while it is sent clicks.
 
 ## Differential View Replication & `PackedRow`
 
@@ -106,8 +140,8 @@ Each `BrokerMsg::Frame(FrameUpdate)` carries (`crates/apack-proto/src/messages.r
   - `pieces`: optional Kitty Unicode placeholder runs on the row
 - `cursor`, `modes`, `palette`, `images_gen`: authoritative cursor shape/position/visibility, active DEC/input
   modes, optional palette overrides, and monotonic `images_gen` counter (incremented whenever Kitty image
-  placements change, prompting the view to refresh placements via `Images` and fetch missing SHA-256 blobs via
-  `GetImageBlob`).
+  placements change or output moves one to another line, prompting the view to refresh placements via `Images`
+  and fetch missing SHA-256 blobs via `GetImageBlob`).
 - **DEC 2026 Synchronized Output:** While mode 2026 is active, the shard withholds intermediate `Frame`
   flushes until the program ends the sync block or `SYNC_HOLD_MAX_MS` (`1_000 ms`) expires via the shard's
   `TimerWheel`.
@@ -127,10 +161,12 @@ to force Canvas 2D).
 - **Shader-Driven Decorations & Instanced Rendering:** Backgrounds, glyphs, selection highlights, cursors,
   and single-pass shader-driven solid/double/dotted/dashed/curly underlines (`DrawMode`) render in minimal
   instanced draw calls at exact 1:1 device-pixel coordinates (`uViewportPx`). For that, both painters and
-  the view take the gutter as rounded to whole device pixels (`snapped`), as cells are.
+  the view take the gutter as rounded to whole device pixels (`snapped`), as cells are, and both painters
+  round the part of a row the grid is scrolled by in the same way.
 - **Bounded GPU Image Texture LRU (`64 MiB`):** Kitty `ImageBitmap`s upload into GPU textures managed by a
   strict byte-budgeted LRU that calls `gl.deleteTexture` on eviction, close, or `dispose()`, batching
-  same-texture slices and rendering the cursor strictly above `above: true` image overlays.
+  same-texture slices and rendering the cursor strictly above `above: true` image overlays. An image larger
+  than `MAX_TEXTURE_SIZE` on either side is uploaded scaled down to fit it.
 - **Context-Loss Resilience:** A browser takes the oldest WebGL context away once a page has about 16, and
   every one when the GPU is reset. While the context is lost the painter draws with a `CanvasPainter` on a 2D
   canvas it puts in its own canvas's place on the page (so `Painter.canvas` is read when it is needed, not
@@ -142,12 +178,26 @@ to force Canvas 2D).
 ### `CanvasPainter` (`view/src/canvas-painter.ts`)
 - Zero-WebGL 2D canvas renderer supporting full DPR scaling, style runs, underline variants, Kitty image
   placements, and integer-row `tryScrollBlit` fast scrolling.
+- **No ligatures, in either painter:** the WebGL painter draws each character from the atlas. A 2D canvas
+  would let a coding font join `->`, and no one setting turns that off in every browser (`textRendering`
+  does in Chromium and WebKit, `letterSpacing` in Chromium and partly in Firefox). So a run of ASCII is
+  drawn as two `fillText` calls, each of every second character with spaces between.
+
+### Contrast (`view/src/contrast.ts`)
+- `Theme.minimumContrast` holds for the colour that is shown. Faint text is half its colour and half what
+  is behind it, so with a minimum it is blended first, raised if that is too close, and drawn opaque.
 
 ## Client, Scrollback, Search & Accessibility
 
 - **`TerminalClient` & `BrokerSessionSource` (`view/src/broker/client.ts`):** Multiplexes control RPCs, views,
   incremental `setSearch` subscriptions, and pipelined `64 KiB` `getImageBlob` downloads (with full SHA-256
-  verification of the reassembled bytes via `sha256` + `ctEq32`) over one `ByteStream`.
+  verification of the reassembled bytes) over one `ByteStream`. The hash is WebCrypto's, off the page's
+  thread, where the page has it (a secure context), and `sha256` elsewhere.
+- **Text (`textOf`, `textOfRect`, `commandOutput`):** the broker answers a page at a time, and the source
+  follows `next` to the end and returns the whole text. It rejects if the epoch went stale on the way, if the
+  output was dropped on the way, or past `MAX_TEXT_LENGTH` (64 Mi UTF-16 code units); it never returns a part.
+- **Image list:** the view asks for the placements when a frame raises `images_gen`. If that fails, it asks
+  once more after a second, since an idle session may never send the frame that would ask again.
 - **`ImageCache` (`view/src/images.ts`):** Decoded images under a byte cap (default `64 MiB`), shared by any
   views a host gives it. Each paint tells it which images are in view and which are prefetched nearby
   (`retain`); an image in view is never evicted, and one nearby only for an image in view. An image that does
@@ -156,6 +206,19 @@ to force Canvas 2D).
   default PNG decoder reads the declared size from IHDR and refuses one that could not fit before decoding.
 - **`RowStore` & `Viewport` (`view/src/row-store.ts`, `view/src/viewport.ts`):** Bounded line cache with
   demand-paged scrollback (`fetchRows`) and atomic epoch reset.
+- **Fit (`view/src/view-display.ts`):** `fit()` divides the content box of the element the view is mounted
+  in, which is its client size without its padding.
+- **Selection (`view/src/view-pointer.ts`, `view/src/selection.ts`):** A press becomes a drag when the pointer
+  leaves the cell of the screen it was pressed on. Output that scrolls under a pointer held still is not a
+  move, so it neither starts a selection nor stops a click from opening a link. A press remembers its epoch:
+  after a reflow the drag starts from the text now under the place that was pressed. A copy on release waits
+  for a word or line the broker is still widening. A move with no button held ends the press, because the
+  release went elsewhere, such as to a menu. On a Mac, Control-click asks for the menu and starts no selection.
+- **Command output (`selectOutput`, `copyCommand`):** `copyCommand` copies the broker's text of what the
+  command printed, to its last character, or the held rows where the broker no longer knows. `selectOutput`
+  selects the whole rows at once. A last line that ended without a newline shares its row with the next
+  prompt, and only the broker knows where it stops, so the selection grows to there when it has answered:
+  the promise resolves then, to whether the command printed anything.
 - **Final screen** — On exit, the shard extracts the viewport once, including rows that a paused
   view never received. The first part replaces the screen. Each later part adds its rows without
   clearing earlier parts. All parts precede exit, even when frame credit is exhausted. If several
@@ -165,6 +228,8 @@ to force Canvas 2D).
 - **Incremental Search (`view/src/broker/client.ts`, `view/src/view-search.ts`):** Subscribes to broker-side
   `SearchMatches` / `SearchDelta` updates (coalesced at `150 ms` on the shard) while preserving the active needle
   across screen epoch changes. Queries spanning hard breaks refresh the whole match set.
+  A result holds at most 2,000 matches, the newest ones, and `truncated` when there are more. The view orders
+  them newest first itself, so it does not matter which way round the broker lists them.
   Each stream has one watch. A replacement from another view or a direct `source.setSearch`
   call supersedes the previous request on that stream, even for the same query. To search
   independently, attach a separate stream to the session.
@@ -202,7 +267,10 @@ to force Canvas 2D).
   for a request from the previous mount. Both painters draw the active match last so it stays visible
   where matches overlap.
 - **`Input` (`view/src/input.ts`):** Encodes keyboard, IME composition, Option-as-Alt, bracketed paste
-  confirmation, and SGR mouse events (ignoring unsupported extra buttons safely). If a source callback
+  confirmation, and SGR mouse events (ignoring unsupported extra buttons safely). The copy and paste
+  shortcuts go by the letter typed, so they follow a Dvorak or AZERTY layout, and by the key's position where
+  the layout types no Latin letter. A paste the broker calls unsafe is sent only if `confirmPaste` resolves to
+  `true`. With no `confirmPaste` it is refused and reported through `onPasteError`. If a source callback
   unmounts the view during input, the old operation cannot scroll the new mount, continue a paste
   confirmation, send more wheel notches or start a mouse press after focus changed. Hosts can still
   initiate text and paste operations while detached.
@@ -215,8 +283,15 @@ to force Canvas 2D).
   pointer is, but a swap under it still dwells, so that knowledge does not let it win the race. A detector reads
   a cell drawn INVISIBLE (SGR 8) as spaces, so hidden text never extends a detected URL, and a detected URL is
   underlined on every row it spans. A URL with userinfo (`https://github.com@evil.example`), detected or declared
-  with OSC 8, is not a link. Text whose colours make it unreadable (fg equal or close to bg) is left to
-  `Theme.minimumContrast`, which draws it readable: an equality test in the detector would need the resolved
+  with OSC 8, is not a link. A detected link that goes on past what is drawn is read from the rows held off the
+  screen or in a fold, up to 8,192 cells (`MAX_JOINED_CELLS`) on each side. If one of those rows is not loaded,
+  the view asks for it and offers nothing until it is there: a URL cut short opens another page. A detected
+  `file:` link is offered only when it names no host, or `localhost`, since Windows opens any other as a network
+  share and sends that computer the person's login; a declared `file:` link never is. CJK punctuation, quotation
+  marks and box-drawing characters end a URL. The preview adds the host in the form the network uses where the
+  link writes it another way (`https://аpple.example (xn--pple-43d.example)`). A detector that throws finds
+  nothing, and is reported once on the console. Text whose colours make it unreadable (fg equal or close to bg) is
+  left to `Theme.minimumContrast`, which draws it readable: an equality test in the detector would need the resolved
   palette and still miss a colour one step away.
 - **Accessibility:** Mirrors active viewport text in `[data-terminal-text]`.
 - **Optional `clock`:** Structural `{ after(ms, run): () => void }` injection lets hosts share one timer

@@ -13,8 +13,9 @@ const ADVANCE_TOLERANCE_PX = 0.05
  * v2 optimizations:
  * 1. **Font-advance-probed ASCII run batching:** probes `measureText('MMMM')` & `measureText('iiii')`
  *    once per face on font/DPR change; when the monospace advance matches `4 * cellWidth` within
- *    `0.05 px`, batchable printable ASCII runs draw with a single `fillText` call (automatically
- *    falling back to per-cell `fillText` for non-uniform/proportional fonts).
+ *    `0.05 px`, batchable printable ASCII runs draw with two `fillText` calls, each of every second
+ *    character so that no two make a ligature, which the WebGL painter does not draw either
+ *    (automatically falling back to per-cell `fillText` for non-uniform/proportional fonts).
  * 2. **Zero whole-row `save/clip/restore`:** only individual overhanging glyphs (`isWider`) are clipped.
  * 3. **Scroll-blit fast path (`drawImage(canvas, ...)`):** when `Scene.scrollPosition` shifts by an
  *    exact device-pixel vertical delta smaller than the viewport (integer or exact-pixel fractional
@@ -304,10 +305,16 @@ export class CanvasPainter implements Painter {
     return true
   }
 
+  /** Where row `index` of `scene` starts: on a whole device pixel, as every cell does. */
+  private topOf(scene: Scene, index: number): number {
+    const { cellHeight } = this.metrics
+    return index * cellHeight - snapped(scene.offset * cellHeight, this.pixelRatio)
+  }
+
   private paintBand(scene: Scene, first: number, end: number): void {
     const { context, metrics } = this
-    const bandTop = Math.max(0, (first - scene.offset) * metrics.cellHeight)
-    const bandBottom = Math.min(this.rows * metrics.cellHeight, (end - scene.offset) * metrics.cellHeight)
+    const bandTop = Math.max(0, this.topOf(scene, first))
+    const bandBottom = Math.min(this.rows * metrics.cellHeight, this.topOf(scene, end))
     if (bandBottom <= bandTop) return
     context.save()
     context.beginPath()
@@ -358,19 +365,19 @@ export class CanvasPainter implements Painter {
       for (const mark of scene.marks ?? []) {
         if (mark.row < from || mark.row >= to) continue
         this.fillStyle(this.color(mark.color))
-        context.fillRect(1, (mark.row - scene.offset) * cellHeight + 2, Math.max(2, this.gutter - 3), cellHeight - 4)
+        context.fillRect(1, this.topOf(scene, mark.row) + 2, Math.max(2, this.gutter - 3), cellHeight - 4)
       }
     }
 
     context.translate(this.gutter, 0)
     for (let index = from; index < to; index += 1) {
       const row = scene.rows[index]
-      if (row) this.backgrounds(row, (index - scene.offset) * cellHeight)
+      if (row) this.backgrounds(row, this.topOf(scene, index))
     }
     this.images(scene, false, clipBand)
     for (let index = from; index < to; index += 1) {
       const row = scene.rows[index]
-      if (row) this.foreground(row, (index - scene.offset) * cellHeight)
+      if (row) this.foreground(row, this.topOf(scene, index))
     }
     this.images(scene, true, clipBand)
     if (scene.cursor && scene.cursor.row >= from && scene.cursor.row < to) this.cursor(scene)
@@ -419,7 +426,7 @@ export class CanvasPainter implements Painter {
   private images(scene: Scene, above: boolean, clipBand?: readonly [number, number]): void {
     for (const image of scene.images ?? []) {
       if (image.above !== above || image.source.width <= 0 || image.source.height <= 0) continue
-      const y = image.y - scene.offset * this.metrics.cellHeight
+      const y = image.y + this.topOf(scene, 0)
       if (clipBand && (y + image.height <= clipBand[0] || y >= clipBand[1])) continue
       this.context.drawImage(
         image.picture,
@@ -454,8 +461,10 @@ export class CanvasPainter implements Painter {
       const x = glyph.column * metrics.cellWidth
 
       if (glyph.batchable) {
-        if (glyph.text.length === 1 || this.batchableFace[face]) {
+        if (glyph.text.length === 1) {
           context.fillText(glyph.text, x, baselineY)
+        } else if (this.batchableFace[face]) {
+          for (const part of apart(glyph.text)) context.fillText(part, x, baselineY)
         } else {
           // Proportional/drifting font fallback: snap each ASCII glyph to its exact column cell
           for (let k = 0; k < glyph.text.length; k += 1) {
@@ -525,7 +534,7 @@ export class CanvasPainter implements Painter {
     const { context, metrics } = this
     const cursor = scene.cursor!
     const x = cursor.column * metrics.cellWidth
-    const y = (cursor.row - scene.offset) * metrics.cellHeight
+    const y = this.topOf(scene, cursor.row)
     const width = cursor.cells * metrics.cellWidth
     const thickness = Math.max(1, Math.round(metrics.cellWidth / 6))
     this.fillStyle(this.color(scene.theme.cursor))
@@ -558,6 +567,19 @@ export class CanvasPainter implements Painter {
         break
     }
   }
+}
+
+/**
+ * `text` as two that together draw it, each with a space in place of every second character. A font joins `->` or
+ * `fi` only where they are side by side, and not every browser has a way to tell a canvas not to.
+ */
+function apart(text: string): string[] {
+  const parts = ['', '']
+  for (let i = 0; i < text.length; i += 1) {
+    parts[i % 2] += text[i]!
+    parts[1 - (i % 2)] += ' '
+  }
+  return parts.filter((part) => part.trim() !== '')
 }
 
 function collectBands(flags: Uint8Array): Array<[number, number]> {

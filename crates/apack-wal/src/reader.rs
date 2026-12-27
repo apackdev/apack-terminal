@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use apack_proto::types::{BlobHash, ImageEncoding};
 
 use crate::blobs::read_blob;
-use crate::directory::{PinGuard, RecordingRegistry, read_meta};
+use crate::directory::{PinGuard, RecordingRegistry, read_meta, unless_missing};
 use crate::format::{
     KeyframeV2, MAX_RECORD_PAYLOAD, MIN_RECORD_LEN, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, RecordingMeta,
     SEGMENT_FOOTER_LEN, SegmentFooter, TimedRecord, WalRecord, check_payload_limit, decode_one_record, scan_segment,
@@ -101,19 +101,7 @@ impl WalReader {
         let is_claimed = discovery.is_claimed;
         let pin = discovery.pin;
         let canonical = pin.canonical_dir().to_path_buf();
-        let discovered = discovery.segments;
-
-        let total = discovered.len();
-        let mut segments: Vec<SegmentSummary> = Vec::with_capacity(total);
-        for (idx, (seg_id, path)) in discovered.into_iter().enumerate() {
-            let allow_fast_footer = !is_claimed && idx + 1 < total;
-            if let Some(summary) = index_segment(seg_id, path, allow_fast_footer)? {
-                if segments.last().is_some_and(|prev| summary.first_ms < prev.last_ms) {
-                    return Err(WalError::CorruptSegment("non-monotonic segment timestamps"));
-                }
-                segments.push(summary);
-            }
-        }
+        let segments = index_segments(discovery.segments, is_claimed)?;
 
         // Indexed: the reader pins nothing more until a read.
         drop(pin);
@@ -179,11 +167,41 @@ impl WalReader {
             let Some(pin) = self.registry.pin_if_present(&self.canonical, summary.id, &summary.path)? else {
                 continue;
             };
-            let slice = load_segment_slice(summary, up_to_ms)?;
+            let Some(slice) = unless_gone(load_segment_slice(summary, up_to_ms))? else {
+                continue;
+            };
             return Ok(Some(PinnedSlice { slice, _pin: pin }));
         }
         Ok(None)
     }
+}
+
+/// `None` for a segment that is not there any more: pins hold off eviction in this process only, and
+/// the recording's writer may be in another.
+fn unless_gone<T>(read: Result<T, WalError>) -> Result<Option<T>, WalError> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(WalError::Io(err)) => Ok(unless_missing(Err(err))?),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn index_segments(
+    discovered: Vec<(u64, PathBuf)>,
+    is_claimed: bool,
+) -> Result<Vec<SegmentSummary>, WalError> {
+    let total = discovered.len();
+    let mut segments: Vec<SegmentSummary> = Vec::with_capacity(total);
+    for (idx, (seg_id, path)) in discovered.into_iter().enumerate() {
+        let allow_fast_footer = !is_claimed && idx + 1 < total;
+        if let Some(summary) = unless_gone(index_segment(seg_id, path, allow_fast_footer))?.flatten() {
+            if segments.last().is_some_and(|prev| summary.first_ms < prev.last_ms) {
+                return Err(WalError::CorruptSegment("non-monotonic segment timestamps"));
+            }
+            segments.push(summary);
+        }
+    }
+    Ok(segments)
 }
 
 fn index_segment(seg_id: u64, path: PathBuf, allow_fast_footer: bool) -> Result<Option<SegmentSummary>, WalError> {
@@ -212,7 +230,7 @@ fn index_segment(seg_id: u64, path: PathBuf, allow_fast_footer: bool) -> Result<
         }));
     }
     let Some(first) = scan.records.first() else {
-        return Ok(None);
+        return if scan.unsupported { Err(WalError::UnsupportedLayout) } else { Ok(None) };
     };
     let last_ms = scan.records.last().map_or(first.at_ms, |r| r.at_ms);
     Ok(Some(SegmentSummary {
@@ -287,7 +305,11 @@ fn load_segment_slice(summary: &SegmentSummary, up_to_ms: u64) -> Result<SeekSli
     let bytes = read_regular_file_bounded(&summary.path, MAX_SEGMENT_FILE_BYTES, "WAL segment file")?;
     let scan = scan_segment(&bytes);
     if summary.sealed && scan.footer.is_none() {
-        return Err(WalError::CorruptSegment("sealed segment failed integrity check"));
+        return Err(if scan.unsupported {
+            WalError::UnsupportedLayout
+        } else {
+            WalError::CorruptSegment("sealed segment failed integrity check")
+        });
     }
     let mut iter = scan.records.into_iter();
     let Some(first) = iter.next() else {

@@ -4,7 +4,9 @@
 //!   non-kept sessions tear down with zero grace window.
 //! - Remote opt-in (`LeaseKind::BrokerGrace`): disconnecting transitions the lease into bounded
 //!   grace (`1..=MAX_LEASE_GRACE_MS`). Reconnecting with the same 32-byte [`ResumeToken`]
-//!   (verified in constant time) seamlessly resumes the lease and cancels its grace timer.
+//!   (verified in constant time) seamlessly resumes the lease and cancels its grace timer. The token
+//!   also takes the lease over from a connection that still holds it: a client whose network broke
+//!   comes back before the broker has seen its old connection close, and only it knows the token.
 //! - Per-session (`LeaseKind::Session`): pins one specific session (e.g. `Rewind` or ephemeral tool)
 //!   to the holding connection.
 
@@ -55,8 +57,6 @@ impl LeaseId {
 pub enum LeaseError {
     /// Caller attempted to release a lease it does not own (or that does not exist).
     NotOwned,
-    /// Another live connection already holds a lease with the exact same `ResumeToken`.
-    TokenInUse,
     /// Connection already holds a broker-wide lease or reached [`MAX_SESSION_LEASES_PER_CONN`].
     LimitExceeded,
 }
@@ -78,17 +78,17 @@ struct LeaseEntry {
 pub struct AcquireOutcome {
     /// Assigned or resumed lease ID.
     pub lease_id: LeaseId,
-    /// `true` if an existing in-grace lease was resumed.
+    /// `true` if an existing lease was resumed from grace, or taken over from the connection that held it.
     pub resumed: bool,
     /// Cancelled grace timer ID, if an in-grace lease was resumed.
     pub cancelled_timer: Option<TimerId>,
+    /// The connection an existing lease was taken over from. It is its client's old one, to be closed.
+    pub taken_from: Option<ConnId>,
 }
 
 /// Outcome of releasing, disconnecting, or expiring leases.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LeaseChanges {
-    /// Grace timers that must be scheduled for disconnected `BrokerGrace` leases: `(lease_id, deadline)`.
-    pub schedule_grace: Vec<(LeaseId, TimestampMs)>,
     /// `true` when the last active broker lease (live or in-grace) just ended and non-kept sessions must tear down.
     pub teardown_non_kept: bool,
     /// Sessions whose last session-specific lease just ended.
@@ -130,7 +130,9 @@ impl LeaseTable {
         self.leases.values().any(|e| matches!(e.kind, LeaseKind::Session(s) if s == session))
     }
 
-    /// Acquires a new lease or resumes an in-grace `BrokerGrace` lease matching `resume_token`.
+    /// Acquires a new lease, or makes `conn` the holder of the `BrokerGrace` lease with the same `resume_token`,
+    /// whether that lease waits in grace or another connection still holds it. That connection has no lease
+    /// from then on: its close neither ends this one nor starts its grace.
     ///
     /// Enforces at most one broker-wide lease and at most [`MAX_SESSION_LEASES_PER_CONN`] session
     /// leases per connection so a single client cannot exhaust global grace slots or memory.
@@ -157,22 +159,23 @@ impl LeaseTable {
         if let LeaseKind::BrokerGrace { grace_ms, resume_token } = kind
             && let Some((existing_id, existing_state)) = self.find_by_token(&resume_token)
         {
-            return match existing_state {
-                LeaseState::Held(_) => Err(LeaseError::TokenInUse),
+            let entry = self.leases.get_mut(&existing_id).expect("found entry");
+            entry.kind = LeaseKind::BrokerGrace { grace_ms, resume_token };
+            entry.state = LeaseState::Held(conn);
+            let (cancelled_timer, taken_from) = match existing_state {
+                LeaseState::Held(owner) => (None, Some(owner)),
                 LeaseState::InGrace { timer } => {
-                    let entry = self.leases.get_mut(&existing_id).expect("found entry");
-                    entry.kind = LeaseKind::BrokerGrace { grace_ms, resume_token };
-                    entry.state = LeaseState::Held(conn);
                     self.in_grace_count -= 1;
-                    Ok(AcquireOutcome { lease_id: existing_id, resumed: true, cancelled_timer: Some(timer) })
+                    (Some(timer), None)
                 }
             };
+            return Ok(AcquireOutcome { lease_id: existing_id, resumed: true, cancelled_timer, taken_from });
         }
 
         let id = LeaseId(NonZeroU64::new(self.next_id).expect("LeaseId counter must stay non-zero"));
         self.next_id = self.next_id.checked_add(1).expect("LeaseId overflow");
         self.leases.insert(id, LeaseEntry { kind, state: LeaseState::Held(conn) });
-        Ok(AcquireOutcome { lease_id: id, resumed: false, cancelled_timer: None })
+        Ok(AcquireOutcome { lease_id: id, resumed: false, cancelled_timer: None, taken_from: None })
     }
 
     /// Explicitly releases a lease owned by `conn`.
@@ -237,7 +240,6 @@ impl LeaseTable {
                             entry.state = LeaseState::InGrace { timer };
                         }
                         self.in_grace_count += 1;
-                        changes.schedule_grace.push((id, deadline));
                     } else {
                         // Hard cap reached: err on the side of teardown rather than leaking state.
                         self.leases.remove(&id);

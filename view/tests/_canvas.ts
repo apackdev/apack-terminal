@@ -20,6 +20,21 @@ export interface Drawn {
   readonly clips: ReadonlyArray<readonly [number, number, number, number]>
 }
 
+/** The text drawn, with what was drawn over the same place in turn, each filling the other's spaces, as one */
+export function textDrawn(drawn: readonly Drawn[]): Array<{ readonly text: string; readonly x: number; readonly y: number }> {
+  const out: Array<{ text: string; x: number; y: number }> = []
+  for (const { kind, text = '', x, y } of drawn) {
+    if (kind !== 'text') continue
+    const last = out.at(-1)
+    if (last && last.x === x && last.y === y && last.text.length === text.length) {
+      last.text = [...last.text].map((character, index) => (character === ' ' ? text[index]! : character)).join('')
+    } else {
+      out.push({ text, x, y })
+    }
+  }
+  return out
+}
+
 /**
  * `cellWidth` is how wide the font's own characters measure. A string of several code units measures that
  * for each, which is how a case has a character wider than its cell.

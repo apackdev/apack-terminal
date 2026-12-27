@@ -65,10 +65,12 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
   unified per-connection `MemoryBudget` (charging both `OutboundQueue` and `RawOutputFlow::pending_utf8` against
   `max_queue_bytes`), leases, and monotonic `StreamAttachmentId`-keyed routing across shards (preventing stale
   cross-session frame/stall races on `StreamId` reuse). Bounded reactor event draining
-  (`MAX_SHARD_EVENTS_PER_TURN`) and per-connection in-flight shard command permits prevent floods from starving
-  control RPCs or shutdown.
+  (`MAX_SHARD_EVENTS_PER_TURN`) and per-connection in-flight shard command permits, which also bound the
+  payload bytes those commands hold (`MAX_INFLIGHT_BYTES_PER_CONN = 16 MiB`), prevent floods from starving
+  control RPCs or shutdown. It sleeps until something wakes it or the next deadline it keeps itself is due.
 - **Session Shards (`shard/`, `shard_windows.rs`):** Sessions are placed on the least-loaded shard among
-  `K = min(cores, 8)` (overridable via `serve --shards <1..=8>`). Each shard owns its `SessionMachine`s,
+  `K = min(cores, 8)` (overridable via `serve --shards <1..=8>`), counting those the reactor has placed on a
+  shard that has not yet reported them registered or refused. Each shard owns its `SessionMachine`s,
   `GhosttyEngine` instances, and `TimerWheel` exclusively on one thread — **zero cross-thread mutexes on the
   hot VT/diff path**:
   - **Unix:** Each shard multiplexes all of its sessions' non-blocking PTY master fds inside one
@@ -99,58 +101,91 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
     of each turn (`feed_replays`, ahead of backlogs and reads) within the session's VT budget, in the
     same slices as PTY output, a resize record charged as it costs; the next turn comes at once while
     any is left. Views are not sent the replay part way: a replay that is over forces them a full
-    sync. A restored session's shell output waits in its backlog behind the replay, its exit waits for
-    it, and its recording's first keyframe is taken only once it is over; ending the session ends the
-    replay where it is, with a CAN if that is inside a sequence, so the shell's last output is not
-    taken as the rest of it.
-  - **Recordings are opened off the shard (`shard/opening.rs`):** a recording is on a disk that may be
-    slow, and one whose last session is still being written out is waited for, up to
-    `WRITER_SETTLE_TIMEOUT = 5 s`. So a `Spawn` or `Rewind` that names a recording has a thread of its own
-    open it, read the segment it starts from and load that segment's images, at most `MAX_OPENING = 8` at a
-    time per shard, the rest waiting their turn on their clients' command permits. The shard runs its
-    other sessions meanwhile, and builds the new one when `RecordingOpened` comes back. The request is
-    answered then, so the same connection's later requests can be answered before it. A shutdown, or the
-    shard failing, refuses those still waiting at once, and what is opened for them after that is closed.
+    sync. A `Seek` replaces a replay under way. A restored session's shell output waits in its backlog
+    behind the replay, its exit waits for it, and its recording's first keyframe is taken only once it is
+    over; ending the session ends the replay where it is, with a CAN if that is inside a sequence, so the
+    shell's last output is not taken as the rest of it.
+  - **Recordings are opened, and programs started, off the shard (`shard/opening.rs`):** a recording is on a
+    disk that may be slow, and one whose last session is still being written out is waited for, up to
+    `WRITER_SETTLE_TIMEOUT = 5 s`; a program is started once its directory has been looked at and its file
+    loaded, which on a network mount that has gone away takes as long as the mount does. So every `Spawn`,
+    `Rewind` and `Seek` has a thread of its own open the recordings it names, read the segment it starts from,
+    load that segment's images and start the program, at most `MAX_OPENING = 8` at a time per shard, the rest
+    waiting their turn on their clients' command permits. The shard runs its other sessions meanwhile, and
+    builds the new one, or shows the moment sought, when `RecordingOpened` comes back. The request is
+    answered then, so the same connection's later requests can be answered before it. A `Seek` replaces one of
+    the same session that has not been answered yet, which is refused with `Busy`. A shutdown, or the
+    shard failing, refuses those still waiting at once, and what is opened for them after that is closed. A
+    program started for a session that is not to be, because it was refused or the shard is gone, is killed;
+    a broker that is stopping waits for that too, though no longer than `SHARD_JOIN_TIMEOUT = 5 s`.
+    A session whose client left while it was starting is ended as soon as it is registered. A recording
+    still in use after the wait, or by another broker, is refused with `Busy`; one that another build wrote
+    with `Unsupported`. A session that is refused, for this or because its program does not start, leaves no
+    recording directory behind that it created and wrote nothing in.
   - **Tier 0 mailbox lanes:** a shard's mailbox has a priority lane (`Shutdown`, `TeardownAll`, lease
     teardowns, `SetKept`, `Detach`, `CancelConnWaiters`, and the shard's own feedback) and one FIFO
     per client connection, which holds that client's requests (`Kill` among them) in the order it sent
-    them, so its pipelined requests are answered in order (but for one waiting for a recording to be opened or
-    replayed, which holds up only what needs that session). Each turn runs the priority lane in full, then at most
+    them, so its pipelined requests are answered in order (but for one waiting for a session to be opened or
+    its recording to be replayed, which holds up only what needs that session). A `Detach` of a stream with input
+    still queued goes right behind that input instead, so what a client typed before it left the stream reaches
+    the program; what it had only asked for is dropped. A `Kill` does not wait for a replay: what its client had
+    sent the session before it, and is held up by the replay, is answered `NoSuchSession`, and then the `Kill`
+    runs. Each turn runs the priority lane in full, then at most
     `MAX_CLIENT_CMDS_PER_TURN = 64` client commands round-robin across connections, stopping early after
     `8 ms` or when priority work arrives (but always running at least one). PTY reads and timers run between
     every two batches, so one client pipelining expensive requests delays its own replies, not other
     sessions. When a connection closes, its queued commands are dropped (a queued `Spawn`, `Rewind` or `Kill` still
     runs). The reactor waits at most `SHARD_JOIN_TIMEOUT = 5 s` for shard threads at exit.
   - **A panicking shard fails alone:** the shard thread catches a panic, tears down its sessions and reports
-    them ended, marks itself so new sessions go to other shards, and refuses every command still routed to
-    it until shutdown. Aborting instead would end every other shard's sessions too, kept ones included.
+    them ended, marks itself so new sessions go to other shards, and refuses the request it was handling and
+    every command still routed to it until shutdown. Aborting instead would end every other shard's sessions
+    too, kept ones included.
   - **PTY in-flight credit:** everything a session's PTY output makes its shard send the reactor unasked —
     raw output chunks and push events alike — is charged to one byte credit (`InflightCredit`) and released
     when the reactor has put it in a connection's outbound queue (where the `16 MiB` budget applies). A
     session's PTY reads pause at `2 MiB` in flight (or the shard's at `8 MiB`) and resume below half that, so
-    nothing a PTY emits can outrun the reactor. Inside `SessionMachine`, state-replacing events (`Title`,
-    `CwdChanged`, `Progress`, `ProgramStatus` per id) are coalesced to the latest per VT feed, and bursty
-    ones (`Bell`, `Notification`, `Clipboard`) are limited to `MAX_BURST_EVENTS_PER_WINDOW = 32` per kind per
-    second, the rest counted in `SessionSummary::dropped_events`.
-    Exit drains keep reading to unblock the child. At either high-water mark the shard can shed
+    nothing a PTY emits can outrun the reactor. Inside `SessionMachine`, bursty events (`Bell`,
+    `Notification`, `Clipboard`) are limited to `MAX_BURST_EVENTS_PER_WINDOW = 32` per kind per second, the
+    rest counted in `SessionSummary::dropped_events`. Events that tell of state (`Title`, `CwdChanged`,
+    `Progress`, `ProgramStatus` per id) are coalesced to the latest per VT feed. The command events of a
+    session without a marks key are limited to `MAX_UNVOUCHED_CMD_EVENTS_PER_WINDOW = 64` per second, and all
+    these events together to `MAX_EVENT_BYTES_PER_WINDOW = 2 MiB` per second.
+  - **No state is dropped:** the session remembers what the limits held back (that the title, directory or
+    progress changed, which status ids, and the ids of at most the newest `MAX_COMMANDS = 256` commands) and
+    sends each as it is by then when the second ends, or before `Exited`, where the commands come as one list
+    that all streams share (`FinalCommands`). So a client that builds its state from events ends up with the
+    session's own: the last command of a flood does not stay running for it. A command held back keeps every
+    later one behind it, so they arrive in order. `ProgramStatusCleared` is never held back.
+  - **Shedding:** Exit drains keep reading to unblock the child. At either high-water mark the shard can shed
     intermediate pushes. It counts the missing raw suffix from each attachment's starting offset,
     and refreshes a watch whose baseline the reader missed, even if its timer already fired.
     The final search updates and completion of a running command precede `Exited` and bypass
     shedding only once the machine has stopped. Per-connection budgets still apply.
   - **Windows:** `shard_windows.rs` (`ConPtyBridge`) bridges blocking ConPTY pipe I/O into the shard's
     bounded command channel, using a two-phase `Option<ExitDrainState>` (`None -> Some(ExitDrainState { code, signal, deadline })`)
-    so trailing ConPTY bytes flush before `Exited`.
-- **Bounded Foreground-Verification Worker (`shard/mod.rs`):** Blocking `sysinfo`/Win32 foreground-process checks
+    so trailing ConPTY bytes flush before `Exited`. `Exited` waits for the end of the output, or for `2 s` in
+    which none came: a turn that read some, or could not read because an image was loading, starts the time
+    again.
+- **Bounded Foreground-Verification Worker (`shard/mod.rs`):** Blocking `sysinfo` foreground-process checks
   for OSC 7501 status confirmation run off the shard thread via a bounded queue (`FG_VERIFY_QUEUE_CAP = 64`)
   with per-session `fg_inflight` coalescing, posting typed confirmation events back to the owning shard.
+  ConPTY has no foreground process group, so on Windows a status that names an `app` stays `Confirmed::Unknown`.
 - **Unified `TimerWheel` (`apack-core/src/time.rs`):** Nothing polls. Timers exist only for genuine
   wall-clock contracts:
   - DEC 2026 synchronized-output hold cap (`SYNC_HOLD_MAX_MS = 1_000 ms`)
   - Incremental `SetSearch` coalescing (`SEARCH_COALESCE_MS = 150 ms`)
+  - The end of a session's event window (`BURST_EVENT_WINDOW_MS = 1_000 ms`) while state waits for it
   - Connection authentication handshake timeout (`AUTH_HANDSHAKE_TIMEOUT_MS = 10_000 ms`)
   - Broker and per-session lease reconnect grace timers
   - Idle session scrollback compression (`DEFAULT_IDLE_COMPRESS = 2 s`), graceful kill escalation
     (`DEFAULT_KILL_ESCALATE = 2 s`), and caller `Wait` deadlines
+  - The end of a session that will not go: `KILL_SETTLE = 500 ms` after its `SIGKILL`, `HANG_UP_SETTLE = 1 s`
+    after its terminal was closed, with a look at what is left every 20 ms while it is being ended
+  - A closing connection whose peer has stopped reading its last replies
+    (`DEFAULT_GRACEFUL_DRAIN_TIMEOUT = 5 s` without progress, `MAX_CLOSING_TIME = 5 min` in all)
+  - A look, every 250 ms (`TERMINAL_RECHECK`), at the terminal of a program that has closed it and still runs.
+    The program can open it again, of which the kernel gives no notice: the master of a terminal nobody has
+    open is ready to be read, at end-of-file, all along
 
 - **Search and `Wait` cost:** `libghostty-vt` searches the whole terminal whatever rows are asked for, so
   the session normally checks `WaitCondition::Text` once over the changed rows with a bounded margin
@@ -180,12 +215,13 @@ Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks l
   watches (one per stream); a `SetSearch` from another stream past that is refused with `ResourceLimit`.
   When output changes or history is evicted, a query containing a newline gets a full refresh
   on the same timer. A fresh span can start on either side of a dirty range across a hard break.
+  A grid resize also has every watch search again on that timer, so dragging a window edge costs one search
+  per `150 ms`, not one per size.
   Process exit flushes pending searches before broadcasting `Exited`, so a closed view can keep
-  the final matches without another request. Single-line watches keep counts per line from deltas. `libghostty-vt` reports
-  overlapping matches (`aa` three times in `aaaa`), so a line's matches never depend on where its logical
-  line starts; for an engine whose matches do not overlap (`VtEngine::search_matches_overlap` is `false`,
-  the default) the session also searches again the first logical line left after scrollback eviction and
-  the logical line after a changed range, whose starts those changes can move.
+  the final matches without another request. Single-line watches keep counts per line from deltas, searching
+  whole logical lines: a changed range is widened over every row that wraps onto the next, blank ones too. An
+  engine reports overlapping matches (`aa` three times in `aaaa`), so a line's matches never depend on where
+  its logical line starts.
 
 ## Process-Tree & Lifetime Model (`apack-os`, `apack-core/src/lease.rs`)
 
@@ -199,11 +235,33 @@ Session lifetimes are explicitly modeled by `SessionLifetime` (`Kept`, `LeaseBou
   disconnects (or when the last unleased client disconnects).
 - **`LeaseKind::BrokerGrace { grace_ms: LeaseGraceMs, resume_token: ResumeToken }`:** Allows sessions to
   survive control-connection drops for up to `grace_ms`. If no client reclaims `resume_token` before expiry,
-  the broker tears down all unkept sessions and exits.
+  the broker tears down all unkept sessions and exits. The token is a 32-byte secret, so whoever presents it
+  takes the lease over even from a connection that still holds it: a client whose link dropped comes back
+  before the broker has noticed. The old connection is closed then, and its end tears nothing down.
 - **`LeaseKind::Session(SessionId)`:** Scopes a lease to one session (`MAX_SESSION_LEASES_PER_CONN = 64`).
+- **Sessions still starting:** A spawn carries the count of teardowns so far (`BrokerAction::SpawnSession`), and
+  `BrokerCore::register_spawned_session` tears the session down at once, unless it is kept, if there has been
+  one since: whoever it was started for has gone.
 - **`SessionLifetime::ConnBound(ConnId)`:** Tears down the session immediately when its owning connection closes
   (used by `Rewind` playback sessions so they never outlive their viewer).
 - **Crash-Only Failure Mode:** Failure always errs toward teardown rather than orphaned shells.
+
+### Starting a Shell
+
+- **Directory.** `SpawnSpec::cwd` is where the program starts. An explicit command (`argv` given) is not
+  started if that is not there or not a directory: the spawn fails and says so, since a command run elsewhere
+  than it was meant for can do harm. The default shell starts in the home directory instead.
+- **Descriptors (Unix).** A shell gets its terminal as descriptors 0 to 2 and nothing else of the broker's.
+  Between `fork` and `exec` the child marks every other descriptor close-on-exec (`close_range` on Linux, one
+  at a time elsewhere), which covers those the broker was itself started with. macOS has no call that opens a
+  descriptor and marks it at once, so shells there are also started one at a time, each once its program's
+  file has been opened, so one on a network mount that has gone away holds up no other. A shell that held
+  another session's terminal would keep that session from ending.
+- **Descriptor limit (Unix).** `serve` raises its soft limit to `10_240`, or to the hard limit if that is
+  lower: macOS starts programs with 256, which some 75 recorded sessions use up. Shells are given the limit
+  the broker was started with.
+- **Terminal modes (Unix).** New terminals have `IUTF8` set, so that Backspace in a line the kernel edits
+  erases a whole character.
 
 ### Signal Safety (`SignalTarget` & `KillTarget`)
 
@@ -216,9 +274,13 @@ Session lifetimes are explicitly modeled by `SessionLifetime` (`Kept`, `LeaseBou
   making the child the leader of its own session and process group. A session's tree is read with
   `tree_members(leader, Reach)` while the leader is alive (`Reach::Session`: `sid == leader`;
   `Reach::Tree`: also `setsid()` descendants still linked through the parent chain), a process with many
-  threads once although Linux gives each an ID, and each member is
+  threads once although Linux gives each an ID; sessions ended together are found in one reading of the
+  machine's processes (`ProcessTable`). Each member is
   remembered by PID and start time, so `signal_member` signals it later only if it is still that
-  process (through a `pidfd` on Linux). Teardown probes exit via `waitid(P_PID, pid, ..., WEXITED | WNOHANG |
+  process (through a `pidfd` on Linux). Both are read from `/proc/<pid>/stat` on Linux and with
+  `sysctl(KERN_PROC_PID)` on macOS, where `proc_pidinfo` is refused for a program running as another user
+  (`sudo`, `top`). A process whose first thread has ended is a zombie to Linux, but it counts as running while
+  another of its threads does. Teardown probes exit via `waitid(P_PID, pid, ..., WEXITED | WNOHANG |
   WNOWAIT)`, which only pins the exited leader's PID as a zombie until the ending is over; it never triggers a
   signal. (As with standard POSIX process-tree tracking without OS-specific cgroups or subreapers, a
   grandchild that calls `setsid()` and whose intermediate parent exits before discovery—reparenting it to
@@ -226,8 +288,8 @@ Session lifetimes are explicitly modeled by `SessionLifetime` (`Kept`, `LeaseBou
 - On Windows (`crates/apack-os/src/tree_windows.rs`, `conpty_windows.rs`), every ConPTY session's process is
   created inside a dedicated Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
   (`PROC_THREAD_ATTRIBUTE_JOB_LIST` on its own `CreateProcessW`), so no instruction of it, and no process it
-  starts, runs outside the job; a job that cannot be assigned fails the spawn. Closing the handle terminates the
-  entire process tree in the kernel.
+  starts, runs outside the job; a job that cannot be assigned fails the spawn. Closing the handle, as the end of
+  the broker does however it comes, terminates the entire process tree in the kernel.
 
 ### Ending a Session: Two Verbs
 
@@ -247,28 +309,50 @@ Both send `SIGHUP` first and give the full grace (`kill_escalate_after`, `2 s` b
 - **`End::Kill`** — the explicit `Kill` command. Everything in the tree, `setsid()` descendants included, gets
   `SIGHUP` and the same grace so handlers can finish; the session ends once nothing in the tree is left, or
   when the grace runs out, at which point whatever is left — `nohup` and `setsid` descendants included — is
-  killed. A `Kill` arriving during a hang-up turns it into a kill.
+  killed. Those that left the session are stopped (`SIGSTOP`) first, and what they started is looked for, since
+  a supervisor would answer its worker's death with a new one that nothing links to the tree once the
+  supervisor is gone too. The tree is then read again, and what is found killed, until nothing is found, for at
+  most `KILL_SETTLE = 500 ms`. A `Kill` arriving during a hang-up turns it into a kill, with the whole grace from
+  there, for what the hang-up had spared.
 
-A shell that exits by itself ends its session with nothing signalled: whatever it left running is left
-running. Its exit itself wakes the shard: a small thread per session (`SpawnedPty::on_leader_exit`) blocks
-until the leader has exited, without reaping it (`waitid(..., WEXITED | WNOWAIT)`, or a wait on the process
-handle), since no EOF need follow (a job left running can hold the terminal open, and ConPTY stays open while
-the broker holds it). A leader that can no longer be waited for has ended with its status unknown, and so has
-its session. `serve` restores the default action of `SIGCHLD` when it starts, which it can inherit ignored
-from what started it: Linux would then reap every shell itself, and its status would be lost. On Windows both verbs close the session's job object, which kills the whole tree at once, so a
-hang-up cannot spare anything there.
+A process that runs as another user (`sudo`), or is stuck in the kernel, outlives the `SIGKILL`. It holds the
+session up for `KILL_SETTLE`. If it is the leader, the broker then closes the terminal's master, for which the
+kernel hangs the leader up whichever user it runs as, and gives it `HANG_UP_SETTLE = 1 s` more. The session ends
+without it after that: `Exited` has no status, and lists what still runs in `survivors`, for either verb. Once a
+session is being ended it cannot be kept any more: `Keep` is refused with `NoSuchSession`.
+
+A shell that exits by itself ends its session with nothing signalled: whatever it left running is left running.
+On Windows its job object is let go of for that (`TreeGuard::release`), and only what is attached to the
+session's console ends, with the console. Its exit itself wakes the shard: a small thread per session
+(`SpawnedPty::on_leader_exit`) blocks until the leader has exited, without reaping it (`waitid(..., WEXITED |
+WNOWAIT)`, or a wait on the process handle), since no EOF need follow (a job left running can hold the terminal
+open, and ConPTY stays open while the broker holds it). A leader that can no longer be waited for has ended
+with its status unknown, and so has its session. `serve` restores the default action of `SIGCHLD` when it
+starts, which it can inherit ignored from what started it: Linux would then reap every shell itself, and its
+status would be lost. For a shell that a signal ended, `Exited::signal` is the signal's name (`SIGSEGV`),
+whatever language the system's messages are in.
+
+On Windows both verbs terminate the session's job object, which ends the whole tree at once with exit code 1,
+so a hang-up cannot spare anything there.
 
 ### Windows ConPTY
 
-Windows sessions run against the bundled Microsoft ConPTY (`windows/conpty/<arch>/conpty.dll` + `OpenConsole.exe`),
-copied beside built binaries and test executables by `crates/apack-os/build.rs`. `crates/apack-os/src/conpty_windows.rs`
-owns the spawn: it loads that `conpty.dll` by its full path (never by bare name, and never falling back to the
-inbox ConPTY), opens the pseudoconsole and calls `CreateProcessW` itself, keeping `portable-pty`'s command-line
-quoting, program search and environment. Before it binds, the broker restricts every later DLL load to its own
-directory and System32 (`SetDefaultDllDirectories`) and loads the bundled ConPTY, failing at start, by name, if it
-is missing. `crates/apack-os/src/pty_windows.rs` handles ConPTY-specific quirks
-explicitly: `ClosePseudoConsole` teardown sequencing and bounded drain behavior
-without hanging on missing EOF.
+Windows sessions run against the bundled Microsoft ConPTY (`windows/conpty/<arch>/conpty.dll` +
+`OpenConsole.exe`), copied beside built binaries and test executables by `crates/apack-os/build.rs`.
+`crates/apack-os/src/conpty_windows.rs` owns the spawn: it loads that `conpty.dll` by its full path (never by
+bare name, and never falling back to the inbox ConPTY), opens the pseudoconsole and calls `CreateProcessW`
+itself, keeping `portable-pty`'s command-line quoting and environment, to which it adds the variables that are
+not valid Unicode. A program named without one of the extensions in `PATHEXT` is looked for with each of them
+before it is looked for as it stands: npm puts `npm`, a script for Unix shells, beside `npm.cmd`. A working
+directory in the form `\\?\C:\proj` is given to the program as `C:\proj`, since `cmd.exe` cannot start in the
+other.
+
+Before it binds, the broker restricts every later DLL load to its own directory and System32
+(`SetDefaultDllDirectories`), has Ctrl+C handled again (`SetConsoleCtrlHandler(NULL, FALSE)`: a program started
+in a new process group, as an auto-started broker is, ignores it, and so would every shell), and loads the
+bundled ConPTY, failing at start, by name, if either of its two files is missing.
+`crates/apack-os/src/pty_windows.rs` handles ConPTY-specific quirks explicitly: `ClosePseudoConsole` teardown
+sequencing and bounded drain behavior without hanging on missing EOF.
 
 ## VT Core, Graphics & Hostile-PTY Security Boundary (`apack-vt-ghostty`)
 
@@ -279,8 +363,10 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
   never touches the filesystem; probe validation uses the sealed `NamedImageProbe` type and all `extern "C"`
   callbacks route through a `catch_unwind` trampoline). When `SpawnSpec.image_files` is enabled, validated
   file/SHM reads run off-shard in `crates/apack-os/src/image_sources/` using handle-relative traversal:
-  Windows (`NtCreateFile` + `FILE_OPEN_REPARSE_POINT`) refuses all reparse points (symlinks and NTFS
-  junctions), UNC shares, devices, and named pipes; POSIX (`openat2` / `readlinkat` + `dir_stack`) resolves
+  Windows (`NtCreateFile` + `FILE_OPEN_REPARSE_POINT`) refuses links (reparse points whose tag is a name
+  surrogate: symlinks and NTFS junctions; not those of OneDrive or deduplication), UNC shares, devices, and
+  named pipes, and from a directory that may not be opened on opens the rest of the path at once with
+  `OBJ_DONT_REPARSE`; POSIX (`openat2` / `readlinkat` + `dir_stack`) resolves
   safe symlinks (e.g., macOS `/var -> /private/var`), goes through a directory it may search but not read
   (`O_PATH` / `O_SEARCH`, as opening the full path would), while refusing `/proc`/`/sys`/`/dev` (except `/dev/shm`),
   symlink loops, special filesystems, and non-regular files. Otherwise only inline payloads (`t=d`) are
@@ -292,6 +378,18 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
   command written at ground; off ground the next slice stops at ground first), then the next most, until
   under it. The library's own work per placement grows with the placements kept, so the cap is what bounds
   it (about `130 µs` per placement command at the cap).
+- **Images that move:** a program scrolling the alternate screen, or a scroll region that feeds the history,
+  puts images on other lines without a Kitty command. The engine compares the cells its images start at after
+  output that scrolled, and raises `images_gen` when one changed; lines keep their numbers when the whole
+  primary screen scrolls, so plain output does not. It reads the cells only while an image starts on the
+  screen (under `0.4 ms` at the placement cap). Where images go is the library's doing: it leaves them where they
+  are when lines are inserted or deleted (`CSI L`, `CSI M`) and when the whole screen scrolls down (`ESC M`,
+  `CSI T`), though the text moves.
+- **Relative Kitty placements (`P=`, `Q=`):** one relative to an ordinary placement is listed at the line and
+  column its parent and offsets give, down a chain of them too, unless that is above the first line. One
+  relative to a virtual (`U=1`) placement is not supported and never listed: the library's storage gives no
+  place for it, and its render state measures from the topmost placeholder in view, which is wrong once the
+  parent's first rows have scrolled out.
 - **Unplaced Kitty image-count cap (`MAX_STORED_IMAGES_PER_SCREEN = 8192`):** images transmitted without
   any placement (`a=t`, `a=T`, `a=f`) are bounded not only by `libghostty-vt`'s `64 MiB` pixel storage
   limit, but also by deterministic per-screen image-count tracking in `GhosttyEngine`
@@ -341,10 +439,20 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
     (compared in constant time via `ct_eq_32`) AND a strictly increasing sequence number can produce
     `VouchedExitCode` (`CommandOutcome::Exited`) or emit `PromptArrived`. Invalid or replayed keyed marks are
     rejected and counted in `refused`, never downgraded to claims.
+  - A vouched prompt (`V;A`) or start (`V;S`) ends a command that is still running as
+    `Unknown(UnknownReason::Superseded)`: only the shell can vouch for one, and it does so only once that
+    command is over, but nothing has vouched for how it ended. So the shell sends `V;F` before `V;A`.
+  - A keyed session takes its directory from `V;F` alone, so it hears of a change when the command that made it
+    ends. `OSC 7` and an unvouched `OSC 633;P;Cwd=` are ignored there: embedders start programs where the shell
+    says it is, and a printed file could name any directory.
+  - In `Claimed` mode an `OSC 633;E` that follows the start mark names the running command if it has no text yet,
+    and clients get its `CommandStarted` again with the text.
   - A restored tracker holds only what a live one could, since a keyframe comes from a client-chosen
     directory: in `Claimed` mode no command is `Exited` (a restored or replayed-in vouched exit becomes the
     claim of the same code, and so does the history a keyed recording brings to a shell without a key), and
     no two commands share an ID (a repeated ID, or `0`, is given a fresh one above the rest).
+  - A session keeps its newest `MAX_COMMANDS = 256` commands. Clients that keep a list of their own from events
+    drop the oldest past as many.
   - Where a command's prompt, output and end are is kept as anchors in the text (`VtEngine::anchor_pos`), and
     turned into line numbers only when they are asked for. `libghostty-vt` moves its tracked references with
     the text, so a command keeps its place through scrolling and reflow. It has none while the other screen is
@@ -355,9 +463,16 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
     is other text, so commands from a recording's keyframe have no place in it.
   - `CommandOutput` reads from the line the output began on to the cell before the place it ended: the row
     above when that is the start of a row, since the shell draws its next prompt there.
+  - `TextOf`, `TextOfRect` and `CommandOutput` answer with at most `MAX_STRING_BYTES` (`1 MiB`, a sixteenth of what
+    may wait on a connection) and, when there is more, the cell the rest begins at (`VtEngine::text_page`). A page
+    ends where a row does and keeps the line break and blanks that lead on to the next, so the pages one after
+    another are the whole text. The broker keeps nothing between two of them: `CommandOutput` names the epoch of
+    its cell, and one from before a reflow or a switch of screen is refused as `StaleEpoch`, like a span is.
   - `MARKS_KEY_ENV` (`APACK_TERMINAL_KEY`) is kept distinct from the broker auth env var
     (`APACK_TERMINAL_AUTH_KEY`), which `serve` reads and removes from its process environment before spawning
-    any worker thread or shell.
+    any worker thread or shell. On Unix it overwrites the value first: the user's other programs can go on
+    reading the environment a process was started with (`/proc/<pid>/environ`, `ps eww`). The program that
+    started the broker may have it in its own environment still.
 - **Bounded OSC 7501 program statuses (`apack-core/src/status.rs`):** Capped at `MAX_STATUSES = 256` records
   and `512` bytes per field, with hierarchical prefix `Clear`, ancestor `app` inheritance, pure sans-IO
   `argv[0]`/interpreter/alias verification against off-shard foreground process checks, late-attach status
@@ -383,7 +498,11 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   `records_end_offset` plus the incremental SHA-256 digest over `[0..records_end_offset]` so untrusted PTY
   bytes inside a record can never spoof a sealed footer), and syncs the directory. Sealed historical segments
   verify via their SHA-256 footer; the tail/active segment and any live claimed directory always verify
-  sequentially and truncate torn tails cleanly at `valid_records_end`.
+  sequentially and truncate torn tails cleanly at `valid_records_end`. A tail is torn only if its bytes are:
+  a whole record (its CRC32C holds) that this build cannot read was written by another, and is refused with
+  `UnsupportedLayout`, the recording left as it is. A keyframe's payload begins with `KEYFRAME_LAYOUT`,
+  raised with every change to what a `KeyframeV2` encodes, the wire types in it included; a test compares
+  one with the bytes of `crates/apack-wal/src/tests/keyframe_layout.hex` to notice such a change.
 - **Rollover after a burst.** When the writer first requests a new keyframe it wakes the owning
   shard. A request can arrive just after the shard has checked the flag and chosen its idle timeout.
   The wake survives that race on both the Unix poller and the Windows mailbox. Further writes share
@@ -400,22 +519,26 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   (`File::try_lock`: `flock` on Unix, `LockFileEx` on Windows) before it recovers or writes anything, and holds
   it for its life; the in-process `RecordingRegistry` cannot see another broker, so without the lock a second
   one adopted the first's tail and both wrote it. A second writer is refused with `AlreadyClaimed`. A foreign
-  directory is refused before the lock file is written into it. On Unix segment files are also opened
-  `O_APPEND`, so a writer the lock does not stop still cannot overwrite a record (not on Windows, where an
-  append-only handle cannot be truncated to roll back a failed write).
+  directory is refused before the lock file is written into it. A tail that has to be recovered while a reader
+  holds it is waited for until the same deadline as the recording's last writer. On Unix segment files are also
+  opened `O_APPEND`, so a writer the lock does not stop still cannot overwrite a record (not on Windows, where
+  an append-only handle cannot be truncated to roll back a failed write).
 - **Timestamps a TypeScript peer reads exactly:** `created_ms` in `meta.apkm`, a footer's `first_ms` and
   `last_ms`, and every record's `at_ms` are refused past `MAX_WAL_TIMESTAMP_MS` (`2^53 - 1`) when read, and the
   writer clamps the clock it is given to that bound, so it never writes a recording it cannot read back.
+  The timeline never goes back: when the wall clock does, it goes on from the last timestamp written at the
+  clock's pace until the clock has passed it again.
 - **$O(1)$ budget eviction:** When total size exceeds `DEFAULT_BUDGET_BYTES` (`32 MiB`), oldest unpinned
   sealed segments are unlinked directly (zero full-file rewrites, zero Windows rename-sharing failures) and
-  unreferenced blobs are swept. Eviction stops at the first pinned segment, so it never leaves a hole in the
-  timeline; so a segment is pinned only while it is read. `WalReader::open` pins every segment while it
-  indexes them and then releases them all: a rewound session keeps its reader for its life and must not stop
-  the eviction of a recording still being written. A read (`pin_moment`, `pin_latest`) pins the one segment
-  it reads for as long as its `PinnedSlice` is held, which the shard holds only until the keyframe's blobs
-  are loaded. A segment evicted since the reader indexed it is history the recording no longer has: a seek
-  to it lands on the oldest indexed segment left (from its keyframe), and `Sought` / `Rewound` report that
-  later moment.
+  unreferenced blobs are swept, after the keyframe that takes their place is synced to the disk. Eviction stops
+  at the first segment that is pinned or cannot be deleted, so it never leaves a hole in the timeline, and tries
+  that one again the next time. So a segment is pinned only while it is read. `WalReader::open` pins every
+  segment while it indexes them and then releases them all: a rewound session keeps its reader for its life and
+  must not stop the eviction of a recording still being written. A read (`pin_moment`, `pin_latest`) pins the
+  one segment it reads for as long as its `PinnedSlice` is held, which the shard holds only until the keyframe's
+  blobs are loaded. A segment evicted since the reader indexed it is history the recording no longer has: a seek
+  to it lands on the oldest indexed segment left (from its keyframe), and `Sought` / `Rewound` report that later
+  moment.
 - **Image blobs within the budget, rollover or not:** the writer accounts for every blob file in memory
   (listed once at open) and charges a blob to the budget when it is written, evicting history then if it
   is over. A blob is kept while a retained segment's keyframe references it, or, if written since the latest
@@ -429,10 +552,12 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   latest keyframe, or referenced by it) are held to `WalConfig::live_blob_cap` (half the budget). A blob
   that would take them past it is not kept (`WalWriter::write_blob` refuses it, and the worker goes on); one
   larger than that is never sent (`WalHandle::max_blob_bytes`), and the shard skips it like any blob that
-  can never be written. So no image, or set of images, on screen can evict more than half the history, as
-  one image larger than the budget used to evict all of it. Budgeting the two apart, rather than refusing
-  only a single blob over a fraction, is what bounds several images together. A restore then shows such
-  an image only if the engine checkpoint holds it; nothing is recorded as a gap, since no output was lost.
+  can never be written. A keyframe's images are written in the order a restore needs them: those the engine
+  checkpoint has no pixels of, then the rest, the screen in use first. So no image, or set of images, on screen
+  can evict more than half the history, as one image larger than the budget used to evict all of it. Budgeting
+  the two apart, rather than refusing only a single blob over a fraction, is what bounds several images
+  together. A restore then shows such an image only if the engine checkpoint holds it; nothing is recorded as a
+  gap, since no output was lost.
 - **A recording holds what the engine was fed:** every feed of a live session's engine goes through
   `LiveSession::feed_vt`, which stages exactly the bytes fed for the WAL: PTY reads (however the VT budget
   cuts them), passthrough through the Kitty APC scanner, a resolved file load's body with the String
@@ -449,31 +574,61 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   alongside output, and `Rewind`/`Seek`/`restore_from` hydrate referenced blobs from `<dir>/blobs/` and restore
   through `SessionMachine::restore_replaying` / `replaying`, the tail fed a slice at a time within the VT
   budget (`replay_output_with`), then `finish_replay` (monotonically advancing `epoch`, resetting/replaying
-  marks & statuses, refreshing `SearchWatch`es, and forcing full sync):
+  marks & statuses, refreshing `SearchWatch`es, announcing the title and directory there, and forcing full sync):
   1. `VisualKeyframe` — broker-owned, version-stable snapshot of screen rows, up to `1_000` history rows,
      cursor, modes, palette, image placements, `MarksKey` state, and command history (sanitized on fallback).
+     While the alternate screen is in use it also has the primary one behind it: rows, cursor and images.
+     `shard/visual.rs` draws a terminal from it by feeding a new engine the output that shows the same:
+     styles, links, wrapped rows, images from `blobs/`, palette, modes, cursor shape, on both screens. An
+     image placed with Unicode placeholders is placed where its pieces were seen. A row gets at most `64 KiB`
+     of links, written out again at each change, and a screen its lowest images up to the `64 MiB` of pixels
+     the engine keeps for one, so a crafted recording cannot hold its shard up.
   2. Optional `EngineCheckpoint` — ABI-hashed `libghostty-vt` binary snapshot (`<= 8 MiB`) enabling lossless
-     restore on matching builds with automatic graceful fallback to `VisualKeyframe` across VT upgrades.
-     The decoder and the terminal it builds allocate through the engine's allocator, capped: whatever sizes a
-     snapshot declares, its decode holds at most `448 MiB` (what a live session's terminal may hold:
-     scrollback, both screens' images, and `64 MiB` more), and one that would hold more fails like any
-     other bad checkpoint. Once the snapshot is decoded, `set_live_caps()` switches the allocator to the
-     live session limits (`512 MiB` total, `112 MiB` per allocation).
+     restore on matching builds with automatic graceful fallback to `VisualKeyframe` across VT upgrades. The
+     hash covers this workspace's version, that of `ghostty-vt-rs-sys`, and its features. A snapshot
+     over the size is cut to it at record boundaries (`engine/snapshot_cut.rs`), never at the cost of what is on
+     either screen: history past the newest `1_000` rows goes first, oldest first, then image pixels, those of
+     the screen not in use first, and older history is kept as far as there is room left after them. An image
+     without its pixels is named by its blob, which the recording has in `blobs/`, and gets them back when the
+     snapshot is decoded, for at most `256 MiB` of pixels and blobs together (`MAX_PUT_BACK_BYTES`). The part of an image still being sent is left out if it does not fit, and the shard
+     takes another keyframe once that image is complete. The decoder and the terminal it builds allocate through
+     the engine's allocator, capped: whatever sizes a snapshot declares, its decode holds at most `448 MiB`
+     (what a live session's terminal may hold: scrollback, both screens' images, and `64 MiB` more), and one
+     that would hold more fails like any other bad checkpoint. Once the snapshot is decoded, `set_live_caps()`
+     switches the allocator to the live session limits (`512 MiB` total, `112 MiB` per allocation).
+- **A recording survives its disk failing:** a write that fails leaves the recording failed, not ended. What
+  is output from then on is counted, and once `1 s` has passed the worker asks the shard for a keyframe to
+  start a new segment with; each attempt that fails too doubles the wait, up to `60 s`. A `Gap{DiskError}`
+  says how much is missing, at the end of the segment left behind if that can still be written, otherwise
+  after the new keyframe. A session that ends meanwhile tries once more at once. A worker that dies leaves
+  its recording failed for good. The session runs on regardless, and says how it stands:
+  `SessionSummary::recording` is `Off`, `Active` or `Failed`, and `EVENTS` subscribers are pushed
+  `Recording { state }` when that changes. A worker thread that cannot be started refuses the one request
+  that needed it.
+- **Recordings are finished when the broker stops:** a closed recording's worker is handed to the
+  `WalReaper`, so no shard waits for a disk. It holds on to every worker still running, and a broker that
+  stops waits for them all, together at most `2 s`; `serve` then fails, saying how many were not done.
 - **Principled overload accounting:** Continuous non-ground escape runs (`DEFAULT_MAX_NON_GROUND_BYTES = 4 MiB`)
   or slow-disk backlogs (`DEFAULT_MAX_BACKLOG_BYTES = 16 MiB`) emit explicit `WalRecord::Gap` records rather
-  than silently dropping bytes or stalling PTY ingestion. Output chunks can share a record only when
-  their timestamps and ground states agree and both fall on the same side of the escape run cap.
-  The queue tracks the run at its tail using the same accounting as the writer. The first chunk
-  over the limit is dropped whole. A slower worker cannot take the preceding chunk with it.
-  Pending loss is recorded at the last omitted chunk before the next control record or return to ground.
-  A flush barrier also writes pending loss without resetting the escape run. If the gap cannot fit,
-  the barrier reports an error and requests a new segment so the caller can submit a keyframe and retry.
+  than silently dropping bytes or stalling PTY ingestion. The backlog is charged for each queued command beside
+  its bytes, and a segment asks for a rollover at half of `MAX_SEGMENT_RECORDS = 262_144`, the most a reader
+  decodes of one, so output a byte at a time is bounded in memory too. Output chunks can share a record only
+  when their timestamps and ground states agree and both fall on the same side of the escape run cap. The queue
+  tracks the run at its tail using the same accounting as the writer. The first chunk over the limit is dropped
+  whole. A slower worker cannot take the preceding chunk with it. The chunk that returns to ground is left out
+  too and counted: it begins with the rest of a sequence whose beginning is missing, which a replay would print
+  as text. Pending loss is recorded at the last omitted chunk before the next control record or return to
+  ground. A flush barrier also writes pending loss without resetting the escape run. If the gap cannot fit, the
+  barrier reports an error and requests a new segment so the caller can submit a keyframe and retry.
 
 ## Transport Security & Remote `proxy`
 
 - **Unix sockets (`crates/apack-os/src/transport.rs`):** Parent directory must be owned by the current UID
   and mode `0o700` (world/group-writable directories like `/tmp` are refused). Socket permissions are `0o600`,
-  and both broker and client verify peer UID via `SO_PEERCRED` / `getpeereid`.
+  and both broker and client verify peer UID via `SO_PEERCRED` / `getpeereid`. The directory may be deleted
+  under a running broker, and the next broker then makes it again: a lock file that is no longer the one at its
+  path does not count as held, and a broker removes a socket only if it is the one it bound (by device and
+  inode).
 - **Windows named pipes (`crates/apack-os/src/security.rs`, `security_windows.rs`, `transport_windows.rs`):**
   Protected SDDL DACL (`O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)`), which the kernel checks against each client's
   own token when it opens the pipe and which alone decides who may connect, a client end opened at
@@ -483,26 +638,38 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   (`HELD_EXIT`) only when the pipe holding it is this user's; a name another account holds is
   `OsError::HeldByAnotherUser`.
 - **Graceful process shutdown (`crates/apack-os/src/transport.rs`, `crates/apack-broker/src/runtime.rs`):**
-  `BrokerServer::run` installs async-signal-safe `SIGINT`/`SIGTERM` handlers (self-pipe on Unix) and a
-  Windows `SetConsoleCtrlHandler` hook so operator termination triggers graceful `TeardownAll`, seals active
-  WAL segments, and removes the broker socket cleanly. The socket is unlinked as shutdown begins, so a client
+  `BrokerServer::run` installs async-signal-safe `SIGINT`/`SIGTERM`/`SIGHUP` handlers (self-pipe on Unix;
+  `SIGHUP` only if it is not ignored, as it is under `nohup`) and a Windows `SetConsoleCtrlHandler` hook so
+  operator termination triggers graceful `TeardownAll`, seals active WAL segments, and removes the broker socket
+  cleanly. The socket is unlinked as shutdown begins, so a client
   connecting while sessions are still ending fails at once. A broker no lifecycle client has reached exits
   once its start grace has passed and no connection is open: a client accepted within the grace keeps it up
   while it handshakes (judged on accept, as in v1). Windows ends the process as soon as the handler returns
   from a console close, logoff or shutdown event, so for those three the handler waits (at most 4.5 s, under
   the system's 5 s time-out) until `BrokerServer::run` drops its guard after the reactor has shut down; the
   guard completes that wait before it takes any lock, so the handler's hold on the OS handler lock never meets
-  ours.
+  ours. Windows tells only a process with a console of these events. An auto-started broker has none
+  (`DETACHED_PROCESS`), so signing out or shutting down ends it at once: what its recordings had not yet been
+  given is lost, and the next broker to open one repairs its end.
 - **Optional mutual HMAC-SHA256 authentication (`apack-core/src/auth.rs`, `apack-broker/src/config.rs`):**
   Local transport defaults to `AuthConfig::None` (relying on OS peer UID / pipe owner verification); setting
   `APACK_TERMINAL_AUTH_KEY` derives a 32-byte `AuthSecret` via SHA-256 and enforces the `Hello -> HelloOk -> AuthProof -> AuthOk`
-  mutual challenge-response handshake.
+  mutual challenge-response handshake. It proves that both ends know the secret when the connection starts and
+  covers nothing after that: a relay between them can pass the handshake through and then read or change the
+  traffic, so a transport that leaves the host needs its own protection, as SSH gives the `proxy` below.
 - **Zero-sniff multiplexed `proxy` (`crates/apack-broker/src/proxy.rs`):**
   `apack-terminal proxy [--socket <path>] [--no-autostart]` splices stdin/stdout directly to the local broker
   (auto-starting a detached `apack-terminal serve` unless `--no-autostart` is set, with a `1 MiB` replay
   buffer for idle-exit races and universal 4-byte `FIN_FRAME` on stdin EOF), allowing
   `ssh host apack-terminal proxy` to multiplex any number of remote control RPCs, views, raw feeds, and image
   fetches over a single SSH channel.
+  It ends with its client: once nothing reads its stdout any more it hangs up on the broker, after forwarding
+  what the client sent before it went, so a client whose SSH connection dropped in the middle of a long `Wait`
+  does not keep its connection and its lease. On Unix the kernel tells it that at once
+  (`crates/apack-os/src/unread.rs`: `poll` for an error alone on Linux, a kqueue write filter on macOS), also
+  when nothing is written; a socket whose other end has only stopped writing still reads. On Windows it notices
+  with the next thing the broker sends. It exits with status 1 if the broker's side ends before the client ended
+  its own, by the end of stdin or a `FIN_FRAME`, so that a broker that died does not look like one that was done.
   On Windows the autostarted broker is also started out of the proxy's job (`CREATE_BREAKAWAY_FROM_JOB`) when
   that job allows breakaway, so it does not die with the terminal or IDE that started the proxy; where the job
   forbids it, the broker is started inside it as before.
@@ -512,8 +679,10 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
 Every `master` commit whose CI passed triggers `.github/workflows/binaries.yml` (on CI's completed run, and its
 `ci-passed` gate also refuses a commit `master` does not hold), building release binaries for `darwin-arm64`,
 `linux-x64` (inside `manylinux_2_28` with glibc ≤ 2.28 enforcement), and `win32-x64` (with bundled ConPTY),
-generating CycloneDX SBOMs (`apack-terminal_bin.cdx.json`), verifying `THIRD-PARTY-NOTICES`, packing
+generating CycloneDX SBOMs (`apack-terminal_bin.cdx.json`), shipping `THIRD-PARTY-NOTICES` (which CI's
+`check-notices` verified for that commit), packing
 `@apackdev/terminal`, `@apackdev/terminal-<platform>`, and `@apackdev/terminal-view` (all version-locked by
 `cargo xtask check-versions` and stamped with `gitHead`), smoke-testing both the broker binary and
-`@apackdev/terminal-view` ESM imports on every platform (`smoke` and post-publish `consume`), and publishing
-the immutable GitHub release `bin-<commit>` with `SHA256SUMS`.
+`@apackdev/terminal-view` ESM imports on every platform (`smoke`), and publishing the immutable GitHub release
+`bin-<commit>` with `SHA256SUMS`. It is published as a prerelease, and stops being one when every platform has
+installed its packages by their release URLs (`consume`): a release still marked so is one not to pin.

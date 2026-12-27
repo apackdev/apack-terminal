@@ -105,6 +105,18 @@ describe('0 ms local selection & text queries over cached RowStore', () => {
       localTextOfRect(store, { start: { line: 0, col: 2 }, end: { line: 3, col: 5 } }),
     ).toBe('2345\ncdef\nw-tw\nw-th')
 
+    // Spaces at the end of a wrapped row are kept where the selection reaches it, as the broker keeps them
+    const padded = new RowStore()
+    padded.apply(
+      frame({
+        size: { cols: 10, rows: 3 },
+        rows: [row(0, 'FIRST'), row(1, 'dddd', { wrapped: true }), row(2, 'eeee      ')],
+      }),
+    )
+    expect(localTextOf(padded, { start: { line: 0, col: 0 }, end: { line: 1, col: 9 } })).toBe('FIRST\ndddd      ')
+    expect(localTextOf(padded, { start: { line: 0, col: 0 }, end: { line: 1, col: 8 } })).toBe('FIRST\ndddd')
+    expect(localTextOf(padded, { start: { line: 1, col: 0 }, end: { line: 2, col: 9 } })).toBe('dddd      eeee')
+
     // Missing line inside span returns null to trigger single broker RPC fallback
     const sparse = new RowStore()
     sparse.apply(

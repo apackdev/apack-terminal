@@ -69,6 +69,12 @@ exclude_re = [
     #    whose CI holds it (`Ok(true)` for a live child in
     #    `members_are_classified_identified_and_signalled_only_while_they_are_the_same_process`).
     "crates/apack-os/src/signal.rs:.*replace == with != in signal_member",
+    #    And `wait_on_kqueue`, which Linux does not compile: `ppoll` does its work there. macOS CI holds it
+    #    (`unread::tests`).
+    "crates/apack-os/src/unread.rs:.*wait_on_kqueue",
+    #    And `mark_range_close_on_exec`, whose system call only Linux has, and whose other version is `false`.
+    #    Linux CI holds it (`descriptors_in_the_range_are_marked_and_the_others_are_not`).
+    "crates/apack-os/src/descriptors.rs:.*mark_range_close_on_exec",
     # 5. Closing an exclusively-owned Win32 token handle, freeing `LocalFree` memory, or unmapping
     #    `MappedGuard` in `Drop` leaks a kernel resource not observable by functional assertions.
     "crates/apack-os/src/security_windows.rs:.*<impl Drop for (TokenHandle|LocalMem)>::drop",

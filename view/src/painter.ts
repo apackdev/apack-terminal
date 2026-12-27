@@ -43,7 +43,10 @@ export interface Scene {
   readonly epoch?: number
   /** The rows to draw, top to bottom. `null` is a line the view does not hold yet: it is drawn blank */
   readonly rows: ReadonlyArray<RowDrawing | null>
-  /** How far the grid is shifted up, as a fraction of a row: the view is between two lines */
+  /**
+   * How far the grid is shifted up, as a fraction of a row: the view is between two lines. A painter draws it as
+   * `snapped` makes it, so that rows stay on whole device pixels.
+   */
   readonly offset: number
   /**
    * Monotonic drawn-row scroll position of the top of the viewport (optional). When supplied,
@@ -85,8 +88,8 @@ export interface Scene {
 }
 
 /**
- * What draws a scene. This package has one, `CanvasPainter`, which draws on a 2D canvas; a host that
- * draws another way — on the GPU, say — gives a view its own, and a view does not know which it holds.
+ * What draws a scene. This package has two, `CanvasPainter` on a 2D canvas and `WebGL2AtlasPainter` on the
+ * GPU; a host that draws another way gives a view its own, and a view does not know which it holds.
  */
 export interface Painter {
   /**

@@ -26,7 +26,7 @@ use super::images::{ImageRefusal, probe_named_image_load};
 use super::protocol::{FgVerifyReq, InflightCredit, ShardCmdPermit};
 use super::{LivePty, LiveSession, ReactorEvent, ShardRunner};
 #[cfg(unix)]
-use super::{PTY_READ_QUANTUM_BYTES, PTY_WRITE_CHUNK_BYTES};
+use super::{PTY_READ_QUANTUM_BYTES, PTY_WRITE_CHUNK_BYTES, TERMINAL_RECHECK};
 
 pub(super) enum ChargeInflight {
     Charged(InflightCredit),
@@ -88,8 +88,11 @@ impl ShardRunner {
                         // Protect the final searches and running command's completion only once the
                         // machine is dead. During the drain a child can still generate arbitrarily
                         // many command events, so those must obey the same cap as other pushes.
+                        // A recording changes state once a second at most, and nothing repeats it.
                         let must_deliver = match msg {
-                            BrokerMsg::Exited { .. } | BrokerMsg::StreamClosed { .. } => true,
+                            BrokerMsg::Exited { .. } | BrokerMsg::StreamClosed { .. } | BrokerMsg::Recording { .. } => {
+                                true
+                            }
                             BrokerMsg::SearchMatches { .. }
                             | BrokerMsg::SearchDelta { .. }
                             | BrokerMsg::CommandFinished(_) => {
@@ -160,9 +163,7 @@ impl ShardRunner {
                             }
                             None => {}
                         }
-                        if !super::replay::detach_failed_wal(sess, &self.shared.wal_reaper) {
-                            record_wal_resize_with(sess, now_unix_ms(), size, cell_px, WalHandle::write_resize);
-                        }
+                        record_wal_resize_with(sess, now_unix_ms(), size, cell_px, WalHandle::write_resize);
                     }
                 }
                 SessionEffect::PtyWriteReady => {
@@ -427,6 +428,43 @@ impl ShardRunner {
         self.read_buf = buf;
     }
 
+    /// Looks, once every [`TERMINAL_RECHECK`], at the terminals let go of while their session's leader still
+    /// runs, and goes back to reading those that have been opened again.
+    #[cfg(unix)]
+    pub(super) fn reopen_terminals(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.terminals_checked) < TERMINAL_RECHECK {
+            return;
+        }
+        self.terminals_checked = now;
+        let turn = self.turn;
+        let let_go: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, sess)| sess.terminal_let_go() && sess.may_read_pty(turn))
+            .map(|(&id, _)| id)
+            .collect();
+        for session_id in let_go {
+            let Some(LivePty::Unix { master, token, eof, write_broken }) =
+                self.sessions.get_mut(&session_id).and_then(|sess| sess.pty.as_mut())
+            else {
+                continue;
+            };
+            let read = match master.read_nonblocking(&mut self.read_buf) {
+                Ok(NonBlockingRead::Bytes(read)) => read,
+                Ok(NonBlockingRead::WouldBlock) => 0,
+                Ok(NonBlockingRead::Eof) | Err(_) => continue,
+            };
+            // One the poller has no room for is looked at again next time.
+            if self.poller.register(*token, master.fd(), Interest::READ).is_ok() {
+                (*eof, *write_broken) = (false, false);
+                self.token_to_session.insert(*token, session_id);
+            }
+            let output = self.read_buf[..read].to_vec();
+            self.ingest_pty_bytes(session_id, &output);
+            self.sync_pty_interest(session_id);
+        }
+    }
+
     /// Feeds, at the start of a turn, the recording each session is replaying ([`super::replay::PendingReplay`])
     /// within its VT budget. A replay that is over is finished, and what waited behind it follows:
     /// the session's PTY output (in its backlog) and its recording's first keyframe.
@@ -447,7 +485,6 @@ impl ShardRunner {
                 at_ground,
                 &self.shared.engine_abi_hash,
                 &self.shared.image_store,
-                &self.shared.wal_reaper,
             );
             self.apply_effects(id, effects);
         }
@@ -579,7 +616,6 @@ impl ShardRunner {
                 at_ground,
                 &self.shared.engine_abi_hash,
                 &self.shared.image_store,
-                &self.shared.wal_reaper,
             );
         }
 

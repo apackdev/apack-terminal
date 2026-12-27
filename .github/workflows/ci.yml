@@ -6,8 +6,9 @@ name: CI
 # of them was wrong before it was run on Windows (`CLAUDE.md`, "A platform claim is made on that platform"). A
 # docs-only pull request runs nothing past `changes`, and a newer push to the same pull request cancels the run
 # before it; `push` to `master` always runs the full suite and never cancels so a docs-only follow-up cannot
-# skip or supersede verification of a release commit. `ci-pass` is the one check a merge waits on. Mutants of a
-# pull request's change run beside this in mutants.yml, which a surviving mutant fails.
+# skip or supersede verification of a release commit. `ci-pass` sums up every job here, so
+# it is the one of them a branch rule has to require. Mutants of a pull request's change run beside this in
+# mutants.yml, whose own jobs a rule has to require for a surviving mutant to stop a merge.
 on:
   push:
     branches: [master]
@@ -276,7 +277,8 @@ jobs:
           RUSTFLAGS: -Zsanitizer=address
         run: cargo +nightly test --locked --target x86_64-unknown-linux-gnu --workspace --exclude xtask --lib --tests --no-fail-fast
 
-  # The one check a merge waits on: every job above passed or was skipped (a documentation-only change)
+  # The one check a branch rule has to require for all of them: every job above passed or was skipped (a
+  # documentation-only change)
   ci-pass:
     if: always()
     needs: [changes, checks, platforms, view, view-e2e, node, fuzz-smoke, asan]

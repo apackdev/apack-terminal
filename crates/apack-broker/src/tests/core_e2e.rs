@@ -63,9 +63,16 @@ fn cli_parsing_config_and_helpers() {
     assert_eq!(abi, engine_abi_hash());
     assert_ne!(abi, [0u8; 32]);
     assert_ne!(abi, [1u8; 32]);
-    let mut f_alt = apack_vt_ghostty::features();
+    let features = apack_vt_ghostty::features();
+    let mut f_alt = features;
     f_alt.kitty_graphics = !f_alt.kitty_graphics;
-    assert_ne!(abi, abi_hash_for_features(f_alt));
+    assert_ne!(abi, abi_hash(GHOSTTY_VT_VERSION, f_alt));
+    // A checkpoint is read only by the library that wrote it.
+    assert_ne!(abi, abi_hash("0.3.1", features));
+    let locked = include_str!("../../../../Cargo.lock").split("[[package]]").find_map(|package| {
+        package.trim_start().strip_prefix("name = \"ghostty-vt-rs-sys\"\nversion = \"")?.split('"').next()
+    });
+    assert_eq!(locked, Some(GHOSTTY_VT_VERSION));
 
     // Config apply_env_overrides
     let c_none = BrokerConfig::for_socket("/tmp/x").apply_env_overrides(Some("250"), None).unwrap();
@@ -267,7 +274,7 @@ fn e2e_spawn_view_frames_queries_owns_metrics_inspect_and_kill() {
         )
         .unwrap();
     match text_reply {
-        BrokerMsg::TextReply { text } => assert!(text.contains("APACK_V2_HELLO_WORLD")),
+        BrokerMsg::TextReply { text, .. } => assert!(text.contains("APACK_V2_HELLO_WORLD")),
         other => panic!("unexpected TextReply: {other:?}"),
     }
 

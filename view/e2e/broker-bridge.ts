@@ -300,7 +300,12 @@ const HARNESS_HTML = `<!doctype html>
         const host = document.getElementById('terminal-host')
         host.style.width = (opts.widthPx ?? 720) + 'px'
         host.style.height = (opts.heightPx ?? 360) + 'px'
+        host.style.padding = (opts.paddingPx ?? 0) + 'px'
         host.innerHTML = ''
+        if (opts.font) {
+          const bytes = Uint8Array.from(atob(opts.font.base64), (c) => c.charCodeAt(0))
+          document.fonts.add(await new FontFace(opts.font.family, bytes).load())
+        }
 
         const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws'
         const stream = await createWsByteStream(wsUrl)
@@ -330,11 +335,13 @@ const HARNESS_HTML = `<!doctype html>
         let lastFound = null
         let lastCopied = ''
         const openedLinks = []
+        let ended = false
 
         const view = new TerminalView(source, {
           font: {
-            family: 'Menlo, Monaco, Consolas, "DejaVu Sans Mono", "Noto Color Emoji", "Apple Color Emoji", monospace',
-            size: 14,
+            family: opts.font?.family
+              ?? 'Menlo, Monaco, Consolas, "DejaVu Sans Mono", "Noto Color Emoji", "Apple Color Emoji", monospace',
+            size: opts.font?.size ?? 14,
           },
           theme: E2E_THEME,
           imageCache,
@@ -360,6 +367,9 @@ const HARNESS_HTML = `<!doctype html>
           },
           onLink: (link) => {
             openedLinks.push(link.target)
+          },
+          onEnded: () => {
+            ended = true
           },
         })
         view.mount(host)
@@ -388,6 +398,9 @@ const HARNESS_HTML = `<!doctype html>
           },
           get lastCopied() {
             return lastCopied
+          },
+          get ended() {
+            return ended
           },
         }
 
@@ -459,6 +472,16 @@ const HARNESS_HTML = `<!doctype html>
       scrollTo(line) {
         if (!state) throw new Error('not mounted')
         state.view.scrollTo(line)
+      },
+
+      scrollBy(rows) {
+        if (!state) throw new Error('not mounted')
+        state.view.scrollBy(rows)
+      },
+
+      hasEnded() {
+        if (!state) throw new Error('not mounted')
+        return state.ended
       },
 
       follow() {

@@ -13,7 +13,7 @@ use portable_pty::CommandBuilder;
 use portable_pty::{Child, ChildKiller, MasterPty, PtySize};
 
 use crate::OsError;
-use crate::tree::{TreeGuard, foreground_argv, foreground_process};
+use crate::tree::{TreeGuard, foreground_process};
 
 /// Default `TERM` injected before caller overrides so shells spawned from GUI launchers have
 /// working terminfo.
@@ -48,7 +48,8 @@ pub struct PtySpawnConfig {
     pub env: Vec<(String, String)>,
     /// Environment variable names removed after applying `env`.
     pub unset: Vec<String>,
-    /// Optional working directory.
+    /// Optional working directory. If it is not there, a default shell starts in the home directory, and
+    /// an explicit `shell` is not started.
     pub cwd: Option<String>,
 }
 
@@ -81,11 +82,6 @@ impl PtyMaster {
     pub fn foreground_pgid(&self) -> Option<u32> {
         let pid = self.master.process_group_leader()?;
         u32::try_from(pid).ok()
-    }
-
-    /// Queries the foreground process group leader `argv` for status vouching (Unix only).
-    pub fn foreground_argv(&self) -> Option<Vec<String>> {
-        foreground_argv(self.master.as_ref())
     }
 
     /// Returns the non-blocking Unix master PTY file descriptor borrowed for the lifetime of
@@ -201,6 +197,21 @@ pub(crate) fn command_for(config: &PtySpawnConfig) -> Result<CommandBuilder, OsE
     Ok(cmd)
 }
 
+/// Refuses a command whose working directory is not there: it was written to act on that directory, and must
+/// not act on another. A default shell acts on none until it is told to, and opens elsewhere.
+fn check_command_directory(config: &PtySpawnConfig) -> Result<(), OsError> {
+    let (Some(_), Some(dir)) = (&config.shell, &config.cwd) else {
+        return Ok(());
+    };
+    let refused = |err: io::Error| {
+        OsError::io("opening the command's working directory", io::Error::new(err.kind(), format!("{dir}: {err}")))
+    };
+    if std::fs::metadata(dir).map_err(refused)?.is_dir() {
+        return Ok(());
+    }
+    Err(refused(io::ErrorKind::NotADirectory.into()))
+}
+
 /// Spawns a child process inside a fresh PTY with safe environment defaults and its process tree.
 ///
 /// - On Unix the tree is the session leader the child becomes (`setsid`), attached at once.
@@ -208,6 +219,7 @@ pub(crate) fn command_for(config: &PtySpawnConfig) -> Result<CommandBuilder, OsE
 ///   (`crate::conpty_windows`), so it and every process it starts are in its tree from its first
 ///   instruction, and a job that cannot be assigned fails the spawn.
 pub fn spawn_pty(config: &PtySpawnConfig) -> Result<SpawnedPty, OsError> {
+    check_command_directory(config)?;
     #[cfg(windows)]
     {
         crate::conpty_windows::spawn(config)
@@ -426,7 +438,7 @@ mod tests {
         assert_eq!((after_resize.cols, after_resize.rows), (100, 30));
 
         // Wait until the shell prints its banner so we know it is running and waiting on `read line`,
-        // then inspect `foreground_process` and `foreground_argv`.
+        // then inspect `foreground_process` and its arguments.
         let mut output = Vec::new();
         let mut buf = [0u8; 1024];
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -443,7 +455,7 @@ mod tests {
         assert_eq!(fg.pid.pid() as u32, spawned.pid);
         assert_eq!(spawned.master.foreground_pgid(), Some(spawned.pid));
         assert!(fg.name.is_some());
-        let argv = spawned.master.foreground_argv().expect("foreground argv while shell waits");
+        let argv = crate::tree::argv_for_pid(spawned.pid).expect("foreground argv while shell waits");
         assert!(argv.iter().any(|arg| arg.contains("sh")), "unexpected argv: {argv:?}");
 
         // Send a line for `read line`.

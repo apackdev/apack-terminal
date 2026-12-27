@@ -302,7 +302,10 @@ pub(super) fn placement_total(handle: sys::Terminal) -> Option<usize> {
 
 /// Calls `each` with the iterator positioned on each of the active screen's Kitty placements, and
 /// returns whether the library gave the placements to iterate.
-fn for_each_placement(handle: sys::Terminal, mut each: impl FnMut(sys::KittyGraphicsPlacementIterator)) -> bool {
+pub(super) fn for_each_placement(
+    handle: sys::Terminal,
+    mut each: impl FnMut(sys::KittyGraphicsPlacementIterator),
+) -> bool {
     let Some(graphics) = query_graphics(handle) else {
         return false;
     };
@@ -356,17 +359,19 @@ pub(super) fn copy_kitty_pixels(img: sys::KittyGraphicsImage) -> Option<(u32, u3
     Some((width, height, channels, slice.to_vec()))
 }
 
-fn trim_trailing_space_nl(mut s: &[u8]) -> &[u8] {
-    while let Some((&last, rest)) = s.split_last() {
-        if last == b' ' || last == b'\n' {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
+/// `text` without the spaces and line breaks around it.
+fn without_outer_blanks(text: &[u8]) -> &[u8] {
+    let blank = |byte: &u8| matches!(byte, b' ' | b'\n');
+    let start = text.iter().position(|byte| !blank(byte)).unwrap_or(text.len());
+    let end = text.iter().rposition(|byte| !blank(byte)).map_or(start, |last| last + 1);
+    &text[start..end]
 }
 
+/// Whether `sel`, a match of `needle` with the case of ASCII letters ignored, has the letters' case too.
+///
+/// The blanks around are left out of the comparison: the search has matched them, and what `sel` holds of them
+/// is not what `needle` does. The library starts or ends a match anywhere in the run of blanks the needle's
+/// own are part of, and leaves out those the text ends with.
 pub(super) fn selection_matches_exact(formatter: sys::Formatter, sel: &sys::Selection, needle: &[u8]) -> bool {
     let mut ptr: *mut u8 = std::ptr::null_mut();
     let mut len: usize = 0;
@@ -379,25 +384,38 @@ pub(super) fn selection_matches_exact(formatter: sys::Formatter, sel: &sys::Sele
         }
         r
     };
-    let expected = trim_trailing_space_nl(needle);
+    let expected = without_outer_blanks(needle);
     let matched = match NonNull::new(ptr).filter(|_| res == sys::Result::SUCCESS) {
         None => expected.is_empty(),
         // SAFETY: `ptr` is non-null and initialized for `len` bytes.
-        Some(nn) => unsafe { trim_trailing_space_nl(std::slice::from_raw_parts(nn.as_ptr(), len)) == expected },
+        Some(nn) => unsafe { without_outer_blanks(std::slice::from_raw_parts(nn.as_ptr(), len)) == expected },
     };
     // SAFETY: `ghostty_free` accepts null pointers.
     unsafe { sys::ghostty_free(std::ptr::null(), ptr, len) };
     matched
 }
 
-/// Decodes OSC 7 `file://host/path` percent-escapes, returning bare paths (OSC 9 / OSC 1337) verbatim.
-pub(crate) fn decode_osc7_cwd(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("file://")
-        && let Some(slash) = rest.find('/')
-    {
-        percent_decode(&rest[slash..])
-    } else {
-        raw.to_owned()
+/// Decodes a reported working directory, on a machine of the name `host_name`.
+///
+/// One on this machine is given as its path. One on another machine keeps its host, as a `file://host/path`
+/// URL, so that nothing takes it for a path here. Bare paths (OSC 9 / OSC 1337) are returned verbatim.
+pub(crate) fn decode_cwd(raw: &str, host_name: &str) -> String {
+    // Kitty's scheme differs from `file` in that the path is not percent-encoded.
+    let (url, encoded) = match raw.strip_prefix("kitty-shell-cwd://") {
+        Some(rest) => (Some(rest), false),
+        None => (raw.strip_prefix("file://"), true),
+    };
+    let Some((host, path)) = url.and_then(|url| Some(url.split_at(url.find('/')?))) else {
+        return raw.to_owned();
+    };
+    if !["", "localhost", host_name].iter().any(|local| host.eq_ignore_ascii_case(local)) {
+        return if encoded { raw.to_owned() } else { format!("file://{host}{}", path.replace('%', "%25")) };
+    }
+    let path = if encoded { percent_decode(path) } else { path.to_owned() };
+    match path.as_bytes() {
+        // A URL writes the Windows path `C:/dir` as `/C:/dir`.
+        [b'/', drive, b':'] | [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => path[1..].to_owned(),
+        _ => path,
     }
 }
 

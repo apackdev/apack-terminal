@@ -21,9 +21,12 @@ use super::ffi_queries::{
     resolve_drawn_pixel_size, safe_row_col_limit, selection_matches_exact, viewport_row_has_placeholder,
 };
 
-/// Hard cap on `ghostty_search_get(MATCHES)` allocation (~3 MiB) to prevent OOM on dense single-page bursts.
-const MAX_SEARCH_ALLOC: usize = 65_536;
+/// Matches after which a search stops reading older history.
 const SEARCH_CANDIDATES: usize = 20_000;
+/// Hard cap on `ghostty_search_get(MATCHES)` allocation (~5 MiB). A search stops at the page of history that
+/// takes it to [`SEARCH_CANDIDATES`], and a page holds under 50,000 cells, so only a screen of more cells than
+/// this, nearly all of them matches, goes over.
+const MAX_SEARCH_ALLOC: usize = 131_072;
 
 impl VtEngine for GhosttyEngine {
     fn feed(&mut self, bytes: &[u8], events: &mut Vec<VtEvent>) {
@@ -340,11 +343,6 @@ impl VtEngine for GhosttyEngine {
         out
     }
 
-    /// `libghostty-vt` reports every occurrence, overlapping ones included.
-    fn search_matches_overlap(&self) -> bool {
-        true
-    }
-
     fn search_lines(
         &self,
         from_line: u64,
@@ -500,14 +498,7 @@ impl GhosttyEngine {
                 let Some(&(blob, _img_w, _img_h)) = cache.blobs.get(&(id, img_gen)) else {
                     continue;
                 };
-                let mut rect = sys::Selection::default();
-                // SAFETY: virtual placements return non-SUCCESS here and are skipped (they live in `PackedRow.pieces`).
-                if unsafe { sys::ghostty_kitty_graphics_placement_rect(iter, img, self.handle, &raw mut rect) }
-                    != sys::Result::SUCCESS
-                {
-                    continue;
-                }
-                let Some(span) = self.selection_to_span(&rect) else {
+                let Some((line, col)) = self.placement_cell(graphics, iter) else {
                     continue;
                 };
                 let (mut cols, mut rows) = (0u32, 0u32);
@@ -565,8 +556,8 @@ impl GhosttyEngine {
                 };
                 if let Some(placement) = checked_image_placement(
                     blob,
-                    span.start.line,
-                    i32::from(span.start.col),
+                    line,
+                    col,
                     [src_x, src_y, src_w, src_h],
                     [x_off, y_off],
                     pixel_size,
@@ -720,7 +711,7 @@ impl GhosttyEngine {
                         pending_spaces = 0;
                     }
                     if !visit(pending_newlines, pending_spaces, body) {
-                        break;
+                        return;
                     }
                     pending_newlines = 0;
                     pending_spaces = 0;
@@ -739,6 +730,10 @@ impl GhosttyEngine {
                 break;
             };
             cur_line = next;
+        }
+        // The last row wraps and is empty but for its padding, so the blanks before it end the text.
+        if !wait_scan && in_wrapped_line && pending_spaces > 0 {
+            visit(pending_newlines, pending_spaces, "");
         }
     }
 
@@ -829,9 +824,7 @@ impl GhosttyEngine {
         // `ghostty_search` uses `std.ascii.findIgnoreCase` over `Plain`/`unwrap=true`/`trim=true`
         // page text, so it is already byte-exact for every non-ASCII-letter byte. Only invoke the
         // verification formatter (with the same `UNWRAP = true`, default `TRIM = true` options)
-        // when the needle contains an ASCII letter, and compare against `needle` trimmed of
-        // trailing `' '` / `'\n'` (which `PageFormatter` strips at selection end, including empty
-        // `\t`/CUF cells, and which contain no ASCII letters).
+        // when the needle contains an ASCII letter.
         if case_sensitive && !raw_matches.is_empty() && needle.bytes().any(|b| b.is_ascii_alphabetic()) {
             // SAFETY: creating a single reused formatter for exact-case filtering; fail-closed on error.
             let _ = unsafe { sys::ghostty_formatter_terminal_new(std::ptr::null(), &raw mut formatter, self.handle) };
@@ -865,7 +858,8 @@ impl GhosttyEngine {
         filtered.sort_by_key(|s| (s.start.line, s.start.col, s.end.line, s.end.col));
         let mut truncated = !complete;
         if filtered.len() > limit {
-            filtered.truncate(limit);
+            // The view opens at the newest lines, so the matches it can show there are the ones to keep.
+            filtered.drain(..filtered.len() - limit);
             truncated = true;
         }
         out.extend(filtered);

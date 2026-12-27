@@ -62,16 +62,7 @@ pub const MAX_IMAGE_PLACEMENTS: usize = 4_096;
 
 /// Truncates `s` to at most `max_bytes` bytes on a valid UTF-8 character boundary.
 pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> alloc::string::String {
-    if s.len() <= max_bytes {
-        return alloc::string::String::from(s);
-    }
-    let end = s
-        .char_indices()
-        .map(|(idx, ch)| idx + ch.len_utf8())
-        .take_while(|&end_idx| end_idx <= max_bytes)
-        .last()
-        .unwrap_or(0);
-    alloc::string::String::from(&s[..end])
+    alloc::string::String::from(&s[..s.floor_char_boundary(max_bytes)])
 }
 
 /// Hard cap on per-stream `SUB_RAW_OUTPUT` byte credit (4 MiB).

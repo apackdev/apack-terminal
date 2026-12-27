@@ -111,7 +111,6 @@ impl ShardRunner {
                     if is_query {
                         sess.machine.vt_mut().set_kitty_command_bytes(query_bytes);
                     }
-                    super::replay::detach_failed_wal(sess, &self.shared.wal_reaper);
                     // The body leaves the parser inside its APC between pieces, so it is recorded
                     // whole or not at all, with the String Terminator that closes the command
                     // (the tail's first bytes), which is fed with it in Tier 1 under `vt_budget`.
@@ -255,7 +254,6 @@ impl ShardRunner {
                             at_ground,
                             &self.shared.engine_abi_hash,
                             &self.shared.image_store,
-                            &self.shared.wal_reaper,
                         );
                     }
                     finished_st_and_tail = Some((feed.st, tail));

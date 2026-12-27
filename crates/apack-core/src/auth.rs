@@ -1,7 +1,10 @@
 //! Domain-separated mutual HMAC-SHA256 handshake authentication.
 //!
-//! Prevents both unauthorized clients and impersonating brokers when connecting across shared or
-//! forwarded transports. All secret and MAC comparisons are constant-time.
+//! Proves to each side that the other end of the exchange knows the shared secret, which keeps out clients
+//! and brokers that do not. The proofs cover only the two nonces, so they protect nothing that comes after
+//! them: something between the two sides can relay the handshake, then read and change the connection's
+//! traffic. A transport that crosses hosts must be protected itself, as SSH does. All secret and MAC
+//! comparisons are constant-time.
 
 use core::fmt;
 use hmac::{Hmac, Mac};

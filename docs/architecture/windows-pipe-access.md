@@ -70,6 +70,14 @@ ours. In the same run the second account created such a pipe, open to Everyone, 
 pointed at it: the proxy refused and the other account's pipe received 0 bytes. Reading that owner is verified
 in `crates/apack-os` on Windows against a pipe created with the broker's own security descriptor.
 
+## A broker that runs elevated
+
+**The descriptor names the user, not how much the user may do.** A broker started from an elevated prompt has the
+same SID as the user's programs that are not elevated, and its pipe says nothing about integrity levels. Whether
+Windows then lets such a program in, and with it into a shell that is elevated, has not been tried. A label that
+kept it out (`S:(ML;;NW;;;HI)`) would also keep the user's own ordinary client from the one broker that holds the
+name.
+
 ## No second check after accept
 
 **The DACL is the whole of the server's answer.** The kernel checks it against the client's own token when

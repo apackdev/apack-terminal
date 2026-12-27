@@ -5,7 +5,7 @@ use apack_proto::types::{BlockedKind, ProgressState, StatusState};
 use ghostty_vt_rs_sys as sys;
 
 use super::CallbackState;
-use super::ffi_queries::decode_osc7_cwd;
+use super::ffi_queries::decode_cwd;
 
 // --- C callback trampolines ---
 
@@ -107,9 +107,8 @@ pub(super) unsafe extern "C" fn cb_pwd_changed(term: sys::Terminal, userdata: *m
         }
         // SAFETY: `userdata` is our live `CallbackState` and `val` was just populated.
         let (state, text) = unsafe { (&mut *userdata.cast::<CallbackState>(), copy_ghostty_string(&val)) };
-        if let Some(raw) = text {
-            state.events.push(VtEvent::Cwd(decode_osc7_cwd(&raw)));
-        }
+        // An empty value is the shell clearing its directory.
+        state.events.push(VtEvent::Cwd(decode_cwd(&text.unwrap_or_default(), &state.host_name)));
     });
 }
 
@@ -169,14 +168,19 @@ pub(super) unsafe extern "C" fn cb_clipboard_write(
         if userdata.is_null() || write.is_null() {
             return;
         }
-        let reply_fn = {
+        let (reply_fn, result) = {
             // SAFETY: both pointers are valid for this synchronous callback; `&mut CallbackState`
             // is dropped strictly before invoking `reply_fn` below so re-entrant callbacks cannot alias.
             let (state, req) = unsafe { (&mut *userdata.cast::<CallbackState>(), &*write) };
-            if !req.contents.is_null() && req.contents_len > 0 && req.location == sys::ClipboardLocation::STANDARD {
-                // SAFETY: `req.contents` is non-null with `req.contents_len > 0` entries for this call.
+            let text = if req.location != sys::ClipboardLocation::STANDARD {
+                None
+            } else if req.contents_len == 0 {
+                // No representation at all asks for the clipboard to be cleared.
+                Some(String::new())
+            } else {
+                // SAFETY: a non-zero `req.contents_len` counts the entries `req.contents` holds for this call.
                 let contents = unsafe { std::slice::from_raw_parts(req.contents, req.contents_len) };
-                let text = contents.iter().find_map(|c| {
+                contents.iter().find_map(|c| {
                     // SAFETY: each `GhosttyString` is valid for this callback and copied out.
                     let mime = unsafe { copy_ghostty_string(&c.mime) }?;
                     // SAFETY: `c.data` has the same callback lifetime; cap to `MAX_STRING_BYTES`
@@ -186,17 +190,21 @@ pub(super) unsafe extern "C" fn cb_clipboard_write(
                         unsafe { copy_ghostty_string_capped(&c.data, apack_proto::MAX_STRING_BYTES) }
                             .unwrap_or_default()
                     })
-                });
-                if let Some(data) = text {
+                })
+            };
+            let result = match text {
+                Some(data) => {
                     state.events.push(VtEvent::Clipboard { selection: String::from("c"), data });
+                    sys::ClipboardWriteResult::SUCCESS
                 }
-            }
-            req.reply
+                None => sys::ClipboardWriteResult::UNSUPPORTED,
+            };
+            (req.reply, result)
         };
         if let Some(reply) = reply_fn {
             let answer = sys::ClipboardWriteReply {
                 size: std::mem::size_of::<sys::ClipboardWriteReply>(),
-                result: sys::ClipboardWriteResult::SUCCESS,
+                result,
                 remember: false,
             };
             // SAFETY: invoking the callback-supplied reply function after releasing `&mut CallbackState`.

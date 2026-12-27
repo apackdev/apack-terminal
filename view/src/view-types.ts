@@ -1,9 +1,10 @@
 import { type Clock } from './clock.ts'
 import { blinks, type Theme } from './draw.ts'
 import { type ImageCache, type ImageCacheOptions } from './images.ts'
-import { FORBIDDEN_TARGET_CHARS, type Detector, type Link } from './links.ts'
+import { FORBIDDEN_TARGET_CHARS, hostUnlikeWritten, type Detector, type Link } from './links.ts'
 import { type Font, type Painter } from './painter.ts'
 import {
+  PackedStyleFlag,
   RunFlag,
   packRow,
   type CommandRecord,
@@ -61,9 +62,13 @@ export interface ViewOptions {
   readonly onEvent?: (event: SessionEvent) => void
   /** Host keyboard shortcut interceptor. Returning `true` consumes the key. */
   readonly onKey?: (event: KeyboardEvent) => boolean
-  /** Confirmation callback when the broker flags a paste as `'unsafe'`. */
+  /**
+   * Asks the person about a paste the broker flags as `'unsafe'`, which the program could take for typed commands:
+   * one with line breaks where the program has no bracketed paste, or with the sequence that ends one where it
+   * has. Resolving to `true` sends it anyway. Without this callback such a paste is refused.
+   */
   readonly confirmPaste?: (text: string) => Promise<boolean>
-  /** Fires if a paste RPC fails (e.g. oversized payload). */
+  /** Fires if a paste from the keyboard, a menu or a drop fails (e.g. oversized payload) or is refused. */
   readonly onPasteError?: (error: unknown) => void
   /** Whether typing/pasting jumps a scrolled-back view back to the live screen. Default `true`. */
   readonly followOnInput?: boolean
@@ -105,6 +110,13 @@ export function blinksIn(row: PackedRow): boolean {
   }
   return answer
 }
+
+/** What is drawn for a row of history that was not loaded before the session ended. */
+export const LOST_ROW: PackedRow = packRow({
+  line: 0,
+  runs: [{ colStart: 0, colLen: 19, text: 'history unavailable', styleIdx: 1 }],
+  styles: [{}, { flags: PackedStyleFlag.FAINT | PackedStyleFlag.ITALIC }],
+})
 
 export function buildFoldRow(fold: Fold): PackedRow {
   const label = `▸ ${fold.label ?? `${fold.last - fold.first} lines folded`}`
@@ -198,4 +210,10 @@ const UNSAFE_TITLE_CHARS = new RegExp(FORBIDDEN_TARGET_CHARS.source, 'g')
 
 export function sanitizeTitle(text: string): string {
   return text.replace(UNSAFE_TITLE_CHARS, '')
+}
+
+/** What a link's preview says it opens: its target, then its real host where the target writes that in another way. */
+export function previewOf(target: string): string {
+  const host = hostUnlikeWritten(target)
+  return sanitizeTitle(host === null ? target : `${target} (${host})`)
 }

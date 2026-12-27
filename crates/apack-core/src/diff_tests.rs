@@ -3,11 +3,8 @@
 //! A `SessionMachine` keeps each search watch's matches up to date with deltas; here a small but
 //! faithful wrapping terminal (`WrapVt`: autowrap with wrap flags, scrollback eviction, erase line,
 //! clear scrollback) takes random output, and after every flush the matches a client rebuilt from
-//! the deltas must equal a fresh search of the whole terminal. Both match semantics are checked:
-//! overlapping (what `libghostty-vt` reports) and non-overlapping (where evicting the head of a
-//! wrapped line shifts the matches found in its surviving tail). `WrapVt` keeps the default
-//! `VtEngine::search_matches_overlap` (`false`), so the session re-searches the lines whose start a
-//! change moves for both: the non-overlapping run holds only because that default is `false`.
+//! the deltas must equal a fresh search of the whole terminal. Matches may overlap (`aa` in `aaa`
+//! twice), as every `VtEngine` reports them.
 
 use std::collections::VecDeque;
 
@@ -37,12 +34,10 @@ struct WrapVt {
     cur_row: usize,
     cur_col: usize, // may equal cols = pending wrap
     dirty: DirtyViewport,
-    /// Matches may overlap (`aa` in `aaa` twice), as `libghostty-vt` reports them.
-    overlap: bool,
 }
 
 impl WrapVt {
-    fn new(cols: usize, rows: usize, sb_limit: usize, overlap: bool) -> Self {
+    fn new(cols: usize, rows: usize, sb_limit: usize) -> Self {
         let blank = Row { cells: vec![' '; cols], wrap: false };
         Self {
             cols,
@@ -53,7 +48,6 @@ impl WrapVt {
             cur_row: 0,
             cur_col: 0,
             dirty: DirtyViewport::default(),
-            overlap,
         }
     }
     fn first_active(&self) -> u64 {
@@ -133,10 +127,8 @@ impl WrapVt {
                         start: CellPos { line: self.oldest + (i + p / self.cols) as u64, col: (p % self.cols) as u16 },
                         end: CellPos { line: self.oldest + (i + q / self.cols) as u64, col: (q % self.cols) as u16 },
                     });
-                    p += if self.overlap { 1 } else { n.len() };
-                } else {
-                    p += 1;
                 }
+                p += 1;
             }
             i = e + 1;
         }
@@ -171,6 +163,14 @@ impl VtEngine for WrapVt {
                     self.mark(r);
                     self.cur_col = self.cur_col.min(self.cols - 1);
                 }
+                // \x04 : the row above no longer wraps onto the cursor's, of which only the cursor's says so
+                4 => {
+                    let r = self.cur_row;
+                    if let Some(above) = (self.lines.len() - self.rows + r).checked_sub(1) {
+                        self.lines[above].wrap = false;
+                    }
+                    self.mark(r);
+                }
                 // \x03 : clear scrollback
                 3 => {
                     while self.lines.len() > self.rows {
@@ -178,6 +178,8 @@ impl VtEngine for WrapVt {
                         self.oldest += 1;
                     }
                 }
+                // One of the two bytes of a character
+                0x80.. => self.put(if b < 0xC0 { 'é' } else { '日' }),
                 _ => self.put(b as char),
             }
         }
@@ -212,29 +214,53 @@ impl VtEngine for WrapVt {
     fn word_at(&self, _pos: CellPos, _d: &str) -> Option<CellSpan> {
         None
     }
+    /// Like Ghostty's, without the blank rows at either end.
     fn line_at(&self, line: u64) -> Option<CellSpan> {
-        if line < self.oldest || line >= self.oldest + self.lines.len() as u64 {
-            return None;
-        }
         let (s, e) = self.logical(line);
+        let written = |&l: &u64| self.lines[(l - self.oldest) as usize].cells.iter().any(|&c| c != ' ');
+        let (s, e) = ((s..=e).find(written)?, (s..=e).rfind(written)?);
         Some(CellSpan { start: CellPos { line: s, col: 0 }, end: CellPos { line: e, col: self.cols as u16 - 1 } })
     }
-    fn text_of(&self, _span: CellSpan, _max: usize) -> String {
-        String::new()
+    fn row_wraps(&self, line: u64) -> bool {
+        self.lines.get((line - self.oldest) as usize).is_some_and(|row| row.wrap)
     }
-    fn text_of_rect(&self, _span: CellSpan, _max: usize) -> String {
-        String::new()
+    fn text_of(&self, span: CellSpan, max: usize) -> String {
+        let mut text = String::new();
+        for line in span.start.line..=span.end.line {
+            let row = &self.lines[(line - self.oldest) as usize];
+            let from = if line == span.start.line { usize::from(span.start.col) } else { 0 };
+            let to = if line == span.end.line { usize::from(span.end.col) } else { self.cols - 1 };
+            text.extend(&row.cells[from..=to]);
+            if !(row.wrap && to == self.cols - 1) {
+                text.truncate(text.trim_end_matches(' ').len());
+                text.push('\n');
+            }
+        }
+        if text.ends_with('\n') {
+            text.truncate(text.trim_end_matches('\n').len());
+        }
+        text.truncate(text.floor_char_boundary(max));
+        text
+    }
+    fn text_of_rect(&self, span: CellSpan, max: usize) -> String {
+        let row = |line| {
+            let cells = &self.lines[(line - self.oldest) as usize].cells;
+            cells[usize::from(span.start.col)..=usize::from(span.end.col)].iter().collect::<String>()
+        };
+        let rows: Vec<String> = (span.start.line..=span.end.line).map(|l| row(l).trim_end().to_owned()).collect();
+        let mut text = rows.join("\n");
+        text.truncate(text.floor_char_boundary(max));
+        text
     }
     fn search_lines(&self, from: u64, to: u64, needle: &str, _cs: bool, limit: usize, out: &mut Vec<CellSpan>) -> bool {
         if needle.is_empty() || from >= to || limit == 0 {
             return false;
         }
-        let mut v: Vec<CellSpan> =
+        let v: Vec<CellSpan> =
             self.all_matches(needle).into_iter().filter(|s| s.start.line >= from && s.end.line < to).collect();
-        let trunc = v.len() > limit;
-        v.truncate(limit);
-        out.extend(v);
-        trunc
+        let cut = v.len().saturating_sub(limit);
+        out.extend_from_slice(&v[cut..]);
+        cut > 0
     }
     fn images(&self) -> Vec<ImagePlacement> {
         Vec::new()
@@ -301,7 +327,46 @@ fn apply(client: &mut Client, fx: &mut Vec<SessionEffect>, seed: u64, step: usiz
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A few random writes, line breaks, cursor moves and erasures, `dense` percent of the text being `a`.
+fn random_output(rng: &mut Rng, cols: usize, rows: usize, dense: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let ops = 1 + rng.below(6);
+    for _ in 0..ops {
+        match rng.below(20) {
+            0 => bytes.extend(std::iter::repeat_n(b' ', cols + rng.below(cols as u64) as usize)),
+            1..=9 => {
+                let len = 1 + rng.below(3 * cols as u64);
+                for _ in 0..len {
+                    bytes.push(if rng.below(100) < dense {
+                        b'a'
+                    } else if rng.below(3) == 0 {
+                        b'b'
+                    } else {
+                        b'.'
+                    });
+                }
+            }
+            10..=13 => bytes.push(b'\n'),
+            14..=16 => {
+                bytes.push(1);
+                bytes.push(rng.below(rows as u64) as u8);
+                bytes.push(rng.below(cols as u64) as u8);
+            }
+            17 => bytes.push(2),
+            18 => bytes.push(4),
+            _ => {
+                if rng.below(8) == 0 {
+                    bytes.push(3)
+                } else {
+                    let newlines = rng.below(2 * rows as u64) as usize;
+                    bytes.extend(std::iter::repeat_n(b'\n', newlines));
+                }
+            }
+        }
+    }
+    bytes
+}
+
 fn run(
     seed: u64,
     cols: usize,
@@ -310,10 +375,9 @@ fn run(
     needle: &str,
     steps: usize,
     dense: u64,
-    overlap: bool,
 ) -> (usize, usize, usize) {
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let vt = WrapVt::new(cols, rows, sb, overlap);
+    let vt = WrapVt::new(cols, rows, sb);
     let mut s = SessionMachine::new(
         SessionId::new(1).unwrap(),
         vt,
@@ -339,39 +403,7 @@ fn run(
     for step in 1..=steps {
         let feeds = 1 + rng.below(4);
         for _ in 0..feeds {
-            let mut bytes = Vec::new();
-            let ops = 1 + rng.below(6);
-            for _ in 0..ops {
-                match rng.below(20) {
-                    0..=9 => {
-                        let len = 1 + rng.below(3 * cols as u64);
-                        for _ in 0..len {
-                            bytes.push(if rng.below(100) < dense {
-                                b'a'
-                            } else if rng.below(3) == 0 {
-                                b'b'
-                            } else {
-                                b'.'
-                            });
-                        }
-                    }
-                    10..=13 => bytes.push(b'\n'),
-                    14..=16 => {
-                        bytes.push(1);
-                        bytes.push(rng.below(rows as u64) as u8);
-                        bytes.push(rng.below(cols as u64) as u8);
-                    }
-                    17..=18 => bytes.push(2),
-                    _ => {
-                        if rng.below(8) == 0 {
-                            bytes.push(3)
-                        } else {
-                            let newlines = rng.below(2 * rows as u64) as usize;
-                            bytes.extend(std::iter::repeat_n(b'\n', newlines));
-                        }
-                    }
-                }
-            }
+            let bytes = random_output(&mut rng, cols, rows, dense);
             now += rng.below(40);
             s.on_pty_output(&bytes, TimestampMs::from_millis(now), WallMs::from_millis(now), &mut fx);
         }
@@ -387,7 +419,7 @@ fn run(
         assert_eq!(
             client.matches,
             fresh,
-            "seed {seed} step {step} (overlap {overlap}, needle {needle:?}): client matches diverged (client {} fresh {} trunc {})",
+            "seed {seed} step {step} (needle {needle:?}): client matches diverged (client {} fresh {} trunc {})",
             client.matches.len(),
             fresh.len(),
             client.truncated
@@ -410,16 +442,15 @@ fn run(
     (client.fulls, client.deltas, promoted)
 }
 
-/// Needles that overlap themselves (`aa`, `a.a`), span rows (`aaaaaaaaaaaa` at 7 columns) or not.
-const NEEDLES: [&str; 5] = ["a", "ab", "aa", "a.a", "aaaaaaaaaaaa"];
+/// Needles that overlap themselves (`aa`, `a.a`), span rows (`aaaaaaaaaaaa` at 7 columns), lie on blank rows of a
+/// wrapped line (`   `, `  a`) or do none of that.
+const NEEDLES: [&str; 7] = ["a", "ab", "aa", "a.a", "aaaaaaaaaaaa", "   ", "  a"];
 
 #[test]
 fn audit_m5_incremental_search_matches_a_fresh_search_across_wrapped_eviction() {
-    for overlap in [false, true] {
-        for seed in 1..=120 {
-            for needle in NEEDLES {
-                let _ = run(seed, 7, 4, 12, needle, 120, 40, overlap);
-            }
+    for seed in 1..=120 {
+        for needle in NEEDLES {
+            let _ = run(seed, 7, 4, 12, needle, 120, 40);
         }
     }
 }
@@ -428,13 +459,90 @@ fn audit_m5_incremental_search_matches_a_fresh_search_across_wrapped_eviction() 
 #[test]
 fn audit_m5_incremental_search_matches_a_fresh_search_near_the_match_cap() {
     let mut promoted = 0;
-    for overlap in [false, true] {
-        for seed in 1..=8 {
-            for (needle, dense) in [("a", 62), ("a", 66), ("a", 70), ("aa", 85), ("a", 90)] {
-                // 16 cols * (6 + 190) = 3136 cells; ~64% 'a' hovers around the 2000 cap.
-                promoted += run(seed, 16, 6, 190, needle, 300, dense, overlap).2;
-            }
+    for seed in 1..=8 {
+        for (needle, dense) in [("a", 62), ("a", 66), ("a", 70), ("aa", 85), ("a", 90)] {
+            // 16 cols * (6 + 190) = 3136 cells; ~64% 'a' hovers around the 2000 cap.
+            promoted += run(seed, 16, 6, 190, needle, 300, dense).2;
         }
     }
     assert!(promoted > 0, "the runs must reach the match cap");
+}
+
+/// Every page of `span`'s text as `page` gives them, each checked to hold no more than `max` bytes.
+fn pages(
+    vt: &WrapVt,
+    mut span: CellSpan,
+    max: usize,
+    page: impl Fn(&WrapVt, CellSpan, usize) -> (String, Option<CellPos>),
+) -> Vec<String> {
+    let mut pages = Vec::new();
+    loop {
+        let (text, next) = page(vt, span, max);
+        assert!(text.len() <= max, "{text:?} is over {max} bytes");
+        pages.push(text);
+        let Some(next) = next else { return pages };
+        assert!(span.start < next && next <= span.end, "from {:?} on to {next:?}", span.start);
+        span.start = next;
+    }
+}
+
+/// The pages of a span's text are that text, wherever its rows wrap, whatever is blank and however little a page
+/// holds, down to one row.
+#[test]
+fn the_pages_of_a_text_are_the_whole_text() {
+    let (cols, rows) = (7, 4);
+    let mut paged = 0;
+    for seed in 1..=300 {
+        let mut rng = Rng((seed * 0x9E37_79B9) | 1);
+        let mut vt = WrapVt::new(cols, rows, 30);
+        for _ in 0..12 {
+            let mut bytes = random_output(&mut rng, cols, rows, 40);
+            // Characters of two and three bytes, which a page must not split
+            bytes.iter_mut().filter(|b| **b == b'b').for_each(|b| *b = 0x80);
+            bytes.iter_mut().filter(|b| **b == b'.').for_each(|b| *b = 0xC0);
+            vt.feed(&bytes, &mut Vec::new());
+        }
+        let meta = vt.meta();
+        let mut cell = |from: CellPos| {
+            let line = from.line + rng.below(meta.total_lines() - from.line);
+            let from_col = if line == from.line { from.col } else { 0 };
+            CellPos { line, col: from_col + rng.below((cols as u16 - from_col).into()) as u16 }
+        };
+        let first = CellPos { line: meta.oldest_line(), col: 0 };
+        let last = CellPos { line: meta.total_lines() - 1, col: cols as u16 - 1 };
+        let start = cell(first);
+        for span in [CellSpan { start: first, end: last }, CellSpan { start, end: cell(start) }] {
+            let whole = vt.text_of(span, usize::MAX);
+            let (left, right) = (span.start.col.min(span.end.col), span.start.col.max(span.end.col));
+            let block = CellSpan {
+                start: CellPos { line: span.start.line, col: left },
+                end: CellPos { line: span.end.line, col: right },
+            };
+            let whole_block = vt.text_of_rect(block, usize::MAX);
+            // A row is up to 21 bytes, and its line break
+            for max in 22..=80 {
+                let texts = pages(&vt, span, max, WrapVt::text_page);
+                assert_eq!(texts.concat(), whole, "seed {seed}, {span:?}, pages of {max}");
+                assert_eq!(texts.len() == 1, whole.len() <= max, "a second page only when one is too small");
+                paged += usize::from(texts.len() > 2);
+                let texts = pages(&vt, block, max, WrapVt::text_page_of_rect);
+                assert_eq!(texts.concat(), whole_block, "seed {seed}, block {block:?}, pages of {max}");
+                assert_eq!(texts.len() == 1, whole_block.len() <= max);
+            }
+        }
+    }
+    assert!(paged > 1_000, "{paged} texts of three pages or more");
+}
+
+/// A row longer than a page is cut to it, and the next page goes on with the next row.
+#[test]
+fn a_page_too_small_for_a_row_still_goes_on() {
+    let mut vt = WrapVt::new(7, 4, 30);
+    vt.feed(b"aaaaaaa\x80\x80\x80\x80\x80\x80\x80\nb", &mut Vec::new());
+    let span = CellSpan { start: CellPos { line: 0, col: 0 }, end: CellPos { line: 3, col: 6 } };
+    assert_eq!(pages(&vt, span, 5, WrapVt::text_page), ["aaaaa", "éé", "b"]);
+    assert_eq!(pages(&vt, span, 5, WrapVt::text_page_of_rect), ["aaaa\n", "éé\n", "b\n"]);
+    // Nothing follows a span's last row, though it was cut.
+    let row = CellSpan { start: span.start, end: CellPos { line: 0, col: 6 } };
+    assert_eq!(pages(&vt, row, 5, WrapVt::text_page), ["aaaaa"]);
 }

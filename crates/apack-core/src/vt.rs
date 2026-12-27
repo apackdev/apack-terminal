@@ -18,7 +18,7 @@ pub struct VtGenerations {
     pub grid: u64,
     /// Incremented whenever OSC 4/10/11/12 palette overrides change.
     pub palette: u64,
-    /// Incremented whenever image placements change.
+    /// Incremented whenever image placements change or one moves to another line or column.
     pub images: u64,
     /// Incremented whenever view-relevant terminal modes change.
     pub modes: u64,
@@ -77,11 +77,11 @@ pub enum VtEvent {
     Title(String),
     /// Audible or visual bell (BEL).
     Bell,
-    /// Clipboard write request (OSC 52).
+    /// Clipboard write request (OSC 52, OSC 1337 `Copy` or OSC 5522).
     Clipboard {
         /// Selection target (e.g., `"c"`).
         selection: String,
-        /// Decoded UTF-8 clipboard text.
+        /// Decoded UTF-8 clipboard text; empty clears the clipboard.
         data: String,
     },
     /// Desktop notification (OSC 9 / OSC 777).
@@ -98,7 +98,8 @@ pub enum VtEvent {
         /// Optional percentage (`0..=100`).
         percent: Option<u8>,
     },
-    /// Working directory reported via OSC 7.
+    /// Working directory reported via OSC 7, or empty when the shell clears it. One on another machine is a
+    /// `file://host/path` URL, never a bare path.
     Cwd(String),
     /// DEC mode 2026 synchronized output toggled (`true` = begin hold, `false` = end hold).
     SyncOutput(bool),
@@ -251,8 +252,62 @@ pub trait VtEngine {
         self.line_at(line).is_some_and(|span| span.end.line > line)
     }
 
-    /// Extracts plain UTF-8 text across an inclusive cell span, stopping at `max_bytes`.
+    /// Extracts plain UTF-8 text across an inclusive cell span, stopping at `max_bytes` between two characters.
+    ///
+    /// Rows are joined by a line break unless one wraps onto the next. Blanks that end a line, and blank lines
+    /// that end the span, are left out, but a span that ends on the last cell of a row that wraps keeps its blanks.
     fn text_of(&self, span: CellSpan, max_bytes: usize) -> String;
+
+    /// One page of [`Self::text_of`]: at most `max_bytes` of the span's text, and when there is more, the cell
+    /// the rest begins at. The text of the span from that cell on continues this page exactly: a page keeps the
+    /// blanks and line breaks at its end that `text_of` leaves out where nothing follows.
+    ///
+    /// A page ends where a row does, so a row whose text is longer than a page is cut to one. If it is the
+    /// span's last row, that is the last page.
+    fn text_page(&self, span: CellSpan, max_bytes: usize) -> (String, Option<CellPos>) {
+        // The text stops up to three bytes short of a cap, so one four bytes past the page tells if it goes on.
+        let more = max_bytes.saturating_add(4);
+        let mut text = self.text_of(span, more);
+        if text.len() <= max_bytes {
+            return (text, None);
+        }
+        let fits = text.floor_char_boundary(max_bytes);
+        let mut line = span.start.line;
+        let mut len = 0;
+        if let Some(last_break) = text[..fits].rfind('\n') {
+            // As many lines as fit: each line break in the text is the end of a row that does not wrap.
+            len = last_break + 1;
+            for _ in text[..len].matches('\n') {
+                while self.row_wraps(line) {
+                    line += 1;
+                }
+                line += 1;
+            }
+        } else {
+            // One line alone is longer than a page: as many of its rows as fit, in runs that get shorter.
+            let max_col = self.meta().size.cols.get() - 1;
+            let mut run = 64;
+            while run > 0 {
+                let start = if line == span.start.line { span.start } else { CellPos { line, col: 0 } };
+                let end = CellPos { line: line + run - 1, col: max_col };
+                // There is more text than fits, so the span's last row is never among them.
+                let wraps = (line..=end.line).all(|l| self.row_wraps(l));
+                let bytes = if wraps { self.text_of(CellSpan { start, end }, more).len() } else { usize::MAX };
+                if bytes <= fits - len {
+                    len += bytes;
+                    line += run;
+                } else {
+                    run /= 2;
+                }
+            }
+        }
+        if line == span.start.line {
+            len = fits;
+            line += 1;
+        }
+        text.truncate(len);
+        (text, (line <= span.end.line).then_some(CellPos { line, col: 0 }))
+    }
 
     /// Streams formatted rows in the half-open range from_line..to_line. Each chunk consists of a run of
     /// newlines, a run of spaces and the supplied text. Return false to stop. Engines that
@@ -296,16 +351,32 @@ pub trait VtEngine {
     /// Extracts rectangular block UTF-8 text across an inclusive cell span, stopping at `max_bytes`.
     fn text_of_rect(&self, span: CellSpan, max_bytes: usize) -> String;
 
-    /// Whether [`Self::search_lines`] reports overlapping matches (`aa` twice in `aaa`). With
-    /// matches that do not overlap, which ones a line has depends on where the line starts, so the
-    /// `SessionMachine` searches a line again when scrollback eviction removes its head.
-    fn search_matches_overlap(&self) -> bool {
-        false
+    /// One page of [`Self::text_of_rect`]: at most `max_bytes` of the block's text, and when there is more, the
+    /// first cell of the row the rest begins at. A row whose text is longer than a page is cut to one.
+    fn text_page_of_rect(&self, span: CellSpan, max_bytes: usize) -> (String, Option<CellPos>) {
+        let mut text = String::new();
+        for line in span.start.line..=span.end.line {
+            // The line break after a row goes with it, onto the page before the next row.
+            let line_break = usize::from(line < span.end.line);
+            let (start, end) = (CellPos { line, col: span.start.col }, CellPos { line, col: span.end.col });
+            let row = self.text_of_rect(CellSpan { start, end }, max_bytes - line_break);
+            if text.len() + row.len() + line_break > max_bytes {
+                return (text, Some(start));
+            }
+            text.push_str(&row);
+            if line_break > 0 {
+                text.push('\n');
+            }
+        }
+        (text, None)
     }
 
-    /// Searches epoch lines `[from_line, to_line)` for `needle`, appending up to `limit` spans.
+    /// Searches epoch lines `[from_line, to_line)` for `needle`, appending up to `limit` spans, oldest first.
     ///
-    /// Returns `true` if additional matches existed past `limit`.
+    /// Every occurrence is reported, overlapping ones too (`aa` twice in `aaa`), so which ones a line has
+    /// never depends on where its logical line starts, which eviction and edits move.
+    ///
+    /// With more than `limit` matches, the newest are the ones appended. Returns `true` if any was left out.
     fn search_lines(
         &self,
         from_line: u64,
@@ -316,7 +387,7 @@ pub trait VtEngine {
         out: &mut Vec<CellSpan>,
     ) -> bool;
 
-    /// Returns current anchored image placements.
+    /// Returns current anchored image placements, without those whose place cannot be known.
     fn images(&self) -> Vec<ImagePlacement>;
 
     /// Encodes a structured keyboard event into PTY input bytes.

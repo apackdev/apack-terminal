@@ -66,15 +66,21 @@ pub fn fill_random(buf: &mut [u8]) -> Result<(), String> {
     getrandom::fill(buf).map_err(|err| format!("OS CSPRNG failure: {err}"))
 }
 
+/// The version of `ghostty-vt-rs-sys` this is built with, whose library writes the snapshots a
+/// checkpoint holds. A test holds it to `Cargo.lock`, since the crate does not say.
+const GHOSTTY_VT_VERSION: &str = "0.3.0";
+
 /// Computes the 32-byte ABI tag identifying a `libghostty-vt` build and feature set.
 ///
-/// The prefix also names the engine's own snapshot format: `v2.1` appends the Kitty transfer
-/// trailer to the library's snapshot, so a build from before it restores such a snapshot from the
-/// visual keyframe instead of reading bytes it does not know.
-pub(crate) fn abi_hash_for_features(f: apack_vt_ghostty::VtFeatures) -> [u8; 32] {
+/// The prefix also names the engine's own snapshot format: `v2.2` is the library's snapshot, which can
+/// be without the pixels of its images (they are in the recording's `blobs/`), and the Kitty transfer
+/// trailer after it.
+fn abi_hash(library_version: &str, f: apack_vt_ghostty::VtFeatures) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"apack-vt-ghostty-v2.1:");
+    hasher.update(b"apack-vt-ghostty-v2.2:");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(b":");
+    hasher.update(library_version.as_bytes());
     hasher.update([
         u8::from(f.render_state),
         u8::from(f.formatter),
@@ -94,8 +100,8 @@ pub(crate) fn abi_hash_for_features(f: apack_vt_ghostty::VtFeatures) -> [u8; 32]
 /// Computes the 32-byte ABI tag identifying the linked `libghostty-vt` build and feature set.
 ///
 /// Stored in [`apack_wal::EngineCheckpoint::engine_abi_hash`] so `Spawn { restore }` performs
-/// lossless Ghostty restoration on matching builds and degrades cleanly to `VisualKeyframe` when
+/// lossless Ghostty restoration on matching builds and redraws the `VisualKeyframe` when
 /// `libghostty-vt` is upgraded.
 pub fn engine_abi_hash() -> [u8; 32] {
-    abi_hash_for_features(apack_vt_ghostty::features())
+    abi_hash(GHOSTTY_VT_VERSION, apack_vt_ghostty::features())
 }

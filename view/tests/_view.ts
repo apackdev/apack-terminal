@@ -59,16 +59,21 @@ export function mountedView(options: Partial<ViewOptions> = {}, source = new Fak
   /**
    * A pointer event over the cell at `column`, `row` of the grid, as a page delivers one: it does not say
    * how many times it was clicked. `at` is when on the page's clock, in milliseconds; left out, it is a
-   * second after the event before, which is too long after for any two to be one click.
+   * second after the event before, which is too long after for any two to be one click. The button pressed is
+   * held until it is let go.
    */
   let clock = 0
+  const held = new Map<number, number>()
   const point = (type: string, column: number, row: number, init: MouseEventInit & { at?: number; pointerId?: number } = {}) => {
     const { at, pointerId, ...rest } = init
     clock = at ?? clock + 1000
+    const id = pointerId ?? 1
+    if (type === 'pointerdown') held.set(id, [1, 4, 2, 8, 16][rest.button ?? 0]!)
+    else if (type === 'pointerup' || type === 'pointercancel') held.delete(id)
     // jsdom has no `PointerEvent`: a mouse event with what a pointer event adds that a view reads
-    const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: column * 10 + 5, clientY: row * 20 + 10, ...rest, detail: 0 })
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: column * 10 + 5, clientY: row * 20 + 10, buttons: held.get(id) ?? 0, ...rest, detail: 0 })
     Object.defineProperty(event, 'timeStamp', { value: clock })
-    Object.defineProperty(event, 'pointerId', { value: pointerId ?? 1 })
+    Object.defineProperty(event, 'pointerId', { value: id })
     view.element.dispatchEvent(event)
     return event
   }

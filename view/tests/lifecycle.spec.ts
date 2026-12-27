@@ -448,7 +448,7 @@ describe('TerminalView lifecycle edges', () => {
     // A synchronous broker answers the FrameAck sent while pausing with the session's exit.
     source.ackFrame = (seq) => {
       source.acknowledged.push(seq)
-      source.pushEvent({ kind: 'exited', exitCode: 0, signal: null })
+      source.pushEvent({ kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     }
     ;({ view } = mountedView({
       painter: () => painter,
@@ -489,7 +489,7 @@ describe('TerminalView lifecycle edges', () => {
     let view!: ReturnType<typeof mountedView>['view']
     source.ackFrame = (seq) => {
       source.acknowledged.push(seq)
-      source.pushEvent({ kind: 'exited', exitCode: 0, signal: null })
+      source.pushEvent({ kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     }
     ;({ view } = mountedView({ painter: () => painter, onEnded: () => view.dispose() }, source))
     source.send(frame({ seq: 1, rows: [row(0, 'x')] }))

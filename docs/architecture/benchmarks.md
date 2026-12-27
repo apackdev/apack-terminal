@@ -21,12 +21,13 @@ cargo xtask bench --quick
 ```
 
 Browser-side Canvas 2D vs WebGL2 glyph atlas timing lives separately in `view/bench/painter-timing.ts`
-(`node view/bench/run-painter-timing.mjs`).
+(`node view/bench/run-painter-timing.mjs`, which needs `npm ci` in `view/` and Playwright's Chromium).
 
 ## Baseline Results
 
 Measured on **Apple M1 Pro (10 cores), macOS 26.3.1 (`aarch64`), `rustc 1.99.1`, `--release`** on the
-`v2` integration branch (`c3d0aab` + `v2_bench`).
+`v2` integration branch (`c3d0aab` + `v2_bench`). The WAL figures (section 4) are from the same machine on a
+later build, the review fixes on top of `ac12bf0`: the middle one of five runs, with other work going on.
 
 ### 1. Sustained PTY Flood Throughput & Peak Broker RSS (`pty_flood`)
 
@@ -94,17 +95,18 @@ and re-measures full-scrollback search on the compressed cold scrollback.
 ### 4. WAL Streaming Write, Rollover & Seek-to-Timestamp (`wal_stream_rollover_seek`)
 
 Streams **`8.0 MiB`** (`2,048 × 4 KiB` CRC32C-framed records) into a segmented `WalWriter`
-(`segment_target_bytes = 512 KiB`, `budget_bytes = 64 MiB`), capturing non-empty dual-layer `KeyframeV2`
-snapshots (`VisualKeyframe` + verified `GhosttyEngine::export_snapshot`) and running `sync_data()` + footer
-seal + directory sync on all `16` segment rollovers, then times footer-indexed `WalReader::open` and `64`
+(`segment_target_bytes = 512 KiB`, `budget_bytes = 64 MiB`) and into a terminal, as a session does, so each
+dual-layer `KeyframeV2` (`VisualKeyframe` + `GhosttyEngine::export_keyframe`) carries the history so far, up to
+`2.2 MiB` of it. Every one of the `16` segment rollovers captures one and runs `sync_data()` + footer seal +
+directory sync. It then times footer-indexed `WalReader::open` and `64`
 evenly distributed `WalReader::records_for_moment(at_ms)` seeks across the entire recording span.
 
 | Metric (`8.0 MiB`, `2,048` records, `16` rollovers) | Measured Baseline |
 | --- | ---: |
-| Streaming CRC32C-framed write throughput | **`68.7 MiB/s`** (`17,590 records/s`) |
-| Segment rollover + `KeyframeV2` + `sync_data` (p50 / p95 / max) | `17.96 ms` / `27.77 ms` / `29.07 ms` |
-| Footer-indexed `WalReader::open` (all 17 segments) | **`808.0 µs`** |
-| Seek-to-timestamp `records_for_moment` (p50 / p95 / p99 / max) | **`1.50 ms` / `1.74 ms` / `1.79 ms` / `1.82 ms`** |
+| Streaming CRC32C-framed write throughput | **`95.5 MiB/s`** (`24,457 records/s`) |
+| Segment rollover + `KeyframeV2` + `sync_data` (p50 / p95 / max) | `17.85 ms` / `21.14 ms` / `21.94 ms` |
+| Footer-indexed `WalReader::open` (all 17 segments) | **`2.74 ms`** |
+| Seek-to-timestamp `records_for_moment` (p50 / p95 / p99 / max) | **`3.88 ms` / `4.11 ms` / `4.19 ms` / `4.22 ms`** |
 
 ### 5. Zero-Sniff `proxy` Latency Overhead under Simulated RTT (`proxy_rtt_overhead`)
 

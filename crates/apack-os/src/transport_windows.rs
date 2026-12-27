@@ -318,20 +318,11 @@ fn build_detached_env_block(spec: &crate::transport::DetachedCommand) -> io::Res
 /// (<https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags>), and
 /// `CreateProcess` refuses with `ERROR_ACCESS_DENIED` when it does not. Then the broker is started as
 /// before, inside the job.
-/// Rejects `.bat` / `.cmd` scripts (including Windows trailing-dot/space variants and ill-formed
-/// UTF-16 filenames containing unpaired surrogates) before `CreateProcessW` can implicitly route
-/// them through `cmd.exe` (CVE-2024-24576 / BatBadBut).
-fn is_batch_script_path(path: &std::path::Path) -> bool {
-    let Some(name) = path.file_name() else {
-        return false;
-    };
-    let lossy = name.to_string_lossy();
-    let trimmed = lossy.trim_end_matches(['.', ' ']);
-    trimmed.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
-}
-
+///
+/// A `.bat` / `.cmd` script is refused: `CreateProcessW` would run it through `cmd.exe`, which reads the
+/// arguments as commands of its own (CVE-2024-24576 / BatBadBut).
 pub fn spawn_detached(spec: &crate::transport::DetachedCommand) -> io::Result<DetachedChild> {
-    if is_batch_script_path(&spec.program) {
+    if crate::conpty_windows::is_batch_file(spec.program.as_os_str()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refusing to spawn Windows batch script (.bat/.cmd) via CreateProcessW",
@@ -552,9 +543,6 @@ pub fn map_bind_error(socket: &str, err: io::Error) -> crate::OsError {
     classify_bind_error(err, || probe_holder(socket))
 }
 
-/// Returns `true` iff `path` is a strictly local Windows named pipe (`\\.\pipe\<name>`) with a
-/// non-empty single-segment name (no remote UNC host, no `..`/`.`/trailing dots or spaces stripped
-/// by Win32 `\\.\` normalization, no alternate slashes, and no NUL).
 /// Rejects any Windows pipe path that does not target a local pipe under `\\.\pipe\`.
 pub(crate) fn validate_local_pipe_path(path: &str) -> Result<(), crate::OsError> {
     if !is_local_pipe_path(path) {
@@ -563,6 +551,9 @@ pub(crate) fn validate_local_pipe_path(path: &str) -> Result<(), crate::OsError>
     Ok(())
 }
 
+/// Returns `true` iff `path` is a strictly local Windows named pipe (`\\.\pipe\<name>`) with a
+/// non-empty single-segment name (no remote UNC host, no `..`/`.`/trailing dots or spaces stripped
+/// by Win32 `\\.\` normalization, no alternate slashes, and no NUL).
 pub(crate) fn is_local_pipe_path(path: &str) -> bool {
     const PREFIX: &str = r"\\.\pipe\";
     if path.len() <= PREFIX.len() || !path.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes()) {
@@ -849,6 +840,9 @@ impl Drop for ShutdownSignalGuard {
 /// sets `flag` and calls `wake` so the broker shuts down cleanly. For close, logoff and shutdown, after
 /// which Windows ends the process as soon as the handler returns, the handler then waits (at most
 /// [`TERMINATING_EVENT_BUDGET`]) until the returned guard is dropped.
+///
+/// Only a process with a console is told of any of them: a broker that [`spawn_detached`] started has none,
+/// and is ended at logoff without a word.
 pub fn install_shutdown_signals(
     flag: Arc<AtomicBool>,
     wake: impl Fn() + Send + Sync + 'static,
@@ -1569,12 +1563,6 @@ mod tests {
             let _ = std::io::stdin().read_to_end(&mut sink);
             return;
         }
-        for bad in ["foo.bat", "foo.CMD", "C:\\tmp\\evil.bat.", "C:\\tmp\\evil.cmd. ", "a\\b.BaT "] {
-            assert!(is_batch_script_path(std::path::Path::new(bad)), "must reject batch script {bad:?}");
-        }
-        for ok in ["C:\\Windows\\System32\\cmd.exe", "C:\\tmp\\apack.exe", "C:\\tmp\\noext", "C:\\tmp\\a.bat.exe"] {
-            assert!(!is_batch_script_path(std::path::Path::new(ok)), "must allow non-batch {ok:?}");
-        }
         assert!(matches!(
             crate::transport::bind_local_listener(r"\\evil\pipe\apack"),
             Err(crate::OsError::UnsafePath(_))
@@ -1725,11 +1713,8 @@ mod tests {
             assert_eq!(uppercase_utf16_key(&s1), vec![u16::from(b'A'), 0xD800]);
             assert_ne!(uppercase_utf16_key(&s1), uppercase_utf16_key(&s2));
 
-            // BatBadBut guard: `.bat`/`.cmd` (including trailing dots/spaces and unpaired UTF-16
-            // surrogates in the stem) must be rejected before `CreateProcessW`.
-            assert!(is_batch_script_path(std::path::Path::new(r"C:\tmp\run.bat")));
-            assert!(is_batch_script_path(std::path::Path::new(r"C:\tmp\run.CMD.. ")));
-            assert!(!is_batch_script_path(std::path::Path::new(r"C:\tmp\apack-terminal.exe")));
+            // BatBadBut guard: `.bat`/`.cmd` (including an unpaired UTF-16 surrogate in the stem) must
+            // be rejected before `CreateProcessW`.
             let ill_bat = std::path::PathBuf::from(OsString::from_wide(&[
                 u16::from(b'C'),
                 u16::from(b':'),
@@ -1740,7 +1725,6 @@ mod tests {
                 u16::from(b'a'),
                 u16::from(b't'),
             ]));
-            assert!(is_batch_script_path(&ill_bat));
             let err = spawn_detached(&DetachedCommand::new(&ill_bat)).err().expect("batch script must be rejected");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(plan_stderr_redirect(-1), StderrRedirectPlan::Failed);

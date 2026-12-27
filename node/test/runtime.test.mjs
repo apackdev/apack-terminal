@@ -1,6 +1,7 @@
 // `index.js` as a consumer reaches it: installed under `node_modules` beside (or without) a platform package.
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -100,6 +101,61 @@ test('an ES module imports the same named exports', async (t) => {
   for (const name of ['BINARY_NAME', 'PACKAGE_NAME', 'PLATFORM', 'brokerBinary', 'brokerBinaryPath', 'brokerDirectory', 'commit']) {
     assert.equal(imported[name], module[name], name);
   }
+});
+
+/**
+ * What the installed package answers in another process, where `setup` has first changed what Node says of the
+ * machine it is on
+ */
+function answersAfter(project, setup) {
+  const script = `${setup}\nconst m = require('@apackdev/terminal');
+    console.log(JSON.stringify({ platform: m.PLATFORM, name: m.PACKAGE_NAME, binary: m.brokerBinary() ?? null }));`;
+  return JSON.parse(execFileSync(process.execPath, ['-e', script], { cwd: project, encoding: 'utf8' }));
+}
+
+const machine = (platform, arch, model) => `
+  Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });
+  Object.defineProperty(process, 'arch', { value: ${JSON.stringify(arch)} });
+  require('node:os').cpus = () => [{ model: ${JSON.stringify(model)} }];`;
+
+test('an Intel Node under Rosetta is given the Apple silicon broker, and one on an Intel Mac none', (t) => {
+  const { project } = install(t, { platform: null });
+  const translated = answersAfter(project, machine('darwin', 'x64', 'VirtualApple @ 2.50GHz'));
+  assert.equal(translated.platform, 'darwin-arm64');
+  assert.equal(translated.name, '@apackdev/terminal-darwin-arm64');
+  assert.equal(answersAfter(project, machine('darwin', 'x64', 'Intel(R) Core(TM) i7')).platform, 'darwin-x64');
+  assert.equal(answersAfter(project, machine('darwin', 'arm64', 'Apple M1 Pro')).platform, 'darwin-arm64');
+  assert.equal(answersAfter(project, machine('linux', 'x64', 'Apple')).platform, 'linux-x64');
+});
+
+test('a Linux package that needs glibc has no binary on musl', { skip: process.platform === 'win32' }, (t) => {
+  const { project, directory } = install(t);
+  const linux = path.join(path.dirname(directory), 'terminal-linux-x64');
+  fs.mkdirSync(linux, { recursive: true });
+  fs.writeFileSync(path.join(linux, 'apack-terminal'), '');
+  const manifest = (libc) =>
+    fs.writeFileSync(path.join(linux, 'package.json'), JSON.stringify({ files: ['apack-terminal'], ...(libc && { libc }) }));
+  const on = (header) => `${machine('linux', 'x64', 'x')} process.report.getReport = () => ({ header: ${JSON.stringify(header)} });`;
+  const [glibc, musl] = [on({ glibcVersionRuntime: '2.28' }), on({})];
+
+  manifest(['glibc']);
+  assert.equal(path.basename(answersAfter(project, glibc).binary), 'apack-terminal');
+  assert.equal(answersAfter(project, musl).binary, null);
+  manifest(undefined);
+  assert.equal(path.basename(answersAfter(project, musl).binary), 'apack-terminal');
+});
+
+test('inside an Electron archive the binary is the one unpacked beside it', (t) => {
+  const { project, directory } = install(t);
+  const app = path.join(project, 'app.asar');
+  fs.mkdirSync(app);
+  fs.renameSync(path.join(project, 'node_modules'), path.join(app, 'node_modules'));
+  const module = createRequire(path.join(app, 'package.json'))('@apackdev/terminal');
+  assert.equal(module.brokerBinary(), undefined, 'the system starts no program from inside an archive');
+
+  const relative = path.relative(project, directory);
+  fs.cpSync(path.join(app, relative), path.join(project, 'app.asar.unpacked', relative), { recursive: true });
+  assert.equal(module.brokerBinary(), path.join(fs.realpathSync(project), 'app.asar.unpacked', relative, BINARY));
 });
 
 test('the manifest ships the runtime entry beside the types', () => {

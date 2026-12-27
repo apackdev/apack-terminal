@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import { contrastRatio, ensureContrast, luminance } from '../src/contrast.ts'
 import { drawRow, type Theme } from '../src/draw.ts'
-import type { StyleSpec } from '../src/source.ts'
+import { PackedStyleFlag, type StyleSpec } from '../src/source.ts'
 import { PALETTE, packedPalette, packedRgb, row } from './_support.ts'
 
 const WHITE = 0xffffff
@@ -126,5 +126,20 @@ describe('a character drawn with a minimum contrast', () => {
       selected,
     ).glyphs[0]!
     expect(contrastRatio(glyph.color, 0xffffff)).toBeGreaterThanOrEqual(4.5)
+  })
+
+  it('is drawn at the minimum in the colour faint text blends to', () => {
+    const faint = { flags: PackedStyleFlag.FAINT }
+    const drawn = (spec: StyleSpec, minimumContrast?: number) =>
+      drawRow(row(0, 'a', { style: 1, styles: [spec] }), { ...theme, minimumContrast }).glyphs[0]!
+    // Half way from this grey to the background is 2.6 to 1, though the grey itself is over 4.5
+    const grey: StyleSpec = { ...faint, fg: packedRgb(0x909090) }
+    expect(contrastRatio(0x909090, background)).toBeGreaterThan(4.5)
+    const raised = drawn(grey, 4.5)
+    expect(raised.alpha).toBe(1)
+    expect(contrastRatio(raised.color, background)).toBeGreaterThanOrEqual(4.5)
+    // Where the blend is far enough it is what is drawn, which is what half of the colour over the background shows
+    expect(drawn(faint, 4.5)).toMatchObject({ color: 0x8f8f8f, alpha: 1 })
+    expect(drawn(grey)).toMatchObject({ color: 0x909090, alpha: 0.5 })
   })
 })

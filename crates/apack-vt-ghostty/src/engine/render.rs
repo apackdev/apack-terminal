@@ -1,6 +1,7 @@
 //! Incremental VT feeding, viewport render-state refresh, image cache sync, and coordinate mapping.
 
 use std::collections::{BTreeSet, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ptr::NonNull;
 
 use apack_core::vt::VtEvent;
@@ -13,8 +14,8 @@ use crate::rows::VirtualImageInfo;
 use crate::{KITTY_TRANSFER_MAX_BYTES, MAX_FEED_SLICE_BYTES, MAX_IMAGE_PLACEMENTS, feed_slice_len};
 
 use super::ffi_queries::{
-    copy_kitty_pixels, handle_at_ground, hash_viewport_row, placement_counts, placement_total, query_alt_screen,
-    query_graphics, query_image_generation, query_image_generation_by_id, query_images_generation,
+    copy_kitty_pixels, for_each_placement, handle_at_ground, hash_viewport_row, placement_counts, placement_total,
+    query_alt_screen, query_graphics, query_image_generation, query_image_generation_by_id, query_images_generation,
     query_mouse_tracking, query_palette_overrides, query_scrollback_rows, read_placement_u32, track_active_top,
     tracked_screen_row, viewport_row_has_placeholder,
 };
@@ -78,7 +79,7 @@ impl GhosttyEngine {
 
         // Measure exact lines scrolled up since last step using `active_top` TrackedGridRef.
         let Some(row) = tracked_screen_row(self.active_top) else {
-            // Active top scrolled off the scrollback limit (or `scrollback_lines == 0`):
+            // The line that was at the top of the screen has left the history:
             // bump epoch rather than guessing scroll count and silently renumbering surviving lines!
             self.scrollback_lines = after_sb;
             self.first_active_line = after_sb;
@@ -342,7 +343,7 @@ impl GhosttyEngine {
         // Refresh view modes and generation counters.
         let new_modes = ViewModes {
             alt_screen: self.alt_screen,
-            mouse: query_mouse_tracking(self.handle),
+            mouse: query_mouse_tracking(self.handle) && self.encoders.reports_mouse(self.handle),
             reverse_video: query_mode(self.handle, REVERSE_VIDEO_MODE),
             bracketed_paste: query_mode(self.handle, BRACKETED_PASTE_MODE),
         };
@@ -358,10 +359,13 @@ impl GhosttyEngine {
         }
 
         let new_images_gen = query_images_generation(self.handle);
-        if new_images_gen != self.raw_images_gen {
+        let images_changed = new_images_gen != self.raw_images_gen;
+        if self.images_moved(images_changed) || images_changed {
+            self.gens.images = self.gens.images.saturating_add(1);
+        }
+        if images_changed {
             // The image cache itself is synced when next read (`ensure_images_synced`).
             self.raw_images_gen = new_images_gen;
-            self.gens.images = self.gens.images.saturating_add(1);
             // When images upload/replace/delete after U+10EEEE placeholders are already on screen,
             // mark placeholder-bearing viewport rows dirty so `PackedRow.pieces` updates!
             if !self.full_dirty {
@@ -373,6 +377,46 @@ impl GhosttyEngine {
                 }
             }
         }
+    }
+
+    /// Whether an image stands on another line or column than when this last looked, which nothing in the
+    /// library's storage tells: a program scrolling the alternate screen or a scroll region moves the images
+    /// in it. The cells are read only when they can have changed, so that output scrolling past images in the
+    /// history costs nothing. `changed` says that the images themselves did.
+    fn images_moved(&mut self, changed: bool) -> bool {
+        let mut placements_gen = 0u64;
+        // SAFETY: `IMAGE_PLACEMENTS_GENERATION` writes a `uint64_t`.
+        let _ = unsafe {
+            sys::ghostty_render_state_get(
+                self.render_state,
+                sys::RenderStateData::IMAGE_PLACEMENTS_GENERATION,
+                (&raw mut placements_gen).cast(),
+            )
+        };
+        let seen = &self.images_seen;
+        let scrolled = placements_gen != seen.placements_gen || self.first_active_line != seen.first_active_line;
+        if !(changed || self.epoch != seen.epoch || seen.on_screen && scrolled) {
+            return false;
+        }
+        let mut cells = DefaultHasher::new();
+        let mut on_screen = false;
+        if let Some(graphics) = query_graphics(self.handle) {
+            for_each_placement(self.handle, |iter| {
+                let cell = self.placement_cell(graphics, iter);
+                on_screen |= cell.is_some_and(|(line, _)| line >= self.first_active_line);
+                cell.hash(&mut cells);
+            });
+        }
+        let cells = cells.finish();
+        let seen = &mut self.images_seen;
+        let moved = cells != seen.cells;
+        (seen.cells, seen.on_screen, seen.placements_gen) = (cells, on_screen, placements_gen);
+        (seen.epoch, seen.first_active_line) = (self.epoch, self.first_active_line);
+        #[cfg(test)]
+        {
+            seen.reads += 1;
+        }
+        moved
     }
 
     /// Syncs the image cache with the screen's Kitty storage if an image changed since it was
@@ -608,6 +652,44 @@ impl GhosttyEngine {
         // SAFETY: `grid_ref` is a valid out-pointer; `self.handle` is live.
         let res = unsafe { sys::ghostty_terminal_grid_ref(self.handle, point, &raw mut grid_ref) };
         (res == sys::Result::SUCCESS).then_some(grid_ref)
+    }
+
+    /// The line and column of the first cell of the placement `iter` is at; the column is negative for one
+    /// that starts left of the screen. `None` for one with no place of its own: a virtual placement (its
+    /// pieces are in the rows that hold its placeholders), a placement relative to a virtual one, and one
+    /// whose lines have left the history.
+    pub(super) fn placement_cell(
+        &self,
+        graphics: sys::KittyGraphics,
+        iter: sys::KittyGraphicsPlacementIterator,
+    ) -> Option<(u64, i32)> {
+        let id = read_placement_u32(iter, sys::KittyGraphicsPlacementData::IMAGE_ID)?;
+        // SAFETY: `graphics` is the live storage `iter` is of.
+        let img = unsafe { sys::ghostty_kitty_graphics_image(graphics, id) };
+        if img.is_null() {
+            return None;
+        }
+        let mut rect = sys::Selection::default();
+        // SAFETY: `iter` is at a placement of `img` and nothing wrote to `self.handle` since.
+        if unsafe { sys::ghostty_kitty_graphics_placement_rect(iter, img, self.handle, &raw mut rect) }
+            == sys::Result::SUCCESS
+        {
+            let start = self.selection_to_span(&rect)?.start;
+            return Some((start.line, i32::from(start.col)));
+        }
+        // The library gives no rectangle of a placement relative to another, only its cell on the screen.
+        let mut info = sys::KittyGraphicsPlacementRenderInfo {
+            size: std::mem::size_of::<sys::KittyGraphicsPlacementRenderInfo>(),
+            ..Default::default()
+        };
+        // SAFETY: as above; `info` is sized.
+        let res = unsafe { sys::ghostty_kitty_graphics_placement_render_info(iter, img, self.handle, &raw mut info) };
+        // One whose place it cannot find is out of view at the first cell, where any image would be in view.
+        // One out of view anywhere else has its true cell, though the header does not promise it.
+        if res != sys::Result::SUCCESS || !info.viewport_visible && (info.viewport_row, info.viewport_col) == (0, 0) {
+            return None;
+        }
+        Some((self.first_active_line.checked_add_signed(i64::from(info.viewport_row))?, info.viewport_col))
     }
 
     pub(super) fn selection_to_span(&self, sel: &sys::Selection) -> Option<CellSpan> {

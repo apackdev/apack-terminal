@@ -38,6 +38,8 @@ export class RowStore {
   private readonly picturedLines = new Set<number>()
   private readonly absent = new Set<number>()
   private readonly doubted = new Set<number>()
+  /** Whether what is held is all there will be, the session having ended. */
+  private final = false
   /** Increments whenever `imagesGen` changes so in-flight history fetches carrying stale placeholders are rejected. */
   imagesChanged = 0
 
@@ -71,7 +73,18 @@ export class RowStore {
 
   /** Whether `line` was marked doubted after a scrollback/image shift and needs broker verification. */
   isDoubted(line: number): boolean {
-    return this.doubted.has(line)
+    return !this.final && this.doubted.has(line)
+  }
+
+  /** Takes the rows held as they are from here on: the session ended, and nobody can be asked about them. */
+  finalize(): void {
+    this.final = true
+  }
+
+  /** Whether `line` is history that was not loaded before the session ended, so nobody can say what it was. */
+  isLost(line: number): boolean {
+    if (!this.final || line < this.oldest || line >= this.firstActive) return false
+    return this.row(line) === undefined && !this.absent.has(line)
   }
 
   private setRow(row: PackedRow): void {

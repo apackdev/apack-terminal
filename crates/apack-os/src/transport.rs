@@ -9,9 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use interprocess::local_socket::traits::{Listener as _, Stream as _};
-use interprocess::local_socket::{
-    GenericFilePath, Listener, ListenerNonblockingMode, ListenerOptions, Stream, ToFsName,
-};
+use interprocess::local_socket::{self, GenericFilePath, ListenerNonblockingMode, ListenerOptions, Stream, ToFsName};
 
 use crate::OsError;
 
@@ -98,13 +96,83 @@ pub fn acquire_socket_hold(socket: &str) -> Result<SocketHold, OsError> {
 
         // SAFETY: `lock` is an open file descriptor owned by this function.
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(SocketHold { lock });
+            let hold = SocketHold { lock };
+            return match is_at_path(&hold.lock, &lock_path) {
+                Ok(true) => Ok(hold),
+                Ok(false) => Err(OsError::io(
+                    "locking socket lock file",
+                    io::Error::other("it was replaced meanwhile, and another broker may hold the new one"),
+                )),
+                Err(err) => Err(OsError::io("inspecting socket lock file", err)),
+            };
         }
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::WouldBlock {
             Err(OsError::AlreadyHeld)
         } else {
             Err(OsError::io("locking socket lock file", err))
+        }
+    }
+}
+
+/// Which file something is, however often its name is given to another
+#[cfg(unix)]
+type FileId = (u64, u64);
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+/// The file at `path` now, if there is one (a symbolic link is itself the file)
+#[cfg(unix)]
+fn file_id_at(path: &Path) -> io::Result<Option<FileId>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(file_id(&meta))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether `file` is what `path` names. A lock on a file that has been removed from its path keeps nobody out.
+#[cfg(unix)]
+fn is_at_path(file: &std::fs::File, path: &Path) -> io::Result<bool> {
+    Ok(file_id_at(path)? == Some(file_id(&file.metadata()?)))
+}
+
+/// A local listener bound by [`bind_local_listener`]. On Unix, dropping it removes its socket and then closes
+/// it.
+#[derive(Debug)]
+pub struct Listener {
+    /// Declared first, so that the name goes before the listener behind it closes.
+    #[cfg(unix)]
+    _name: SocketName,
+    listener: local_socket::Listener,
+}
+
+impl std::ops::Deref for Listener {
+    type Target = local_socket::Listener;
+
+    fn deref(&self) -> &Self::Target {
+        &self.listener
+    }
+}
+
+/// A socket's path, removed on drop if the socket there is still the one that was bound. If the directory was
+/// deleted meanwhile, another broker may have bound its own at the same path.
+#[cfg(unix)]
+#[derive(Debug)]
+struct SocketName {
+    path: PathBuf,
+    bound: FileId,
+}
+
+#[cfg(unix)]
+impl Drop for SocketName {
+    fn drop(&mut self) {
+        if matches!(file_id_at(&self.path), Ok(Some(there)) if there == self.bound) {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
@@ -347,7 +415,7 @@ impl Drop for UmaskGuard {
 ///   `0o077` around bind (serialized via `UMASK_LOCK` and restored via RAII `Drop`) so the socket
 ///   is owner-only from creation without stripping owner `+x` from concurrently created directories,
 ///   then tightens the socket permissions to `0o600`, overwriting stale socket files once
-///   [`acquire_socket_hold`] has established exclusivity.
+///   [`acquire_socket_hold`] has established exclusivity. Drop the listener before that hold.
 /// - On Windows: attaches [`crate::security::owner_only_security_descriptor`] so `Everyone` never
 ///   receives pipe access. A name that is already taken is [`OsError::AlreadyHeld`] only when the
 ///   pipe holding it is this user's; one held by another account is [`OsError::HeldByAnotherUser`].
@@ -365,7 +433,8 @@ pub fn bind_local_listener(socket: &str) -> Result<Listener, OsError> {
     }
 
     let name = socket.to_fs_name::<GenericFilePath>().map_err(|err| OsError::io("parsing local socket path", err))?;
-    let options = ListenerOptions::new().name(name).try_overwrite(true);
+    // `Listener` removes the socket: `interprocess` would remove whatever is at the path by then.
+    let options = ListenerOptions::new().name(name).try_overwrite(true).reclaim_name(false);
 
     #[cfg(windows)]
     let options = {
@@ -392,10 +461,13 @@ pub fn bind_local_listener(socket: &str) -> Result<Listener, OsError> {
                         io::Error::new(io::ErrorKind::InvalidInput, "bound path is not a Unix socket"),
                     ));
                 }
+                let name = SocketName { path: PathBuf::from(socket), bound: file_id(&meta) };
                 std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))
                     .map_err(|err| OsError::io("tightening socket permissions", err))?;
+                Ok(Listener { _name: name, listener })
             }
-            Ok(listener)
+            #[cfg(windows)]
+            Ok(Listener { listener })
         }
         #[cfg(windows)]
         Err(err) => Err(crate::transport_windows::map_bind_error(socket, err)),
@@ -532,10 +604,54 @@ mod unix_signals {
         }
     }
 
-    /// Guard keeping Unix `SIGINT`/`SIGTERM` graceful shutdown handling active until dropped.
+    /// The signals [`handle_shutdown_signal`] handles, each with the action it had, which it is given back when
+    /// this is dropped.
+    struct HandledSignals(Vec<(libc::c_int, libc::sigaction)>);
+
+    impl HandledSignals {
+        /// Takes over the signals that ask a program to end. `SIGHUP`, which says that the terminal it was
+        /// started in has gone, is left alone if it is ignored: that broker is to outlive the terminal.
+        fn install() -> io::Result<Self> {
+            // SAFETY: zero-initialized `libc::sigaction` is valid before setting `sa_sigaction`/`sa_mask`/`sa_flags`.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = handle_shutdown_signal as *const () as usize;
+            action.sa_flags = libc::SA_RESTART;
+            // SAFETY: `sigemptyset` initializes `action.sa_mask`.
+            unsafe { libc::sigemptyset(&raw mut action.sa_mask) };
+
+            let mut handled = Self(Vec::new());
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // SAFETY: zero-initialized `libc::sigaction` is storage for `sigaction` to fill in.
+                let mut before: libc::sigaction = unsafe { std::mem::zeroed() };
+                // SAFETY: without a new action, `sigaction` only writes the current one to `before`.
+                if unsafe { libc::sigaction(signal, std::ptr::null(), &mut before) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if signal == libc::SIGHUP && before.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                // SAFETY: `action` is initialized and names an async-signal-safe handler.
+                if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                handled.0.push((signal, before));
+            }
+            Ok(handled)
+        }
+    }
+
+    impl Drop for HandledSignals {
+        fn drop(&mut self) {
+            for (signal, before) in &self.0 {
+                // SAFETY: `before` is the action `sigaction` reported for `signal`.
+                unsafe { libc::sigaction(*signal, before, std::ptr::null_mut()) };
+            }
+        }
+    }
+
+    /// Guard keeping Unix `SIGINT`/`SIGTERM`/`SIGHUP` graceful shutdown handling active until dropped.
     pub struct ShutdownSignalGuard {
-        prev_int: libc::sigaction,
-        prev_term: libc::sigaction,
+        handled: Option<HandledSignals>,
         wr_fd: Option<OwnedFd>,
         worker: Option<std::thread::JoinHandle<()>>,
     }
@@ -549,11 +665,7 @@ mod unix_signals {
 
     impl Drop for ShutdownSignalGuard {
         fn drop(&mut self) {
-            // SAFETY: restoring previous signal dispositions saved in `install_shutdown_signals`.
-            unsafe {
-                libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
-                libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
-            }
+            drop(self.handled.take());
             // Clear the global fd and drain any in-flight handler BEFORE closing `wr_fd` so a
             // concurrent handler on another thread can never `write(2)` into a reused fd number.
             SIGNAL_PIPE_WR.store(INVALID_FD, Ordering::SeqCst);
@@ -569,7 +681,8 @@ mod unix_signals {
         }
     }
 
-    /// Installs async-signal-safe `SIGINT` and `SIGTERM` handlers that set `flag` and invoke `wake`.
+    /// Installs async-signal-safe `SIGINT`, `SIGTERM` and (unless it is ignored) `SIGHUP` handlers that set
+    /// `flag` and invoke `wake`.
     pub fn install_shutdown_signals(
         flag: Arc<AtomicBool>,
         wake: impl Fn() + Send + Sync + 'static,
@@ -608,41 +721,21 @@ mod unix_signals {
             }
         };
 
-        // SAFETY: zero-initialized `libc::sigaction` is valid before setting `sa_sigaction`/`sa_mask`/`sa_flags`.
-        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-        sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
-        sa.sa_flags = libc::SA_RESTART;
-        // SAFETY: `sigemptyset` initializes `sa.sa_mask`.
-        unsafe {
-            libc::sigemptyset(&raw mut sa.sa_mask);
-        }
-        // SAFETY: out-buffer populated by `sigaction`.
-        let mut prev_int: libc::sigaction = unsafe { std::mem::zeroed() };
-        // SAFETY: out-buffer populated by `sigaction`.
-        let mut prev_term: libc::sigaction = unsafe { std::mem::zeroed() };
-        // SAFETY: installing async-signal-safe handler for `SIGINT`.
-        let int_ok = unsafe { libc::sigaction(libc::SIGINT, &sa, &mut prev_int) } == 0;
-        // SAFETY: installing async-signal-safe handler for `SIGTERM`, rolling back `SIGINT` on error.
-        let term_ok = int_ok && unsafe { libc::sigaction(libc::SIGTERM, &sa, &mut prev_term) } == 0;
-        if !term_ok {
-            let err = io::Error::last_os_error();
-            if int_ok {
-                // SAFETY: restoring `SIGINT` disposition saved above.
-                unsafe {
-                    libc::sigaction(libc::SIGINT, &prev_int, std::ptr::null_mut());
+        let handled = match HandledSignals::install() {
+            Ok(handled) => handled,
+            Err(err) => {
+                SIGNAL_PIPE_WR.store(INVALID_FD, Ordering::SeqCst);
+                if wait_for_signal_handlers(&SIGNAL_IN_FLIGHT, SIGNAL_DRAIN_TIMEOUT) {
+                    drop(wr_fd);
+                    let _ = worker.join();
+                } else {
+                    std::mem::forget(wr_fd);
                 }
+                return Err(err);
             }
-            SIGNAL_PIPE_WR.store(INVALID_FD, Ordering::SeqCst);
-            if wait_for_signal_handlers(&SIGNAL_IN_FLIGHT, SIGNAL_DRAIN_TIMEOUT) {
-                drop(wr_fd);
-                let _ = worker.join();
-            } else {
-                std::mem::forget(wr_fd);
-            }
-            return Err(err);
-        }
+        };
 
-        Ok(ShutdownSignalGuard { prev_int, prev_term, wr_fd: Some(wr_fd), worker: Some(worker) })
+        Ok(ShutdownSignalGuard { handled: Some(handled), wr_fd: Some(wr_fd), worker: Some(worker) })
     }
 }
 
@@ -896,6 +989,10 @@ pub fn prepare_detached_daemon(redirect_stderr: bool) {
 /// Reads and removes a secret environment variable from the process `environ` so spawned child
 /// shells cannot inherit the broker authentication secret.
 ///
+/// On Unix its value is overwritten first. Removing a variable only takes it off the list: the strings the
+/// process was started with stay in its memory, where the kernel shows them to the user's other programs
+/// (`ps eww`, `/proc/<pid>/environ`).
+///
 /// Returns `Option<std::ffi::OsString>` (via `std::env::var_os`) so even non-UTF-8 values are
 /// always stripped from `environ` and can be rejected fail-closed by the caller (`L3`).
 ///
@@ -906,10 +1003,40 @@ pub fn prepare_detached_daemon(redirect_stderr: bool) {
 pub unsafe fn take_secret_env_at_startup(name: &str) -> Option<std::ffi::OsString> {
     let val = std::env::var_os(name);
     if val.is_some() {
+        #[cfg(unix)]
+        // SAFETY: upheld by caller contract (single-threaded startup before spawning threads).
+        unsafe {
+            overwrite_env_value(name);
+        }
         // SAFETY: upheld by caller contract (single-threaded startup before spawning threads).
         unsafe { std::env::remove_var(name) };
     }
     val
+}
+
+/// Overwrites the value of the environment variable `name` with NUL bytes, where it is.
+///
+/// # Safety
+/// No other thread may be reading or changing the environment, and nothing may still hold a pointer into it.
+#[cfg(unix)]
+unsafe fn overwrite_env_value(name: &str) {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return;
+    };
+    // SAFETY: `name` is a NUL-terminated string, and by this function's contract nothing changes the
+    // environment meanwhile.
+    let value = unsafe { libc::getenv(name.as_ptr()) };
+    if value.is_null() {
+        return;
+    }
+    // SAFETY: `getenv` returned a NUL-terminated string.
+    let len = unsafe { libc::strlen(value) };
+    for at in 0..len {
+        // SAFETY: `at` is inside the string, which is this process's own writable memory: the environment
+        // `exec` copied to its stack, or what `setenv` allocated. Nothing else is using it, by this function's
+        // contract.
+        unsafe { value.add(at).write_volatile(0) };
+    }
 }
 
 /// Abruptly shuts down a stream in both directions, unblocking parked reads/writes.
@@ -968,7 +1095,7 @@ pub fn stream_fd(stream: &Stream) -> std::os::fd::BorrowedFd<'_> {
 #[cfg(unix)]
 pub fn listener_fd(listener: &Listener) -> std::os::fd::BorrowedFd<'_> {
     use std::os::fd::AsFd;
-    let Listener::UdSocket(socket) = listener;
+    let local_socket::Listener::UdSocket(socket) = &listener.listener;
     socket.as_fd()
 }
 
@@ -1453,6 +1580,86 @@ mod tests {
         drop(guard2);
     }
 
+    /// The terminal a broker runs in going away is a shutdown, except for a broker that ignores it (one
+    /// started detached, or by `nohup`).
+    #[cfg(unix)]
+    #[test]
+    fn a_hang_up_is_a_shutdown_signal_unless_it_is_ignored() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        /// What this process does on `signal`
+        fn action(signal: libc::c_int) -> libc::sighandler_t {
+            // SAFETY: zero-initialized `libc::sigaction` is storage for `sigaction` to fill in.
+            let mut now: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: without a new action, `sigaction` only writes the current one to `now`.
+            assert_eq!(unsafe { libc::sigaction(signal, std::ptr::null(), &mut now) }, 0);
+            now.sa_sigaction
+        }
+        let set_hang_up = |action| {
+            // SAFETY: `SIG_DFL` and `SIG_IGN` install no handler, and `SIGHUP` is a valid signal number.
+            assert_ne!(unsafe { libc::signal(libc::SIGHUP, action) }, libc::SIG_ERR);
+        };
+        let before = action(libc::SIGHUP);
+
+        set_hang_up(libc::SIG_DFL);
+        let (int, term) = (action(libc::SIGINT), action(libc::SIGTERM));
+        let flag = Arc::new(AtomicBool::new(false));
+        let guard = install_shutdown_signals(Arc::clone(&flag), || {}).expect("install");
+        // SAFETY: the handler `install_shutdown_signals` installed is async-signal-safe.
+        assert_eq!(unsafe { libc::raise(libc::SIGHUP) }, 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !flag.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "SIGHUP must set the shutdown flag");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(guard);
+        assert_eq!([action(libc::SIGHUP), action(libc::SIGINT), action(libc::SIGTERM)], [libc::SIG_DFL, int, term]);
+
+        set_hang_up(libc::SIG_IGN);
+        let guard = install_shutdown_signals(Arc::new(AtomicBool::new(false)), || {}).expect("install");
+        assert_eq!(action(libc::SIGHUP), libc::SIG_IGN);
+        assert_ne!(action(libc::SIGTERM), term, "the others are handled all the same");
+        drop(guard);
+        assert_eq!(action(libc::SIGHUP), libc::SIG_IGN);
+        set_hang_up(before);
+    }
+
+    /// The socket's directory can be deleted under a running broker and made again by the next one.
+    #[cfg(unix)]
+    #[test]
+    fn a_broker_removes_only_its_own_socket_and_notices_a_replaced_lock_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("p");
+        let socket = dir.join("broker.sock");
+        let name = socket.to_string_lossy().into_owned();
+
+        ensure_private_directory(&name).expect("private directory");
+        let own = bind_local_listener(&name).expect("bind");
+        assert!(socket.exists());
+        drop(own);
+        assert!(!socket.exists(), "a listener's socket goes with it");
+
+        let older = bind_local_listener(&name).expect("bind");
+        std::fs::remove_dir_all(&dir).expect("delete the directory");
+        ensure_private_directory(&name).expect("private directory");
+        let newer = bind_local_listener(&name).expect("bind");
+        drop(older);
+        connect_local_stream(&name).expect("the newer broker is still there to be reached");
+        drop(newer);
+        assert!(!socket.exists());
+
+        let lock_path = dir.join("broker.sock.lock");
+        let lock = std::fs::File::create(&lock_path).expect("create");
+        assert!(is_at_path(&lock, &lock_path).expect("inspect"));
+        std::fs::remove_file(&lock_path).expect("remove");
+        assert!(!is_at_path(&lock, &lock_path).expect("inspect"), "removed");
+        let _new = std::fs::File::create(&lock_path).expect("create again");
+        assert!(!is_at_path(&lock, &lock_path).expect("inspect"), "and made again, as another file");
+        // Only a path that is not there is no file: one that cannot be looked at is an error.
+        assert!(is_at_path(&lock, &lock_path.join("below a file")).is_err());
+    }
+
     #[test]
     fn detached_command_and_take_secret_env_helpers() {
         const SECRET_VAR: &str = "APACK_TEST_PR6_SECRET_HELPER";
@@ -1465,6 +1672,21 @@ mod tests {
             assert!(std::env::var_os(SECRET_VAR).is_none());
             // SAFETY: still single-threaded inside `--test-threads=1` child.
             assert_eq!(unsafe { take_secret_env_at_startup(SECRET_VAR) }, None);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                // What the kernel shows this user's other programs of the environment it was started with.
+                #[cfg(target_os = "linux")]
+                let shown = std::fs::read("/proc/self/environ").expect("read environ");
+                #[cfg(target_os = "macos")]
+                let shown = std::process::Command::new("/bin/ps")
+                    .args(["eww", "-o", "command=", "-p", &std::process::id().to_string()])
+                    .output()
+                    .expect("run ps")
+                    .stdout;
+                let shown = String::from_utf8_lossy(&shown);
+                assert!(shown.contains(ISOLATED_CHILD_ENV), "the environment is there to be read: {shown}");
+                assert!(!shown.contains("top-secret-42"), "the secret is still there: {shown}");
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::ffi::OsStrExt;

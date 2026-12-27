@@ -127,11 +127,15 @@ impl<T: Read + Write> BrokerClient<T> {
         fill_random(&mut client_nonce).map_err(ClientError::AuthFailed)?;
 
         let hello_req = client.alloc_req_id();
-        client.send_raw(
-            StreamId::CONTROL,
-            hello_req,
-            &ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, client_nonce, client_name: client_name.to_owned() },
-        )?;
+        let hello =
+            ClientMsg::Hello { protocol_version: PROTOCOL_VERSION, client_nonce, client_name: client_name.to_owned() };
+        if let Err(err) = client.send_raw(StreamId::CONTROL, hello_req, &hello) {
+            // A broker that takes no further connection says so and closes, which may be before this is sent.
+            return Err(match client.read_handshake_reply(hello_req) {
+                Err(refusal @ ClientError::Broker { .. }) => refusal,
+                _ => err,
+            });
+        }
 
         let (auth_required, server_nonce, word_delimiters, capabilities) =
             match client.read_handshake_reply(hello_req)? {
@@ -369,16 +373,20 @@ impl<T: Read + Write> BrokerClient<T> {
     }
 
     /// Reads a single exact pre-auth handshake reply on `StreamId::CONTROL` matching `req_id`
-    /// without buffering unsolicited frames before authentication completes.
+    /// without buffering unsolicited frames before authentication completes. An error the broker sends
+    /// about the connection itself answers no request, and is the reason it is about to close.
     fn read_handshake_reply(&mut self, req_id: RequestId) -> Result<BrokerMsg, ClientError> {
         let frame = self.read_one_from_wire()?;
-        if frame.stream_id != StreamId::CONTROL || frame.req_id != req_id {
-            return Err(ClientError::UnexpectedReply("unexpected frame during handshake"));
+        if frame.stream_id == StreamId::CONTROL {
+            match frame.msg {
+                BrokerMsg::Error { code, message } if frame.req_id == req_id || frame.req_id == RequestId::PUSH => {
+                    return Err(ClientError::Broker { code, message });
+                }
+                msg if frame.req_id == req_id => return Ok(msg),
+                _ => {}
+            }
         }
-        match frame.msg {
-            BrokerMsg::Error { code, message } => Err(ClientError::Broker { code, message }),
-            other => Ok(other),
-        }
+        Err(ClientError::UnexpectedReply("unexpected frame during handshake"))
     }
 
     /// Waits for a reply matching `req_id`, converting `BrokerMsg::Error` into [`ClientError::Broker`].
@@ -435,5 +443,67 @@ fn expect_ok(msg: BrokerMsg) -> Result<(), ClientError> {
     match msg {
         BrokerMsg::Ok => Ok(()),
         _ => Err(ClientError::UnexpectedReply("expected Ok")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    /// A transport that has already received `from_broker`, and takes what is sent if it is `open`.
+    struct Received {
+        from_broker: Cursor<Vec<u8>>,
+        open: bool,
+    }
+
+    impl Read for Received {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.from_broker.read(buf)
+        }
+    }
+
+    impl Write for Received {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.open { Ok(buf.len()) } else { Err(io::ErrorKind::BrokenPipe.into()) }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn refusal() -> BrokerMsg {
+        BrokerMsg::Error { code: ErrorCode::ResourceLimit, message: String::from("too many connections") }
+    }
+
+    fn handshake_receiving(stream_id: u32, req_id: u32, msg: &BrokerMsg, open: bool) -> ClientError {
+        let mut wire = Vec::new();
+        msg.encode_to_frame(StreamId::from_raw(stream_id), RequestId::from_raw(req_id), &mut wire).unwrap();
+        let transport = Received { from_broker: Cursor::new(wire), open };
+        BrokerClient::handshake(transport, &AuthConfig::None, "refused").err().expect("no broker answers")
+    }
+
+    #[test]
+    fn a_connection_the_broker_does_not_take_is_refused_with_its_reason() {
+        for open in [true, false] {
+            for req_id in [0, 1] {
+                let err = handshake_receiving(0, req_id, &refusal(), open);
+                assert_eq!(err.to_string(), "broker error ResourceLimit: too many connections", "{open} {req_id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_handshake_takes_no_other_frame_for_an_answer() {
+        for (stream_id, req_id, msg) in [(1, 0, refusal()), (1, 1, refusal()), (0, 2, refusal()), (0, 2, BrokerMsg::Ok)]
+        {
+            let err = handshake_receiving(stream_id, req_id, &msg, true);
+            assert_eq!(err.to_string(), "unexpected broker reply: unexpected frame during handshake", "{msg:?}");
+            // With no reason to give, the failure to send is what there is to report.
+            let err = handshake_receiving(stream_id, req_id, &msg, false);
+            assert!(matches!(&err, ClientError::Io(err) if err.kind() == io::ErrorKind::BrokenPipe), "{err}");
+        }
     }
 }

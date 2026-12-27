@@ -144,6 +144,15 @@ impl ImageStore {
         self.insert_encoded(ImageEncoding::Png, png_bytes)
     }
 
+    /// How many bytes of pixels the resident picture `blob` is once decoded, by its header alone. `None` for
+    /// one that is not resident, or is no PNG of a size that would be decoded.
+    pub fn decoded_len(&self, blob: BlobHash) -> Option<u64> {
+        let mut decoder = png::Decoder::new(Cursor::new(&self.blobs.get(&blob)?.bytes));
+        let header = decoder.read_header_info().ok()?;
+        let pixels = png_rgba_pixel_count(header.width, header.height, SESSION_IMAGE_STORAGE_BYTES)?;
+        Some(pixels as u64 * 4)
+    }
+
     /// Returns the full encoded bytes and format of a resident blob, refreshing its LRU recency.
     pub fn get_blob(&mut self, blob: BlobHash) -> Option<(ImageEncoding, Vec<u8>)> {
         self.clock += 1;
@@ -268,7 +277,10 @@ pub(crate) fn png_rgba_pixel_count(width: u32, height: u32, max_bytes: u64) -> O
 /// `png 0.18`'s 128 MiB default.
 const MAX_PNG_METADATA_BYTES: usize = 262_144;
 
-fn decode_png_into<'a>(encoded: &[u8], allocate: impl FnOnce(usize) -> Option<&'a mut [u8]>) -> Option<(u32, u32)> {
+pub(crate) fn decode_png_into<'a>(
+    encoded: &[u8],
+    allocate: impl FnOnce(usize) -> Option<&'a mut [u8]>,
+) -> Option<(u32, u32)> {
     let mut decoder = png::Decoder::new(Cursor::new(encoded));
     decoder.set_limits(png::Limits { bytes: MAX_PNG_METADATA_BYTES });
     // Skip text & ICC chunks so malicious zTXt/iTXt/iCCP bombs cannot inflate pre-IDAT metadata.

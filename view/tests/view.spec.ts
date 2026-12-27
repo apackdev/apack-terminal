@@ -278,7 +278,7 @@ describe('TerminalView v2 core lifecycle', () => {
     expect(sBlinked.rows[1]!.glyphs).toHaveLength(0)
 
     // M11: receiving both exited and streamClosed invokes onEnded at most once
-    source.pushEvent({ kind: 'exited', exitCode: 0, signal: null })
+    source.pushEvent({ kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     source.pushEvent({ kind: 'streamClosed', reason: 'session ended' })
     expect(endedReasons).toEqual(['exited (0)'])
 
@@ -333,7 +333,7 @@ describe('TerminalView v2 core lifecycle', () => {
     expect(view.commands.at(-1)!.id).toBe(MAX_COMMANDS + 25)
 
     // 3. Unmounting and remounting after session exit preserves `ended` without duplicate `onEnded` or dead RPCs
-    source.pushEvent({ kind: 'exited', exitCode: 7, signal: null })
+    source.pushEvent({ kind: 'exited', exitCode: 7, signal: null, survivors: [] })
     expect(endedReasons).toEqual(['exited (7)'])
     const hintsBeforeRemount = source.hints.length
     const imagesBeforeRemount = source.imagesAsked
@@ -361,7 +361,7 @@ describe('TerminalView v2 core lifecycle', () => {
     syncSource.subscribe = (sink) => {
       activeSubscribers += 1
       const unsub = origSub(sink)
-      if (triggerSyncExit) sink.onEvent?.({ kind: 'exited', exitCode: 2, signal: null })
+      if (triggerSyncExit) sink.onEvent?.({ kind: 'exited', exitCode: 2, signal: null, survivors: [] })
       return () => {
         activeSubscribers -= 1
         unsub()
@@ -774,7 +774,7 @@ describe('TerminalView v2 core lifecycle', () => {
       frame({ seq: 2, epoch: 2, rows: [row(0, 'ep2-first')] }),
       frame({ seq: 3, epoch: 2, rows: [row(0, 'ep2-second')] }),
     )
-    multiSrc.pendingEnded = { kind: 'exited', exitCode: 7, signal: null }
+    multiSrc.pendingEnded = { kind: 'exited', exitCode: 7, signal: null, survivors: [] }
     unmountOnEpoch2 = true
     multiView.mount(multiMount.host)
     expect(unmountOnEpoch2).toBe(false)

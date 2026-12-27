@@ -336,3 +336,40 @@ fn e2e_interactive_write_resize_pause_raw_output_and_multi_shard() {
     // Broker must auto-exit cleanly after release_lease + disconnect with 0 sessions!
     handle.shutdown().unwrap();
 }
+
+/// A shell names its machine in the directory it reports: a path is sent only for this one's, and an empty
+/// report takes the last one away.
+#[cfg(unix)]
+#[test]
+fn e2e_reported_directories_are_told_apart_by_host() {
+    let tmp = tempdir().unwrap();
+    let sock = unique_endpoint(tmp.path(), "e2e-cwd");
+    let mut handle = BrokerServer::bind(BrokerConfig::for_socket(&sock)).unwrap().spawn().unwrap();
+    let mut client = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "cwd-test").unwrap();
+    let script = r#"stty -echo; echo READY; while read -r url; do printf '\033]7;%s\007' "$url"; done"#;
+    let mut spec = echo_command_spec("x", None, None);
+    spec.argv = vec![String::from("/bin/sh"), String::from("-c"), String::from(script)];
+    let (session, _) = client.spawn(spec).unwrap();
+    assert_eq!(client.wait(session, WaitCondition::Text(String::from("READY")), 5_000).unwrap(), WaitOutcome::Met);
+    let stream = NonZeroStreamId::new(1).unwrap();
+    let events = SubFlags::from_bits(SubFlags::EVENTS).unwrap();
+    client.attach(session, stream, events, None, 0, FrameCredit { max_frames: 0, max_bytes: 65_536 }).unwrap();
+
+    let here = apack_os::host_name();
+    for (url, want) in [
+        (format!("file://{here}/a%20b"), "/a b"),
+        (String::from("file://elsewhere.invalid/a%20b"), "file://elsewhere.invalid/a%20b"),
+        (String::new(), ""),
+        (format!("kitty-shell-cwd://{here}/a%20b"), "/a%20b"),
+    ] {
+        let data = format!("{url}\n").into_bytes();
+        client.send_raw(stream.as_stream_id(), RequestId::PUSH, &ClientMsg::Write { data }).unwrap();
+        let cwd = loop {
+            if let BrokerMsg::CwdChanged { cwd } = client.recv_frame().unwrap().msg {
+                break cwd;
+            }
+        };
+        assert_eq!(cwd, want, "{url}");
+    }
+    handle.shutdown().unwrap();
+}

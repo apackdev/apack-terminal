@@ -650,7 +650,7 @@ fn windows_edge_helpers_and_natural_child_exit() {
     assert!(!crate::transport_windows::is_graceful_win_close(apack_core::broker::CloseReason::SlowReader, false));
     let cond = Arc::new((Mutex::new(true), Condvar::new()));
     let t0 = std::time::Instant::now();
-    crate::transport_windows::wait_for_win_wake(&cond, Duration::from_secs(2));
+    crate::transport_windows::wait_for_win_wake(&cond, Some(Duration::from_secs(2)));
     assert!(t0.elapsed() < Duration::from_millis(500));
     assert!(!*cond.0.lock().unwrap());
 
@@ -692,8 +692,8 @@ fn windows_edge_helpers_and_natural_child_exit() {
     assert!(crate::transport_windows::drain_win_events_bounded(&ev_rx, 2, |v| seen.push(v)));
     assert_eq!(seen, vec![1, 2, 3]);
     assert_eq!(ev_rx.try_recv().unwrap(), 4);
-    assert_eq!(crate::transport_windows::clamp_win_wait(Duration::from_secs(1), false), Duration::from_secs(1));
-    assert_eq!(crate::transport_windows::clamp_win_wait(Duration::from_secs(1), true), Duration::ZERO);
+    assert_eq!(crate::transport_windows::clamp_win_wait(None, false), None);
+    assert_eq!(crate::transport_windows::clamp_win_wait(None, true), Some(Duration::ZERO));
 
     // 3. Naturally-exiting Windows child is reaped cleanly without kill(), emitting Exited!
     let tmp = tempdir().unwrap();
@@ -724,7 +724,7 @@ fn windows_edge_helpers_and_natural_child_exit() {
 
     // 4. Windows non-blocking draining_win: clean sole-client pipelined Metrics + FIN_FRAME
     //    delivers all replies and auto-exits promptly (< 350ms, proving writer_done short-circuits
-    //    GRACEFUL_DRAIN_TIMEOUT), while a stalled sole peer is reaped after 500ms!
+    //    graceful_drain_timeout), while a stalled sole peer is reaped after it!
     let do_hello = |s: &mut interprocess::local_socket::Stream| {
         let mut hello = Vec::new();
         ClientMsg::Hello {
@@ -954,4 +954,72 @@ fn pr6_session_lifetime_conn_bound_rewind_and_unleased_disconnect_e2e() {
 
     drop(inspector);
     handle.shutdown().unwrap();
+}
+
+#[cfg(windows)]
+mod windows_session_end {
+    use super::*;
+
+    /// A client of a fresh broker, with `argv` running in a session whose events it is sent.
+    fn session_with(
+        argv: &[&str],
+        cwd: Option<String>,
+        label: &str,
+    ) -> (crate::runtime::BrokerHandle, BrokerClient<interprocess::local_socket::Stream>, SessionId) {
+        let tmp = tempdir().unwrap();
+        let mut cfg = BrokerConfig::for_socket(unique_endpoint(tmp.path(), label));
+        cfg.shard_count = 1;
+        let handle = BrokerServer::bind(cfg).unwrap().spawn().unwrap();
+        let mut client = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, label).unwrap();
+        let mut spec = echo_command_spec("", None, None);
+        spec.argv = argv.iter().map(|&arg| arg.to_owned()).collect();
+        spec.cwd = cwd;
+        let (session, _) = client.spawn(spec).unwrap();
+        let events = SubFlags::from_bits(SubFlags::EVENTS).unwrap();
+        let credit = FrameCredit { max_frames: 1, max_bytes: 65_536 };
+        client.attach(session, NonZeroStreamId::new(1).unwrap(), events, None, 0, credit).unwrap();
+        (handle, client, session)
+    }
+
+    fn exit_of(client: &mut BrokerClient<interprocess::local_socket::Stream>) -> (Option<i32>, Option<String>) {
+        loop {
+            if let BrokerMsg::Exited { exit_code, signal, .. } = client.recv_frame().unwrap().msg {
+                return (exit_code, signal);
+            }
+        }
+    }
+
+    #[test]
+    fn a_killed_session_did_not_succeed() {
+        let (mut handle, mut client, session) = session_with(&["ping.exe", "-n", "60", "127.0.0.1"], None, "win-kill");
+        client.kill(session).unwrap();
+        assert_eq!(exit_of(&mut client), (Some(1), None));
+        drop(client);
+        handle.shutdown().unwrap();
+    }
+
+    /// The shell starts a program with a console of its own and exits. The program is still there to write its
+    /// file seconds after the session has ended.
+    #[test]
+    fn what_a_shell_that_exits_left_running_runs_on() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("later.cmd"),
+            "@ping -n 12 127.0.0.1 >nul\r\n@echo alive> marker.txt\r\n@exit\r\n",
+        )
+        .unwrap();
+        let cwd = Some(dir.path().to_string_lossy().into_owned());
+        let argv = ["cmd.exe", "/D", "/C", "start /min later.cmd & ping -n 3 127.0.0.1 >nul"];
+        let (mut handle, mut client, _) = session_with(&argv, cwd, "win-left");
+        assert_eq!(exit_of(&mut client), (Some(0), None));
+        let marker = dir.path().join("marker.txt");
+        assert!(!marker.exists(), "the session outlived the program, which proves nothing");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !marker.exists() {
+            assert!(std::time::Instant::now() < deadline, "the program ended with the session");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(client);
+        handle.shutdown().unwrap();
+    }
 }

@@ -376,6 +376,33 @@ fn audit_h4_hang_up_spares_nohup_and_setsid_jobs_and_lists_them() {
     let _ = handle.shutdown();
 }
 
+/// What a shell starts because it is hung up, to run on after it, is listed as well.
+#[test]
+fn a_job_started_by_a_hang_up_is_listed() {
+    let (tmp, mut handle) = start_broker("late-job");
+    let pid_file = tmp.path().join("job.pid");
+    let script = format!(
+        "trap 'trap \"\" HUP; perl -e \"{p}\" {f} >/dev/null 2>&1 & until [ -s {f} ]; do sleep 0.02; done; exit' HUP; \
+         printf 'READY\\r\\n'; while {t}; do sleep 0.1; done",
+        p = perl_write_pid_then_wait().replace('$', "\\$"),
+        f = pid_file.display(),
+        t = test_alive()
+    );
+    let mut owner = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "owner").unwrap();
+    let _ = owner.acquire_lease(LeaseKind::BrokerImmediate).unwrap();
+    let (session, _) = owner.spawn(sh_spec(script)).unwrap();
+    assert_eq!(owner.wait(session, WaitCondition::Text(String::from("READY")), 5_000).unwrap(), WaitOutcome::Met);
+    let mut watcher = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "watcher").unwrap();
+    attach_events(&mut watcher, session);
+    drop(owner);
+    let survivors = exited_survivors(&mut watcher);
+    let job = read_pid(&pid_file);
+    let _cleanup = KillOnDrop(vec![job]);
+    assert_eq!(survivors, [job]);
+    drop(watcher);
+    let _ = handle.shutdown();
+}
+
 /// Audit H4: `Kill` ends the whole tree, a `nohup` job and a `SIGHUP`-ignoring `setsid` child
 /// included, within the grace plus a margin.
 #[test]
@@ -419,6 +446,69 @@ fn audit_h4_kill_ends_nohup_and_setsid_descendants_within_the_grace() {
     assert!(tmp.path().join("hup.mark").exists(), "Kill hangs up the setsid child before killing it");
     drop(watcher);
     drop(c);
+    let _ = handle.shutdown();
+}
+
+/// A supervisor that left the session and answers its worker's death with another worker does not
+/// outlive a `Kill` through them: every one it started is gone when the session is said to have ended.
+#[test]
+fn a_kill_ends_the_workers_a_supervisor_starts_again() {
+    let (tmp, mut handle) = start_broker("respawn");
+    let (workers, supervisor) = (tmp.path().join("workers"), tmp.path().join("supervisor.pid"));
+    // The hang-up ends the shell and the first worker, not the supervisor.
+    let script = format!(
+        "perl -e 'use POSIX; POSIX::setsid(); $SIG{{HUP}} = q(IGNORE); \
+             open(S, q(>), $ARGV[1]); print S $$; close S; \
+             for (1..50) {{ \
+                 my $worker = fork(); \
+                 if (!$worker) {{ \
+                     $SIG{{HUP}} = q(DEFAULT); \
+                     open(F, q(>>), $ARGV[0]); print F qq($$\\n); close F; {w}; exit \
+                 }} \
+                 waitpid($worker, 0) \
+             }}' {f} {s} >/dev/null 2>&1 & \
+         printf 'READY\\r\\n'; sleep 30",
+        w = perl_wait_for_test(),
+        f = workers.display(),
+        s = supervisor.display(),
+    );
+    let mut client = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "respawn").unwrap();
+    let (session, _) = client.spawn(sh_spec(script)).unwrap();
+    assert_eq!(client.wait(session, WaitCondition::Text(String::from("READY")), 5_000).unwrap(), WaitOutcome::Met);
+    let started = || -> Vec<i32> {
+        let pids = std::fs::read_to_string(&workers).unwrap_or_default();
+        pids.lines().filter_map(|pid| pid.parse().ok()).collect()
+    };
+    let _supervisor = KillOnDrop(vec![read_pid(&supervisor)]);
+    assert!(eventually(Duration::from_secs(5), || started().len() == 1));
+
+    attach_events(&mut client, session);
+    client.kill(session).unwrap();
+    assert!(exited_survivors(&mut client).is_empty());
+    let started = started();
+    let left: Vec<i32> = started.iter().copied().filter(|&pid| running(pid)).collect();
+    let _cleanup = KillOnDrop(left.clone());
+    assert!(started.len() >= 2, "the supervisor answered its worker's death: {started:?}");
+    assert!(left.is_empty(), "of {started:?}, {left:?} outlived the kill");
+    let _ = handle.shutdown();
+}
+
+/// What a client types right before it lets go of its stream reaches the program.
+#[test]
+fn input_sent_right_before_a_detach_reaches_the_program() {
+    let (_tmp, mut handle) = start_broker("type-detach");
+    let mut client = BrokerClient::connect(handle.socket_path(), &AuthConfig::None, "type-detach").unwrap();
+    for round in 0..10 {
+        let (session, _) = client.spawn(sh_spec("read -r line; echo \"GOT $line\"; sleep 30".into())).unwrap();
+        attach_events(&mut client, session);
+        let stream = NonZeroStreamId::new(1).unwrap();
+        let typed = format!("line{round}\n").into_bytes();
+        client.send_raw(stream.as_stream_id(), RequestId::PUSH, &ClientMsg::Write { data: typed }).unwrap();
+        client.detach(stream).unwrap();
+        let got = client.wait(session, WaitCondition::Text(format!("GOT line{round}")), 5_000).unwrap();
+        assert_eq!(got, WaitOutcome::Met);
+        client.kill(session).unwrap();
+    }
     let _ = handle.shutdown();
 }
 
@@ -530,7 +620,17 @@ fn audit_low_a_panicking_shard_fails_alone_and_keeps_answering() {
     );
     let (healthy, _mailbox) = crate::shard::ShardHandle::dummy_for_test();
     let shards = [shard, healthy];
-    assert_eq!(pick_least_loaded_shard(&shards), 1, "new sessions go to a healthy shard");
+    let starting_on_the_healthy_one = (1..=2)
+        .map(|n| {
+            let starting = crate::transport_loop::StartingSession { shard_idx: 1, teardowns: 0 };
+            (SessionId::new(n).unwrap(), starting)
+        })
+        .collect();
+    assert_eq!(
+        pick_least_loaded_shard(&shards, &starting_on_the_healthy_one),
+        1,
+        "new sessions go to a healthy shard, however many start on it"
+    );
     let started = Instant::now();
     drop(shards);
     assert!(started.elapsed() < crate::shard::SHARD_JOIN_TIMEOUT, "a failed shard still exits on Shutdown");
@@ -574,7 +674,7 @@ fn audit_low_a_panicking_shard_fails_alone_and_keeps_answering() {
             ReactorEvent::SendMsg { req_id, msg: BrokerMsg::Error { .. }, .. } if req_id == RequestId::from_raw(2) => {
                 refused_owns = true;
             }
-            ReactorEvent::SpawnOrRewindFailed => refused_spawn = true,
+            ReactorEvent::SpawnOrRewindFailed { .. } => refused_spawn = true,
             ReactorEvent::SessionListPart { list_id: 9, sessions, .. } => listed = sessions.is_empty(),
             _ => {}
         }

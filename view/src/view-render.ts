@@ -2,6 +2,8 @@ import { Timer, type Clock } from './clock.ts'
 import { drawRow, rowPlainText, type RowDrawing, type SelectedCells, type Theme } from './draw.ts'
 import { type ImageCache } from './images.ts'
 import { type Input } from './input.ts'
+import { MAX_JOINED_CELLS, isWrapped } from './links.ts'
+import { resolveLocalRow } from './local-query.ts'
 import { type Painter, type Scene } from './painter.ts'
 import { PAGE_LINES, type RowStore } from './row-store.ts'
 import { type Selection } from './selection.ts'
@@ -17,7 +19,10 @@ import { type Viewport } from './viewport.ts'
 import { type CommandFoldController } from './view-commands.ts'
 import { type PointerController } from './view-pointer.ts'
 import { type SearchController } from './view-search.ts'
-import { MIRROR_DEBOUNCE_MS, blinksIn, cellAtColumn } from './view-types.ts'
+import { LOST_ROW, MIRROR_DEBOUNCE_MS, blinksIn, cellAtColumn } from './view-types.ts'
+
+/** How long after a failed request for the image list it is asked for again, once. */
+export const IMAGES_RETRY_MS = 1000
 
 interface KeptDrawing {
   readonly row: PackedRow
@@ -74,6 +79,7 @@ export class ViewRenderer {
   private readonly drawings = new Map<number, KeptDrawing>()
   private readonly asking = new Set<number>()
   private readonly mirrorTimer: Timer
+  private readonly imagesRetry: Timer
   private mirrorDirty = false
   private lastLayoutLines: number[] = []
   private readonly mirrored: Array<PackedRow | null | undefined> = []
@@ -84,6 +90,7 @@ export class ViewRenderer {
 
   constructor(private readonly host: RenderHost, clock: Clock) {
     this.mirrorTimer = new Timer(clock)
+    this.imagesRetry = new Timer(clock)
     this.schedulePaint = () => this.host.schedule()
   }
 
@@ -104,10 +111,12 @@ export class ViewRenderer {
     this.asking.clear()
     this.placements = []
     this.imagesGenSeen = -1
+    this.imagesRetry.cancel()
   }
 
-  syncFrameImages(frame: FrameUpdate): void {
+  syncFrameImages(frame: FrameUpdate, retry = true): void {
     if (frame.imagesGen === this.imagesGenSeen) return
+    this.imagesRetry.cancel()
     const targetGen = (this.imagesGenSeen = frame.imagesGen)
     this.host.imageCache.clearFailed(this.host.source)
     const epoch = frame.epoch
@@ -117,7 +126,14 @@ export class ViewRenderer {
       this.wantPicturesInView()
       this.host.schedule()
     }, () => {
-      if (epoch === this.host.store.epoch && this.imagesGenSeen === targetGen) this.imagesGenSeen = -1
+      if (epoch !== this.host.store.epoch || this.imagesGenSeen !== targetGen) return
+      this.imagesGenSeen = -1
+      // The next frame asks again, but an idle session may never send one.
+      if (retry && this.host.isListening() && !this.host.isEnded()) {
+        this.imagesRetry.arm(IMAGES_RETRY_MS, () => {
+          if (!this.host.isEnded()) this.syncFrameImages(frame, false)
+        })
+      }
     })
   }
 
@@ -132,11 +148,12 @@ export class ViewRenderer {
     const { first, lines } = this.host.commands.layout()
     const span = lines.length > 0 ? lines[lines.length - 1]! - first + 1 : 0
     // What this paint draws is what hover and Cmd/Ctrl-click resolve against until the next one.
-    const drawn = new Map<number, PackedRow>()
+    const drawn = new Map<number, PackedRow | null>()
     for (const line of lines) {
       const row = this.host.commands.foldStartingAt(line) ? undefined : this.host.store.row(line)
       if (row) drawn.set(line, row)
     }
+    this.addContinuations(drawn, lines, frame.size.cols)
     const { cellWidth, cellHeight } = this.host.painter.metrics
     this.host.pointer.commitPainted({
       lines,
@@ -193,6 +210,39 @@ export class ViewRenderer {
     this.afterPaint(frame, first, lines)
   }
 
+  /**
+   * Adds the rows that the wrapped lines among `lines` go on into where those are not drawn, so a link is read
+   * whole. A row that is not loaded, or is still to be checked against the history, is left out.
+   */
+  private addContinuations(rows: Map<number, PackedRow | null>, lines: readonly number[], columns: number): void {
+    const { store } = this.host
+    const most = Math.ceil(MAX_JOINED_CELLS / Math.max(1, columns))
+    const known = (line: number) =>
+      line < store.oldest || line >= store.end ? null : resolveLocalRow(store, line)
+    for (const line of lines) {
+      if (!rows.has(line)) continue
+      for (let above = line - 1; line - above <= most && !rows.has(above); above -= 1) {
+        // One that was not wrapped when it scrolled off starts no link that goes on below it, checked or not.
+        const held = store.row(above)
+        const row = held && !isWrapped(held) ? held : known(above)
+        if (row === undefined) break
+        rows.set(above, row)
+        if (row === null || !isWrapped(row)) break
+      }
+      for (let last = line; last - line < most && !rows.has(last + 1); last += 1) {
+        const row = rows.get(last)
+        const next = row && isWrapped(row) ? known(last + 1) : undefined
+        if (next === undefined) break
+        rows.set(last + 1, next)
+      }
+    }
+  }
+
+  /** Asks for the history row at `line`, with whatever else its page is missing. */
+  load(line: number): void {
+    if (!this.host.isEnded()) this.askPage(Math.floor(line / PAGE_LINES))
+  }
+
   /** Synchronously flushes any pending lazy DOM mirror updates (useful for a11y/tests). */
   flushMirror(): void {
     this.mirrorTimer.cancel()
@@ -206,7 +256,7 @@ export class ViewRenderer {
     for (let index = 0; index < count; index += 1) {
       const line = lines[index]!
       const fold = this.host.commands.foldStartingAt(line)
-      const row = fold ? this.host.commands.foldRow(fold) : (this.host.store.row(line) ?? null)
+      const row = fold ? this.host.commands.foldRow(fold) : (this.rowOf(line) ?? null)
       if (this.mirrored[index] === row) continue
       this.mirrored[index] = row
       mirror.children[index]!.textContent = row ? rowPlainText(row) : ''
@@ -302,6 +352,7 @@ export class ViewRenderer {
 
   /** Tells the cache this view keeps no images now (paused or disposed), so it may evict them. */
   releasePictures(): void {
+    this.imagesRetry.cancel()
     this.host.imageCache.retain(this, [], [])
   }
 
@@ -440,8 +491,13 @@ export class ViewRenderer {
     }
   }
 
+  /** What is shown on `line`, which for history nobody can load any more is that it is unavailable. */
+  private rowOf(line: number): PackedRow | undefined {
+    return this.host.store.row(line) ?? (this.host.store.isLost(line) ? LOST_ROW : undefined)
+  }
+
   private drawingOf(line: number): RowDrawing | null {
-    const row = this.host.store.row(line)
+    const row = this.rowOf(line)
     if (!row) return null
     const selVer = this.host.selection.version
     const matchVer = this.host.search.version

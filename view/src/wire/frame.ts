@@ -97,14 +97,13 @@ function fillFixed(
   return { have: nextHave, offset: offset + take, done: nextHave === dst.length }
 }
 
-/**
- * Streaming binary frame decoder invariant across arbitrary 1-byte and random chunk splits.
- */
+/** A usable payload limit: a value that is no size at all becomes `-1`, which refuses every frame. */
 function clampMaxPayload(limit: number): number {
   if (!Number.isFinite(limit) || limit < 0) return -1
   return Math.min(MAX_FRAME_PAYLOAD, Math.floor(limit))
 }
 
+/** Streaming binary frame decoder invariant across arbitrary 1-byte and random chunk splits. */
 export class FrameDecoder {
   private state: DecoderState = { kind: 'length', buf: new Uint8Array(4), have: 0 }
   private maxPayloadLen: number

@@ -6,7 +6,11 @@
  * `CanvasPainter`, and `WebGL2AtlasPainter`, import from `@apackdev/terminal-view`.
  */
 
-/** Node's `${process.platform}-${process.arch}` for this process, which is how the platform packages are named */
+/**
+ * The platform whose broker this machine runs, which is how the platform packages are named: Node's
+ * `${process.platform}-${process.arch}`, except `darwin-arm64` for an Intel Node that Rosetta runs on Apple silicon.
+ * npm installs packages for the Node it runs under, so such a project installs with `npm install --cpu=arm64`.
+ */
 export declare const PLATFORM: string;
 
 /** What the broker's binary is called on this platform: `apack-terminal.exe` on Windows, else `apack-terminal` */
@@ -19,8 +23,12 @@ export declare const PACKAGE_NAME: string;
 export declare const commit: string | undefined;
 
 /**
- * The broker binary's path, or `undefined` when it is not installed: no package for this platform is installed,
- * or not every file that package lists is there.
+ * The broker binary's path, or `undefined` when there is none to run: no package for this platform is installed,
+ * its binary needs another C library (the Linux one needs glibc), or not every file that package lists is there.
+ *
+ * In an Electron app packed into an `.asar` archive this is the path in the `.asar.unpacked` directory beside it,
+ * since the system starts no program from inside an archive: unpack `@apackdev/terminal-*` (electron-builder's
+ * `asarUnpack`, Electron Forge's `asar.unpack`).
  */
 export declare function brokerBinary(): string | undefined;
 

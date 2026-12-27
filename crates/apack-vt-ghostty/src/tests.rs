@@ -14,7 +14,7 @@ use apack_proto::types::{
 
 use crate::engine::{
     GhosttyConfig, GhosttyEngine, NamedImageProbe, check_decode_loop_outcome, checked_image_placement,
-    coalesce_feed_events, decode_osc7_cwd, escape_osc633_field, features, ffi_guard, last_snapshot_record_end,
+    coalesce_feed_events, decode_cwd, escape_osc633_field, features, ffi_guard, last_snapshot_record_end,
     resolve_drawn_pixel_size, sanitize_osc633_body,
 };
 use crate::error::GhosttyError;
@@ -31,7 +31,7 @@ fn grid(cols: u16, rows: u16) -> GridSize {
     GridSize::new(cols, rows).unwrap()
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -92,7 +92,7 @@ fn packed_row_individual_styles_bg_tags_links_graphemes_wrapping_and_wire_roundt
 
     // Row 0: each SGR attribute isolated on a single character, plus palette fg (196 -> 197).
     vt.feed(
-        b"\x1b[1mB\x1b[0m\x1b[3mI\x1b[0m\x1b[2mF\x1b[0m\x1b[5mK\x1b[0m\x1b[7mV\x1b[0m\x1b[8mH\x1b[0m\x1b[9mS\x1b[0m\x1b[4:3mU\x1b[0m\x1b[38;5;196mP\x1b[0m",
+        b"\x1b[1mB\x1b[0m\x1b[3mI\x1b[0m\x1b[2mF\x1b[0m\x1b[5mK\x1b[0m\x1b[7mV\x1b[0m\x1b[8mH\x1b[0m\x1b[9mS\x1b[0m\x1b[4:3mU\x1b[0m\x1b[53mO\x1b[0m\x1b[38;5;196mP\x1b[0m",
         &mut ev,
     );
     // Row 1: plain adjacent chars (coalesce), gap, hyperlinks (short dup + long), wide char, narrow grapheme, ZWJ grapheme.
@@ -114,8 +114,8 @@ fn packed_row_individual_styles_bg_tags_links_graphemes_wrapping_and_wire_roundt
 
     // Row 0 checks: exact text, individual flags, and palette fg (196 -> 197)
     let r0 = &rows[0];
-    assert_eq!(r0.text, "BIFKVHSUP");
-    assert_eq!(r0.runs.len(), 9);
+    assert_eq!(r0.text, "BIFKVHSUOP");
+    assert_eq!(r0.runs.len(), 10);
     assert!(r0.flags & PackedRow::FLAG_HAS_BLINK != 0);
     let expected_flags = [
         PackedStyle::FLAG_BOLD,
@@ -126,11 +126,12 @@ fn packed_row_individual_styles_bg_tags_links_graphemes_wrapping_and_wire_roundt
         PackedStyle::FLAG_INVISIBLE,
         PackedStyle::FLAG_STRIKETHROUGH,
         3 << 2, // curly underline
+        PackedStyle::FLAG_OVERLINE,
     ];
     for (run, &want) in r0.runs.iter().zip(&expected_flags) {
         assert_eq!(r0.styles[usize::from(run.style_idx)].flags, want);
     }
-    assert_eq!(r0.styles[usize::from(r0.runs[8].style_idx)].fg, 197);
+    assert_eq!(r0.styles[usize::from(r0.runs[9].style_idx)].fg, 197);
 
     // Row 1 checks: run coalescing, gaps, deduplicated short link, long link, wide char, grapheme
     let r1 = &rows[1];
@@ -475,11 +476,11 @@ fn scrollback_eviction_compression_word_delimiters_rect_wide_grapheme_and_search
     assert_eq!(out[0].start.line, oldest + 1);
     assert_eq!(out[2].start.line, oldest + 3);
 
-    // Truncation when matches > limit
+    // Truncation when matches > limit keeps the newest, still oldest first
     out.clear();
     let trunc_yes = vt.search_lines(oldest + 1, oldest + 4, "foo/bar", true, 2, &mut out);
     assert!(trunc_yes);
-    assert_eq!(out.len(), 2);
+    assert_eq!(out.iter().map(|s| s.start.line).collect::<Vec<_>>(), [oldest + 2, oldest + 3]);
 
     // Case-sensitive miss vs case-insensitive hit, plus completely absent needle
     out.clear();
@@ -517,6 +518,15 @@ fn scrollback_eviction_compression_word_delimiters_rect_wide_grapheme_and_search
     let mut dense_out = Vec::new();
     assert!(!dense.search_lines(5, 5, "a", true, 10, &mut dense_out));
     assert!(dense_out.is_empty());
+
+    // One page of history can hold more matches than a search needs in all: the newest still come back.
+    let mut full = GhosttyEngine::new(GhosttyConfig::new(grid(120, 4))).unwrap();
+    full.feed(format!("{}\r\n", "a".repeat(120)).repeat(1_000).as_bytes(), &mut big_ev);
+    let fm = full.meta();
+    let mut full_out = Vec::new();
+    assert!(full.search_lines(fm.oldest_line(), fm.total_lines(), "a", true, 250, &mut full_out));
+    let newest = (0..250).map(|back| CellPos { line: 999 - back / 120, col: 119 - (back % 120) as u16 });
+    assert_eq!(full_out.iter().map(|s| s.start).collect::<Vec<_>>(), newest.rev().collect::<Vec<_>>());
 
     // Audit-15: case-sensitive search must preserve trailing spaces and match
     // non-alphabetic / all-space needles (e.g. `"$ "`, `"Password: "`, `"   "`).
@@ -598,6 +608,31 @@ fn scrollback_eviction_compression_word_delimiters_rect_wide_grapheme_and_search
 }
 
 #[test]
+fn a_case_sensitive_search_finds_a_needle_with_blanks_around_it_in_a_longer_run_of_them() {
+    let lines_with = |text: &str, needle: &str| {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 5))).unwrap();
+        vt.feed(text.as_bytes(), &mut Vec::new());
+        let mut found = Vec::new();
+        assert!(!vt.search_lines(0, 5, needle, true, 10, &mut found));
+        found.iter().map(|span| span.start.line).collect::<Vec<_>>()
+    };
+    // Written as spaces, skipped by a tab, and skipped by moving the cursor
+    for before in ["x ", "x  ", "x    ", "   ", "x\t", "x\x1b[3C"] {
+        let text = format!("{before}Foo   end\r\n{before}foo   end\r\n{before}FOO");
+        assert_eq!(lines_with(&text, " Foo"), [0], "{before:?}");
+        assert_eq!(lines_with(&text, " foo"), [1], "{before:?}");
+        assert_eq!(lines_with(&text, " FOO"), [2], "{before:?}");
+        assert_eq!(lines_with(&text, " foo "), [1], "{before:?}");
+        assert_eq!(lines_with(&text, " fOO"), [0u64; 0], "{before:?}");
+    }
+    assert_eq!(lines_with("x  Foo", "  Foo"), [0]);
+    assert_eq!(lines_with("x Foo", "  Foo"), [0u64; 0], "one blank is not two");
+    // Blanks and a line break both
+    assert_eq!(lines_with("x\r\n\r\n   Foo", "\n   Foo").len(), 1);
+    assert_eq!(lines_with("x\r\n\r\n   Foo", "\n   foo").len(), 0);
+}
+
+#[test]
 fn callbacks_injection_safe_status_clear_osc133_escaping_coalescing_and_session_machine() {
     let mut cfg = GhosttyConfig::new(grid(40, 6));
     cfg.cell_px = CellPx { width: 8, height: 16 };
@@ -666,8 +701,8 @@ fn callbacks_injection_safe_status_clear_osc133_escaping_coalescing_and_session_
     assert!(vt.generations().palette > 0);
 
     // OSC 7 file:// percent-decodes; bare path (OSC 9 / OSC 1337) is returned VERBATIM!
-    assert_eq!(decode_osc7_cwd("file://host/a%2fb%2Fc%7ed%7Ee%0Af%zz%2"), "/a/b/c~d~e\nf%zz%2");
-    assert_eq!(decode_osc7_cwd("/bare/100%20literal%2f"), "/bare/100%20literal%2f");
+    assert_eq!(decode_cwd("file://host/a%2fb%2Fc%7ed%7Ee%0Af%zz%2", "host"), "/a/b/c~d~e\nf%zz%2");
+    assert_eq!(decode_cwd("/bare/100%20literal%2f", "host"), "/bare/100%20literal%2f");
 
     // OSC 133 command escaping & truncated OSC 633 sanitization helpers
     assert_eq!(escape_osc633_field("echo 50%; C:\\foo\n\r"), "echo 50%25%3B C:\\foo%0A%0D");
@@ -734,14 +769,188 @@ fn callbacks_injection_safe_status_clear_osc133_escaping_coalescing_and_session_
         k1,
         att1,
         RequestId::from_raw(1),
-        apack_proto::messages::ClientMsg::CommandOutput { command_id: 1 },
+        apack_proto::messages::ClientMsg::CommandOutput { command_id: 1, from: None },
         &mut out_fx,
     );
     assert!(out_fx.iter().any(|e| matches!(
         e,
-        apack_core::session::SessionEffect::Send { msg: BrokerMsg::CommandOutputReply { text: Some(t) }, .. }
+        apack_core::session::SessionEffect::Send { msg: BrokerMsg::CommandOutputReply { text: Some(t), .. }, .. }
         if t.contains("line-one") && t.contains("line-two")
     )));
+}
+
+/// A directory on another machine keeps its host, whichever scheme named it, and one here loses it.
+#[test]
+fn a_reported_directory_is_a_path_only_when_it_is_on_this_machine() {
+    for (raw, want) in [
+        ("file:///a%20b", "/a b"),
+        ("file://localhost/a%20b", "/a b"),
+        ("file://LocalHost/a%20b", "/a b"),
+        ("file://mac.local/a%20b", "/a b"),
+        ("file://MAC.local/a%20b", "/a b"),
+        ("file://mac/a%20b", "file://mac/a%20b"),
+        ("file://web1/a%20b", "file://web1/a%20b"),
+        // Kitty's paths are not percent-encoded, so one that looks it is a name with a `%` in it.
+        ("kitty-shell-cwd:///a b", "/a b"),
+        ("kitty-shell-cwd://mac.local/a%20b", "/a%20b"),
+        ("kitty-shell-cwd://web1/a%20b c", "file://web1/a%2520b c"),
+        // A Windows path in a URL has a slash before its drive.
+        ("file:///C:/Users/me", "C:/Users/me"),
+        ("file:///c:", "c:"),
+        ("file:///c:x", "/c:x"),
+        ("file:///1:/x", "/1:/x"),
+        ("file://web1/C:/Users", "file://web1/C:/Users"),
+        // Neither a URL with no path nor another scheme names a directory here.
+        ("file://web1", "file://web1"),
+        ("https://web1/a", "https://web1/a"),
+        ("", ""),
+    ] {
+        assert_eq!(decode_cwd(raw, "mac.local"), want, "{raw}");
+    }
+    assert_eq!(decode_cwd("file://mac.local/a", ""), "file://mac.local/a", "no host is ours if ours is not known");
+}
+
+/// The host the engine is given is the one its events go by, and an empty OSC 7 is passed on.
+#[test]
+fn an_empty_osc_7_reports_a_cleared_directory() {
+    let mut cfg = GhosttyConfig::new(grid(20, 4));
+    cfg.host_name = String::from("mac.local");
+    let mut vt = GhosttyEngine::new(cfg).unwrap();
+    for (osc, want) in [
+        ("\x1b]7;kitty-shell-cwd://mac.local/a%20b\x07", "/a%20b"),
+        ("\x1b]7;file://web1/srv\x07", "file://web1/srv"),
+        ("\x1b]7;\x07", ""),
+        ("\x1b]9;9;/bare\x07", "/bare"),
+        ("\x1b]7;file://mac.local/a%20b\x07", "/a b"),
+    ] {
+        let mut ev = Vec::new();
+        vt.feed(osc.as_bytes(), &mut ev);
+        assert_eq!(ev, [VtEvent::Cwd(String::from(want))], "{osc:?}");
+    }
+}
+
+/// A write with nothing in it clears the clipboard, and a program that asks is told of one that did nothing.
+#[test]
+fn clipboard_clears_are_delivered_and_dropped_writes_are_refused() {
+    let kitty = |start: &str, data: &str| format!("\x1b]5522;type=write{start}\x1b\\{data}\x1b]5522;type=wdata\x1b\\");
+    let wdata = |mime: &str, text: &str| {
+        let (mime, text) = (base64_encode(mime.as_bytes()), base64_encode(text.as_bytes()));
+        format!("\x1b]5522;type=wdata:mime={mime};{text}\x1b\\")
+    };
+    let plain = wdata("text/plain", "hello");
+    let png = wdata("image/png", "hello");
+    for (write, clipboard, status) in [
+        (String::from("\x1b]52;c;aGVsbG8=\x07"), Some("hello"), None),
+        (String::from("\x1b]52;c;\x07"), Some(""), None),
+        (String::from("\x1b]52;p;aGVsbG8=\x07"), None, None),
+        (String::from("\x1b]52;p;\x07"), None, None),
+        (kitty("", &plain), Some("hello"), Some("DONE")),
+        (kitty("", &format!("{png}{plain}")), Some("hello"), Some("DONE")),
+        (kitty("", &wdata("text/plain", "")), Some(""), Some("DONE")),
+        (kitty("", ""), Some(""), Some("DONE")),
+        (kitty("", &png), None, Some("ENOSYS")),
+        (kitty(":loc=primary", &plain), None, Some("ENOSYS")),
+        (kitty(":loc=primary", ""), None, Some("ENOSYS")),
+    ] {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 4))).unwrap();
+        let mut ev = Vec::new();
+        vt.feed(write.as_bytes(), &mut ev);
+        let mut want = Vec::new();
+        want.extend(
+            clipboard.map(|text| VtEvent::Clipboard { selection: String::from("c"), data: String::from(text) }),
+        );
+        want.extend(
+            status.map(|status| {
+                VtEvent::DeviceResponse(format!("\x1b]5522;type=write:status={status}\x1b\\").into_bytes())
+            }),
+        );
+        assert_eq!(ev, want, "{write:?}");
+    }
+}
+
+/// What the program is sent follows the last mode it set or reset, in whatever order they came, and the view
+/// is told that the program has the mouse exactly while a click is sent.
+#[test]
+fn mouse_events_follow_the_last_mode_set_or_reset() {
+    let cell_px = CellPx { width: 8, height: 16 };
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(200, 6))).unwrap();
+    let (mut tracking, mut format) = (0u16, 0u16);
+    let mut check = |vt: &mut GhosttyEngine, mode: u16, set: bool| {
+        vt.feed(format!("\x1b[?{mode}{}", if set { 'h' } else { 'l' }).as_bytes(), &mut Vec::new());
+        match mode {
+            9 | 1000..=1003 => tracking = if set { mode } else { 0 },
+            _ => format = if set { mode } else { 0 },
+        }
+        let mut held = 0;
+        let mut send = |action, button, x_px| {
+            let mut out = Vec::new();
+            let event = PointerInput { action, button, modifiers: 0, x_px, y_px: 16, cell_px };
+            vt.encode_pointer(&event, &mut held, &mut out);
+            out
+        };
+        let press = send(PointerAction::Press, 0, 1200);
+        let drag = send(PointerAction::Motion, 0, 1208);
+        let release = send(PointerAction::Release, 0, 1208);
+        let hover = send(PointerAction::Motion, PointerInput::BUTTON_NONE, 1200);
+        let written: &[u8] = match (tracking, format) {
+            (0, _) => b"",
+            (_, 1005) => b"\x1b[M \xc2\xb7\"",
+            (_, 1006) => b"\x1b[<0;151;2M",
+            (_, 1015) => b"\x1b[32;151;2M",
+            (_, 1016) => b"\x1b[<0;1200;16M",
+            _ => b"\x1b[M \xb7\"",
+        };
+        let now = format!("?{mode} set={set}: tracking {tracking}, format {format}");
+        assert_eq!(press.escape_ascii().to_string(), written.escape_ascii().to_string(), "{now}");
+        let sent = [!drag.is_empty(), !release.is_empty(), !hover.is_empty()];
+        assert_eq!(sent, [tracking >= 1002, tracking >= 1000, tracking == 1003], "{now}");
+        assert_eq!(vt.meta().modes.mouse, tracking != 0, "{now}");
+    };
+    for (mode, set) in [(1002, true), (1003, true), (1006, true), (1003, false), (1002, true)] {
+        check(&mut vt, mode, set);
+    }
+    let mut seed = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..5_000 {
+        let turn = xorshift(&mut seed) as usize % 16;
+        check(&mut vt, [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016][turn / 2], turn.is_multiple_of(2));
+    }
+}
+
+/// A motion is sent once per cell, with output coming between, but always to a program that asked for pixels.
+#[test]
+fn a_motion_inside_the_last_reported_cell_is_not_sent_again() {
+    use PointerAction::{Motion, Press, Release};
+    let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(40, 6))).unwrap();
+    let mut held = 0;
+    let mut send = |vt: &mut GhosttyEngine, action, x_px, width| {
+        let mut out = Vec::new();
+        let cell_px = CellPx { width, height: 16 };
+        let button = if action == Motion && held == 0 { PointerInput::BUTTON_NONE } else { 0 };
+        let event = PointerInput { action, button, modifiers: 0, x_px, y_px: 16, cell_px };
+        vt.encode_pointer(&event, &mut held, &mut out);
+        vt.feed(b"x", &mut Vec::new());
+        String::from_utf8(out).unwrap()
+    };
+    vt.feed(b"\x1b[?1003;1006h", &mut Vec::new());
+    assert_eq!(send(&mut vt, Motion, 8, 8), "\x1b[<35;2;2M");
+    assert_eq!(send(&mut vt, Motion, 15, 8), "");
+    assert_eq!(send(&mut vt, Motion, 16, 8), "\x1b[<35;3;2M");
+    assert_eq!(send(&mut vt, Motion, 8, 8), "\x1b[<35;2;2M", "back in the cell before");
+    assert_eq!(send(&mut vt, Press, 8, 8), "\x1b[<0;2;2M");
+    assert_eq!(send(&mut vt, Motion, 9, 8), "", "a click is a report in this cell too");
+    assert_eq!(send(&mut vt, Release, 9, 8), "\x1b[<0;2;2m");
+    assert_eq!(send(&mut vt, Motion, 9, 4), "\x1b[<35;3;2M", "the same place is another cell of a smaller font");
+    assert_eq!(send(&mut vt, Motion, 9, 8), "\x1b[<35;2;2M", "and of a larger one");
+
+    vt.feed(b"\x1b[?1016h", &mut Vec::new());
+    assert_eq!(send(&mut vt, Motion, 10, 8), "\x1b[<35;10;16M");
+    assert_eq!(send(&mut vt, Motion, 11, 8), "\x1b[<35;11;16M");
+
+    // While motion is not asked for, none is sent, and where it went is not where the next one was reported.
+    vt.feed(b"\x1b[?1000;1006h", &mut Vec::new());
+    assert_eq!(send(&mut vt, Motion, 11, 8), "");
+    vt.feed(b"\x1b[?1003h", &mut Vec::new());
+    assert_eq!(send(&mut vt, Motion, 11, 8), "\x1b[<35;2;2M");
 }
 
 #[test]
@@ -952,6 +1161,23 @@ fn input_encoders_keys_kitty_protocol_pointer_buttons_motion_wheel_focus_and_lar
     let encoded = vt.encode_paste(&big, false);
     assert_eq!(encoded, PasteEncode::Bytes(format!("\x1b[200~{big}\x1b[201~").into_bytes()));
     assert_eq!(vt.encode_paste("bad\x1b[201~cmd", false), PasteEncode::Unsafe);
+}
+
+/// What a picture takes once decoded is told from its header, whatever pixels follow it.
+#[test]
+fn the_store_tells_how_large_a_picture_is_once_decoded() {
+    let mut store = ImageStore::default();
+    let rgb = store.insert_pixels(3, 2, 3, &[7; 18]).unwrap();
+    assert_eq!(store.decoded_len(rgb), Some(3 * 2 * 4), "RGBA, whatever it is stored as");
+    assert_eq!(ImageStore::default().decoded_len(rgb), None);
+    let mut header_only = Vec::new();
+    let mut encoder = png::Encoder::new(&mut header_only, 5000, 5000);
+    encoder.set_color(png::ColorType::Rgba);
+    drop(encoder.write_header().unwrap());
+    for never_decoded in [header_only, b"no picture".to_vec()] {
+        let stored = store.insert_encoded(ImageEncoding::Png, never_decoded).unwrap();
+        assert_eq!(store.decoded_len(stored), None);
+    }
 }
 
 #[test]
@@ -2241,6 +2467,149 @@ fn kitty_px(rgba: [u8; 4]) -> String {
     base64_encode(&rgba)
 }
 
+/// Feeds `output` and returns whether the engine then said its images changed, and where each starts.
+fn images_after(vt: &mut GhosttyEngine, output: &str) -> (bool, Vec<(u64, i32)>) {
+    let before = vt.generations().images;
+    vt.feed(output.as_bytes(), &mut Vec::new());
+    (vt.generations().images != before, vt.images().iter().map(|image| (image.line, image.col)).collect())
+}
+
+/// An 8-row engine with 8x16 cells.
+fn image_engine() -> GhosttyEngine {
+    let mut cfg = GhosttyConfig::new(grid(20, 8));
+    cfg.cell_px = CellPx { width: 8, height: 16 };
+    GhosttyEngine::new(cfg).unwrap()
+}
+
+/// Sends image 1, which each screen keeps its own of, and places it at the cursor, which stays there.
+const PLACE: &str = "\x1b_Ga=T,f=32,s=1,v=1,i=1,p=1,c=2,r=2,q=2,C=1;CQkJCQ==\x1b\\";
+
+/// A view reads the images again only when told that they changed, so a program that moves them must say so,
+/// and output that scrolls them into the history, on the lines they have, must not.
+#[test]
+fn images_change_when_their_lines_do() {
+    let mut vt = image_engine();
+    assert_eq!(images_after(&mut vt, &format!("\x1b[?1049h\x1b[4;3H{PLACE}")), (true, vec![(3, 2)]));
+    assert_eq!(images_after(&mut vt, "\x1b[8;1Hx"), (false, vec![(3, 2)]));
+    assert_eq!(images_after(&mut vt, "\n"), (true, vec![(2, 2)]), "the alternate screen scrolls");
+    assert_eq!(images_after(&mut vt, "\n\n"), (true, vec![(0, 2)]));
+
+    // Scrolling only the rows above it puts them in the history: it stays in its row, a line further down.
+    const SCROLL_ABOVE: &str = "\x1b[1;2r\x1b[2;1H\n\x1b[r\x1b[8;1H";
+    let mut vt = image_engine();
+    assert_eq!(images_after(&mut vt, &format!("\x1b[4;1H{PLACE}")), (true, vec![(3, 0)]));
+    assert_eq!(images_after(&mut vt, SCROLL_ABOVE), (true, vec![(4, 0)]));
+    // The whole screen scrolling leaves every line its number, on the screen and in the history.
+    assert_eq!(images_after(&mut vt, "\n"), (false, vec![(4, 0)]));
+    assert_eq!(images_after(&mut vt, "\n\n"), (false, vec![(4, 0)]));
+    assert_eq!(vt.meta().first_active_line, 4);
+    let reads = vt.image_cell_reads();
+    assert_eq!(images_after(&mut vt, "\n"), (false, vec![(4, 0)]));
+    assert_eq!(vt.image_cell_reads(), reads + 1, "the first row is on the screen");
+    for _ in 0..20 {
+        assert_eq!(images_after(&mut vt, "x\r\n"), (false, vec![(4, 0)]));
+    }
+    assert_eq!(vt.image_cell_reads(), reads + 1, "images in the history cost nothing");
+
+    // A taller grid takes lines back from the history, and with them an image that output can move again.
+    assert!(vt.resize(grid(20, 60), CellPx { width: 8, height: 16 }, &mut Vec::new()));
+    assert_eq!((vt.meta().first_active_line, vt.images()[0].line), (0, 4));
+    assert_eq!(images_after(&mut vt, SCROLL_ABOVE), (true, vec![(5, 0)]));
+}
+
+/// Whatever output moves an image, on either screen and with any scroll region, the engine says so.
+#[test]
+fn no_output_moves_an_image_unsaid() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15;
+    let mut moved = 0;
+    for _ in 0..300 {
+        let mut vt = image_engine();
+        let mut fed = Vec::new();
+        for _ in 0..40 {
+            let mut pick = |n: u64| xorshift(&mut seed) % n;
+            let (row, rows, col) = (pick(8) + 1, pick(8) + 1, pick(20) + 1);
+            let output = match pick(18) {
+                0 | 1 => String::from("\n\n"),
+                2 => String::from("\x1bM"),
+                3 => format!("\x1b[{rows}S"),
+                4 => format!("\x1b[{rows}T"),
+                5 => format!("\x1b[{};{}r", row.min(rows), row.max(rows)),
+                6 => String::from("\x1b[r"),
+                7 => format!("\x1b[{rows}L"),
+                8 => format!("\x1b[{rows}M"),
+                9 | 10 => format!("\x1b[{row};{col}H"),
+                11 => String::from("\x1b[?1049h"),
+                12 => String::from("\x1b[?1049l"),
+                13 | 14 => String::from(PLACE),
+                15 => format!("\x1b_Ga=p,i=1,p=2,P=1,Q=1,H={},V={},c=2,r=2,q=2\x1b\\", col as i64 - 10, row as i64 - 4),
+                16 => String::from("\x1b[2J"),
+                _ => "wrapped ".repeat(rows as usize),
+            };
+            let (epoch, before) = (vt.meta().epoch, images_after(&mut vt, "").1);
+            let (said, after) = images_after(&mut vt, &output);
+            fed.push(output);
+            if vt.meta().epoch == epoch && before != after {
+                moved += 1;
+                assert!(said, "{before:?} became {after:?} after {fed:?}");
+            }
+        }
+    }
+    assert!(moved > 500, "only {moved} moves");
+}
+
+/// A placement relative to another stands where its parent and its offsets put it, wherever that is, and goes
+/// where the parent goes.
+#[test]
+fn a_relative_placement_stands_by_its_parent() {
+    let relative = |p: u32, parent: u32, h: i32, v: i32| {
+        format!("\x1b_Ga=p,i=1,p={p},P=1,Q={parent},H={h},V={v},c=2,r=2,q=2\x1b\\")
+    };
+    for (h, v) in [(1, 1), (0, 0), (-2, -3), (-5, 0), (-3, -1), (30, 0), (0, 10)] {
+        let mut vt = image_engine();
+        let (_, mut cells) = images_after(&mut vt, &format!("\x1b[4;3H{PLACE}{}\x1b[8;1H", relative(2, 1, h, v)));
+        cells.sort_unstable();
+        let mut want = vec![(3, 2), (3u64.checked_add_signed(v.into()).unwrap(), 2 + h)];
+        want.sort_unstable();
+        assert_eq!(cells, want, "H={h},V={v}");
+        // Scrolled into the history and out of view, both keep their lines.
+        let (said, mut cells) = images_after(&mut vt, &"\n".repeat(40));
+        cells.sort_unstable();
+        assert_eq!((said, cells), (false, want), "H={h},V={v} in the history");
+    }
+
+    // One relative to that one, and all of them following the first.
+    let mut vt = image_engine();
+    let family = format!("\x1b[?1049h\x1b[4;3H{PLACE}{}{}\x1b[8;1H", relative(2, 1, 1, 1), relative(3, 2, 2, 1));
+    let sorted = |(said, mut cells): (bool, Vec<(u64, i32)>)| {
+        cells.sort_unstable();
+        (said, cells)
+    };
+    assert_eq!(sorted(images_after(&mut vt, &family)), (true, vec![(3, 2), (4, 3), (5, 5)]));
+    assert_eq!(sorted(images_after(&mut vt, "\n")), (true, vec![(2, 2), (3, 3), (4, 5)]));
+
+    // There is no line above the first of the alternate screen for one to start on.
+    let mut vt = image_engine();
+    let above = format!("\x1b[?1049h\x1b[1;1H{PLACE}{}", relative(2, 1, 0, -1));
+    assert_eq!(images_after(&mut vt, &above), (true, vec![(0, 0)]));
+}
+
+/// The library gives no place for a placement relative to a virtual one, so it is not listed at all, wherever
+/// the placeholders are, instead of at the first cell.
+#[test]
+fn a_placement_relative_to_a_virtual_one_is_never_listed() {
+    let mut vt = image_engine();
+    let virtual_parent = "\x1b_Ga=T,U=1,f=32,s=1,v=1,i=1,p=1,c=2,r=2,q=2;CQkJCQ==\x1b\\";
+    let child = "\x1b_Ga=p,i=1,p=2,P=1,Q=1,H=1,V=1,c=2,r=2,q=2\x1b\\";
+    let grandchild = "\x1b_Ga=p,i=1,p=3,P=1,Q=2,H=1,V=1,c=2,r=2,q=2\x1b\\";
+    let placeholders = "\x1b[4;3H\x1b[38;5;1m\u{10eeee}\u{0305}\u{0305}\u{10eeee}\u{0305}\u{030d}\x1b[m";
+    vt.feed(format!("{virtual_parent}{child}{grandchild}{placeholders}").as_bytes(), &mut Vec::new());
+    assert_eq!(vt.active_image_blobs().len(), 1);
+    assert_eq!(vt.images(), []);
+    for _ in 0..12 {
+        assert_eq!(images_after(&mut vt, "\x1b[8;1H\n"), (false, vec![]));
+    }
+}
+
 /// Audit B2 (`b_placements_quadratic`): however a program sends them, the active screen keeps at
 /// most `MAX_IMAGE_PLACEMENTS` Kitty placements, so the library's own per-placement work stays
 /// bounded; the placements cut are the flooding image's, not another image's.
@@ -2407,9 +2776,9 @@ fn audit_m7_hyperlink_uris_are_hashed_and_decoded_once_per_run() {
     assert_eq!(idx, vec![1, 2, 1, 2, 1, 2, 1, 2]);
 }
 
-/// Audit M5: `libghostty-vt` reports overlapping matches (`aa` three times in `aaaa`), which is
-/// what `search_matches_overlap` tells the session: a line's matches do not depend on where its
-/// logical line starts, so evicting the head of a wrapped line leaves the tail's matches as they were.
+/// Audit M5: `libghostty-vt` reports overlapping matches (`aa` three times in `aaaa`), as `VtEngine::search_lines`
+/// promises: a line's matches do not depend on where its logical line starts, so evicting the head of a wrapped
+/// line leaves the tail's matches as they were.
 #[test]
 fn audit_m5_libghostty_search_reports_overlapping_matches() {
     let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(20, 5))).unwrap();
@@ -2419,7 +2788,6 @@ fn audit_m5_libghostty_search_reports_overlapping_matches() {
     let _ = vt.search_lines(m.oldest_line(), m.total_lines(), "aa", true, 100, &mut out);
     let at: Vec<(u64, u16)> = out.iter().map(|s| (s.start.line, s.start.col)).collect();
     assert_eq!(at, vec![(0, 0), (0, 1), (0, 2), (1, 1), (1, 2)]);
-    assert!(vt.search_matches_overlap());
 }
 
 /// One Kitty continuation chunk (`m=1`) of 4,096 base64 bytes.
@@ -2846,12 +3214,20 @@ fn audit_m28_engine_writes_are_the_same_however_output_is_cut() {
     assert!(expected.2.iter().all(|p| p.source_rect[2] != 40), "the ended transfer stores nothing");
     assert!(expected.0.contains("DONE"));
 
+    // The queries that bring the transfer up to its limit are 95 MB: past the first of them, and up to the last,
+    // the cuts are far apart.
+    let dense = |at: usize| at < 1_000_000 || at + 200_000 > stream.len();
+
     // Feeds of random sizes, small ones where the placement cap is passed.
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
     let mut cut = fresh();
     let mut at = 0;
     while at < stream.len() {
-        let most = if at < 200_000 { 97 } else { 9_000 };
+        let most = match at {
+            0..200_000 => 97,
+            _ if dense(at) => 9_000,
+            _ => 90_000,
+        };
         let n = (1 + xorshift(&mut seed) as usize % most).min(stream.len() - at);
         cut.feed(&stream[at..at + n], &mut Vec::new());
         at += n;
@@ -2861,7 +3237,11 @@ fn audit_m28_engine_writes_are_the_same_however_output_is_cut() {
     // One feed, in slices of random sizes (as the shard's VT budget cuts them).
     let mut paced = fresh();
     let mut seed = 7u64;
-    let (n, _) = paced.feed_paced(&stream, false, &mut Vec::new(), &mut |_| 1 + xorshift(&mut seed) as usize % 700);
+    let mut at = 0;
+    let (n, _) = paced.feed_paced(&stream, false, &mut Vec::new(), &mut |taken| {
+        at += taken;
+        1 + xorshift(&mut seed) as usize % if dense(at) { 700 } else { 90_000 }
+    });
     assert_eq!(n, stream.len());
     assert_eq!(engine_state(&paced), expected, "fed in random slices");
 }
@@ -3888,6 +4268,7 @@ fn audit9_r2_vt_h1_bypasses_and_b4_wrapped_tail_blank() {
             allow_images: true,
             terminfo_name: String::from("xterm-256color"),
             image_store: Some(store),
+            host_name: String::new(),
         })
         .unwrap()
     };
@@ -4792,6 +5173,18 @@ fn audit_16_text_of_batched_chunk_invariance_and_ris_resets_title() {
 // Rebuild what a view sees from the initial reply and every patch before the stream ends.
 #[track_caller]
 fn check_search_watch(initial: &[u8], query: &str, edit: &[u8], exit: bool, before: usize, after: usize) {
+    check_cased_search_watch(true, initial, query, edit, exit, before, after);
+}
+
+fn check_cased_search_watch(
+    case_sensitive: bool,
+    initial: &[u8],
+    query: &str,
+    edit: &[u8],
+    exit: bool,
+    before: usize,
+    after: usize,
+) {
     use apack_core::lease::ConnId;
     use apack_core::session::{SessionEffect, StreamAttachmentId};
     use apack_core::time::WallMs;
@@ -4816,7 +5209,7 @@ fn check_search_watch(initial: &[u8], query: &str, edit: &[u8], exit: bool, befo
         key,
         att,
         RequestId::from_raw(1),
-        ClientMsg::SetSearch { query: query.into(), case_sensitive: true },
+        ClientMsg::SetSearch { query: query.into(), case_sensitive },
         &mut effects,
     );
     let Some(SessionEffect::Send { msg: BrokerMsg::SearchMatches { matches: mut shown, .. }, .. }) = effects.pop()
@@ -4852,7 +5245,8 @@ fn check_search_watch(initial: &[u8], query: &str, edit: &[u8], exit: bool, befo
     assert_eq!(ended, exit);
     let mut fresh = Vec::new();
     let meta = session.vt().meta();
-    assert!(!session.vt().search_lines(meta.oldest_line(), meta.total_lines(), query, true, 100, &mut fresh));
+    let (oldest, total) = (meta.oldest_line(), meta.total_lines());
+    assert!(!session.vt().search_lines(oldest, total, query, case_sensitive, 100, &mut fresh));
     assert_eq!(fresh.len(), after);
     shown.sort_by_key(|m| (m.start.line, m.start.col));
     assert_eq!(shown, fresh, "watch for {query:?} after {edit:?}");
@@ -4871,6 +5265,14 @@ fn search_watch_tracks_edits_on_either_side_of_a_hard_break() {
     check_search_watch(b"X\r\nB\x1b[H", "A\nB", b"A", false, 0, 1);
     check_search_watch(b"A\r\nB\r\nA\r\nB", "A\nB", b"\x1b[HX", false, 2, 1);
     check_search_watch(b"A\r\n\r\n", "A\n\nB", b"B", true, 0, 1);
+}
+
+/// Ghostty's own selection of a logical line leaves out the blank rows it begins with, and a match can begin
+/// there.
+#[test]
+fn search_watch_finds_a_match_on_the_blank_rows_a_wrapped_line_begins_with() {
+    check_cased_search_watch(false, &[b' '; 17], "  abc", b"abc", false, 0, 1);
+    check_cased_search_watch(false, &[b' '; 33], " abc", b"\x1b[3;1Habc", false, 0, 1);
 }
 
 #[test]
@@ -5294,4 +5696,90 @@ fn text_wait_only_matches_wrapped_spaces_with_following_content() {
             check_text_wait(&format!("X\r\nA{spaces}"), "B", needle, true);
         }
     }
+}
+
+/// Erasing the wide character that did not fit on a row leaves the row wrapping and empty.
+#[test]
+fn a_span_that_ends_on_an_empty_wrapped_row_keeps_the_blanks_before_it() {
+    let rows = |to| CellSpan { start: CellPos { line: 0, col: 0 }, end: CellPos { line: to, col: 7 } };
+    for (before, blanks, empty) in [("         \x1b[1K", "\n        ", 2), ("", "", 1)] {
+        let mut vt = GhosttyEngine::new(GhosttyConfig::new(grid(8, 5))).unwrap();
+        vt.feed(format!("hi\r\n{before}\x1b[7C日\x1b[1K\x1b[C日").as_bytes(), &mut Vec::new());
+        assert!((1..=empty).all(|row| vt.row_wraps(row)) && !vt.row_wraps(empty + 1));
+        for batch in [1, 2, 64] {
+            assert_eq!(vt.text_of_batched(rows(empty), 64, batch), format!("hi{blanks}"));
+            let line = if blanks.is_empty() { "\n" } else { blanks };
+            assert_eq!(vt.text_of_batched(rows(empty + 1), 64, batch), format!("hi{line}   日"));
+        }
+    }
+}
+
+/// The pages of a text put together are the text, over wraps, wide characters, marks and blank rows, and no page
+/// splits a character.
+#[test]
+fn the_pages_of_a_text_are_the_whole_text() {
+    const PIECES: &[&str] = &[
+        "a",
+        "b c",
+        "日",
+        "日本語",
+        "e\u{301}\u{302}",
+        "é",
+        "👨\u{200d}👩",
+        " ",
+        "      ",
+        "         ",
+        "x        ",
+        "\t",
+        "\r\n",
+        "\r\n\r\n",
+        "\x1b[2;3H",
+        "\x1b[4;7H",
+        "\x1b[K",
+        "\x1b[1K",
+        "\x1b[P",
+        "\x1b[2@",
+    ];
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut below = |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 8) % n
+    };
+    let mut paged = 0;
+    for round in 0..300 {
+        let mut vt =
+            GhosttyEngine::new(GhosttyConfig { scrollback_lines: 30, ..GhosttyConfig::new(grid(7, 4)) }).unwrap();
+        for _ in 0..120 {
+            vt.feed(PIECES[below(PIECES.len() as u64) as usize].as_bytes(), &mut Vec::new());
+        }
+        let meta = vt.meta();
+        let first = CellPos { line: meta.oldest_line(), col: 0 };
+        let last = CellPos { line: meta.total_lines() - 1, col: 6 };
+        let start = CellPos { line: first.line + below(last.line - first.line), col: below(7) as u16 };
+        let end = CellPos { line: start.line + 1 + below(last.line - start.line), col: below(7) as u16 };
+        for whole in [CellSpan { start: first, end: last }, CellSpan { start, end }] {
+            let (text, block) = (vt.text_of(whole, usize::MAX), vt.text_of_rect(whole, usize::MAX));
+            // No row of seven cells comes to more than 60 bytes
+            for max in 60..130 {
+                for (is_block, text) in [(false, &text), (true, &block)] {
+                    let mut span = whole;
+                    let mut pages = String::new();
+                    loop {
+                        let (page, next) =
+                            if is_block { vt.text_page_of_rect(span, max) } else { vt.text_page(span, max) };
+                        assert!(page.len() <= max);
+                        pages.push_str(&page);
+                        let Some(next) = next else { break };
+                        assert!(span.start.line < next.line && next.line <= span.end.line);
+                        span.start = next;
+                        paged += 1;
+                    }
+                    assert_eq!(&pages, text, "round {round}, {whole:?}, block {is_block}, pages of {max}");
+                }
+            }
+        }
+    }
+    assert!(paged > 1_000, "{paged} pages that were not the last");
 }

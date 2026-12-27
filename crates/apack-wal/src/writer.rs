@@ -1,7 +1,7 @@
 //! Append-only segmented [`WalWriter`] and bounded background [`WalWorker`].
 //!
 //! Responsibilities:
-//! - Monotonic timestamps (`at_ms = at_ms.max(last_at_ms)`).
+//! - Monotonic timestamps, which go on at the wall clock's pace after it is set back.
 //! - Direct whole-record `File::write_all` (no `BufWriter` partial-record flushes across 8 KiB edges).
 //! - Automatic segment rollover hint at `segment_target_bytes` when the VT parser is at ground, held off
 //!   until a segment's records take as much room as a large keyframe does.
@@ -14,14 +14,16 @@
 //! - Fast crash recovery on resume: sealed closed segments read only record 0 + footer; only an
 //!   unsealed active tail segment is scanned and truncated via `File::set_len(valid_records_end)`.
 //! - Non-blocking async [`WalWorker`] emitting chronologically ordered [`GapReason::BacklogOverflow`]
-//!   records and exposing `rollover_needed()` for shard keyframe capture.
+//!   records and exposing `rollover_needed()` for shard keyframe capture. A disk that fails stops the
+//!   recording only until it can be written again: the worker asks for a keyframe to start a new
+//!   segment with, less and less often, and records what is missing as [`GapReason::DiskError`].
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -30,12 +32,13 @@ use sha2::{Digest, Sha256};
 
 use crate::blobs::{BlobFiles, WalBlob, blob_filename, hash_blob, scan_blob_files, write_blob_hashed};
 use crate::directory::{
-    DirLock, RecordingRegistry, WriterClaim, WriterState, discover_segments, ensure_recording_dir,
-    inspect_recording_dir, lock_recording_dir, prepare_claimed_recording_dir, segment_filename, write_meta_atomic,
+    CreatedDir, DirLock, RecordingRegistry, WRITER_SETTLE_TIMEOUT, WriterClaim, WriterState, claim_recording_dir,
+    discover_segments, inspect_recording_dir, lock_recording_dir, prepare_claimed_recording_dir, segment_filename,
+    unless_missing, write_meta_atomic,
 };
 use crate::format::{
-    GapReason, KeyframeV2, MAX_RECORD_PAYLOAD, MAX_WAL_TIMESTAMP_MS, RecordingMeta, SegmentFooter, WalRecord,
-    encode_framed_record, hash_segment_records, scan_segment,
+    GapReason, KeyframeV2, MAX_RECORD_PAYLOAD, MAX_SEGMENT_RECORDS, MAX_WAL_TIMESTAMP_MS, RecordingMeta, SegmentFooter,
+    WalRecord, encode_framed_record, hash_segment_records, scan_segment,
 };
 use crate::reader::read_sealed_header_and_footer;
 use crate::reaper::{WalReaper, global_reaper};
@@ -50,6 +53,21 @@ use crate::{
 
 /// Maximum queued control commands (resize/marks/segment/seal/barrier) permitted in [`WalWorker`].
 pub const MAX_CONTROL_QUEUE_LEN: usize = 1_024;
+
+/// What a queued command takes beside its bytes, twice over: the queue's own buffer may be up to
+/// twice as large as what it holds. Charged to the backlog so that output a byte at a time is
+/// bounded like any other.
+pub(crate) const QUEUED_COMMAND_BYTES: usize = 2 * std::mem::size_of::<(usize, WorkerCmd)>();
+
+/// How long after a disk failure the worker first asks for a keyframe to start again with. Doubled
+/// by every start that fails too, up to [`MAX_RETRY_DELAY`].
+pub(crate) const MIN_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// The longest the worker waits between two attempts to start again.
+pub(crate) const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// Records a segment keeps free for gaps and controls once output may not take more of them.
+const RESERVED_RECORDS: u32 = 8;
 
 /// What [`WalWriter::write_blob`] refuses a blob with when it would take the blobs a recording
 /// cannot evict past [`WalConfig::live_blob_cap`].
@@ -133,6 +151,8 @@ pub struct EvictionReport {
     pub swept_blobs: usize,
     /// Number of candidate segments spared because an open reader pinned them.
     pub skipped_pinned: usize,
+    /// Number of candidate segments that could not be deleted, to be tried again by the next eviction.
+    pub skipped_failed: usize,
 }
 
 #[derive(Debug)]
@@ -155,6 +175,43 @@ struct ActiveSegment {
     record_count: u32,
     hasher: Sha256,
     referenced_blobs: BTreeSet<BlobHash>,
+    /// The file may hold part of a record past `size_bytes`: a write failed.
+    torn: bool,
+}
+
+impl ActiveSegment {
+    /// Appends `bytes` after the whole records in the file, cutting off what a write that failed
+    /// left of another.
+    fn write(&mut self, bytes: &[u8]) -> Result<(), WalError> {
+        self.cut_torn()?;
+        self.torn = true;
+        self.file.write_all(bytes)?;
+        self.torn = false;
+        Ok(())
+    }
+
+    fn cut_torn(&mut self) -> std::io::Result<()> {
+        if self.torn {
+            self.file.set_len(self.size_bytes)?;
+            self.file.seek(SeekFrom::Start(self.size_bytes))?;
+            self.torn = false;
+        }
+        Ok(())
+    }
+}
+
+/// What a test can make fail ([`WalWriter::faults`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiskOp {
+    /// Leaves half of the record in the file.
+    #[cfg(test)]
+    Append,
+    /// Likewise, but only of the record that comes after this many in its segment.
+    #[cfg(test)]
+    AppendAfter(u32),
+    SyncKeyframe,
+    Evict,
+    StartThread,
 }
 
 /// Measured at two positions in the same FIFO stream. The writer decides whether to
@@ -172,6 +229,15 @@ impl NonGroundRun {
 
     fn shedding(&self) -> bool {
         self.bytes > self.limit
+    }
+
+    /// Takes the next chunk, returning whether it is left out: it crosses the limit, comes after it,
+    /// or is the one that ends such a run. That one starts with the rest of a sequence whose
+    /// beginning is missing, which would be printed as text.
+    fn sheds(&mut self, len: usize, at_ground: bool) -> bool {
+        let was_shedding = self.shedding();
+        self.advance(len, at_ground);
+        was_shedding || self.shedding()
     }
 }
 
@@ -196,10 +262,19 @@ pub struct WalWriter {
     blob_bytes: u64,
     next_segment_id: u64,
     last_at_ms: u64,
+    /// How far the recording's timeline is ahead of the wall clock, which has gone back
+    /// ([`Self::monotonic_ms`]).
+    clock_ahead_ms: u64,
     non_ground_run: NonGroundRun,
     non_ground_dropped: u64,
     overflow_dropped: u64,
+    disk_dropped: u64,
     encode_buf: Vec<u8>,
+    #[cfg(test)]
+    pub(crate) faults: Arc<Mutex<Vec<DiskOp>>>,
+    /// Declared after `active`, whose file it must find closed, and before the lock and the claim,
+    /// under which it deletes.
+    _created_dir: Option<CreatedDir>,
     /// The OS lock no other process may write the directory under; declared before `claim` so it is
     /// released before `WriterClaim::drop` wakes a writer in this process waiting to take it.
     _dir_lock: DirLock,
@@ -250,13 +325,27 @@ impl WalWriter {
         registry: RecordingRegistry,
         max_file_bytes: u64,
     ) -> Result<Self, WalError> {
+        let settle = WRITER_SETTLE_TIMEOUT;
+        Self::open_or_create_within(dir, session_uuid, created_ms, config, registry, max_file_bytes, settle)
+    }
+
+    /// Waits up to `settle` for readers to let go of a segment that has to be recovered.
+    pub(crate) fn open_or_create_within(
+        dir: impl AsRef<Path>,
+        session_uuid: [u8; 16],
+        created_ms: u64,
+        config: WalConfig,
+        registry: RecordingRegistry,
+        max_file_bytes: u64,
+        settle: Duration,
+    ) -> Result<Self, WalError> {
         let dir = normalize_dir_path(dir.as_ref())?;
-        ensure_recording_dir(&dir)?;
-        let claim = registry.claim_writer(&dir)?;
+        let (created, claim) = claim_recording_dir(&dir, || registry.claim_writer(&dir))?;
         // A foreign directory is refused before the lock file is written into it; then no other
         // process may hold the directory before anything in it is recovered or written.
         inspect_recording_dir(&dir)?;
         let dir_lock = lock_recording_dir(&dir)?;
+        let created_dir = created.then(|| CreatedDir(dir.clone()));
         let existing_meta = prepare_claimed_recording_dir(&dir, &claim)?;
         let meta = match existing_meta {
             Some(m) => m,
@@ -268,6 +357,8 @@ impl WalWriter {
         };
 
         let discovered = discover_segments(&dir)?;
+        let (blob_files, blob_bytes) = scan_blob_files(&dir)?;
+        let deadline = Instant::now() + settle;
         let mut closed = VecDeque::new();
         let mut active = None;
         let mut next_segment_id = 1u64;
@@ -292,7 +383,7 @@ impl WalWriter {
                     id: seg_id,
                     path,
                     size_bytes: file_len,
-                    referenced_blobs: kf.referenced_blobs(),
+                    referenced_blobs: kf.referenced_blobs().into_iter().collect(),
                 });
                 continue;
             }
@@ -300,6 +391,10 @@ impl WalWriter {
             // Tail segment or unsealed/corrupt earlier segment: bounded read + full SHA-256 scan.
             let bytes = read_regular_file_bounded(&path, max_file_bytes, "WAL segment file")?;
             let scan = scan_segment(&bytes);
+            if scan.unsupported {
+                // What another build wrote is left as it is: neither deleted nor cut short.
+                return Err(WalError::UnsupportedLayout);
+            }
             let Some((first, kf)) = scan.records.first().and_then(|rec| match &rec.record {
                 WalRecord::Keyframe(kf) => Some((rec, kf)),
                 _ => None,
@@ -308,10 +403,8 @@ impl WalWriter {
                     // Never silently delete a corrupt non-tail segment and create a timeline hole.
                     return Err(WalError::CorruptSegment("corrupt non-tail segment lacks valid keyframe"));
                 }
-                // Tail segment record 0 was torn/empty mid-creation: unlink only if no reader holds a pin.
-                if !registry.try_unlink_if_unpinned(&canonical, seg_id, || remove_file_if_present(&path))? {
-                    return Err(WalError::AlreadyClaimed);
-                }
+                // Tail segment record 0 was torn/empty mid-creation: unlink once no reader holds a pin.
+                registry.mutate_once_unpinned(&canonical, seg_id, deadline, || remove_file_if_present(&path))?;
                 continue;
             };
 
@@ -321,7 +414,7 @@ impl WalWriter {
                     id: seg_id,
                     path,
                     size_bytes: bytes.len() as u64,
-                    referenced_blobs: kf.referenced_blobs(),
+                    referenced_blobs: kf.referenced_blobs().into_iter().collect(),
                 });
                 continue;
             }
@@ -339,9 +432,12 @@ impl WalWriter {
                 return Err(WalError::LimitExceeded("WAL segment file"));
             }
 
-            // Atomically check pin state and truncate/seal under the registry mutex so no
+            // Truncate/seal only once no reader holds the segment, with it reserved, so no
             // concurrent `WalReader::open` (`discover_and_pin`) can observe a half-mutated segment.
-            let mutated = registry.try_mutate_if_unpinned(&canonical, seg_id, || {
+            // One still pinned past the deadline is an error: promoting an unsealed/torn segment into
+            // `closed` would allow a later rollover to turn an unsealed/spoofed segment into a
+            // non-tail segment trusted by the O(1) footer fast path.
+            let mutated = registry.mutate_once_unpinned(&canonical, seg_id, deadline, || {
                 let (mut file, _) = open_regular_append(&path, "segment is not a regular file")?;
                 if scan.had_torn_tail {
                     file.set_len(scan.valid_records_end as u64)?;
@@ -372,19 +468,15 @@ impl WalWriter {
             })?;
 
             match mutated {
-                // Never promote a reader-pinned unsealed/torn segment into `closed`: doing so
-                // would allow a later rollover to turn an unsealed/spoofed segment into a non-tail
-                // segment trusted by the O(1) footer fast path.
-                None => return Err(WalError::AlreadyClaimed),
-                Some((None, Some(sealed_len))) => {
+                (None, Some(sealed_len)) => {
                     closed.push_back(ClosedSegment {
                         id: seg_id,
                         path,
                         size_bytes: sealed_len,
-                        referenced_blobs: kf.referenced_blobs(),
+                        referenced_blobs: kf.referenced_blobs().into_iter().collect(),
                     });
                 }
-                Some((Some(file), None)) => {
+                (Some(file), None) => {
                     let mut hasher = Sha256::new();
                     hasher.update(&bytes[..scan.valid_records_end]);
                     active = Some(ActiveSegment {
@@ -397,18 +489,18 @@ impl WalWriter {
                         last_ms: seg_last_ms,
                         record_count,
                         hasher,
-                        referenced_blobs: kf.referenced_blobs(),
+                        referenced_blobs: cap_keyframe_blobs_with(
+                            &blob_files,
+                            config.live_blob_cap(),
+                            kf.referenced_blobs(),
+                        ),
+                        torn: false,
                     });
                 }
-                Some(_) => unreachable!("try_mutate_if_unpinned returns either sealed len or active file"),
+                _ => unreachable!("either the sealed length or the active file"),
             }
         }
 
-        let (blob_files, blob_bytes) = scan_blob_files(&dir)?;
-        if let Some(act) = active.as_mut() {
-            act.referenced_blobs =
-                cap_keyframe_blobs_with(&blob_files, config.live_blob_cap(), std::mem::take(&mut act.referenced_blobs));
-        }
         let mut keyframe_refs = HashMap::new();
         for refs in closed.iter().map(|s| &s.referenced_blobs).chain(active.as_ref().map(|a| &a.referenced_blobs)) {
             for &hash in refs {
@@ -432,13 +524,18 @@ impl WalWriter {
             blob_bytes,
             next_segment_id,
             last_at_ms,
+            clock_ahead_ms: 0,
             non_ground_run: NonGroundRun { bytes: 0, limit: config.max_non_ground_bytes },
             non_ground_dropped: 0,
             overflow_dropped: 0,
+            disk_dropped: 0,
             encode_buf: Vec::new(),
+            #[cfg(test)]
+            faults: Arc::default(),
+            _created_dir: created_dir,
             _dir_lock: dir_lock,
         };
-        writer.evict_to_budget()?;
+        writer.evict_to_budget();
         Ok(writer)
     }
 
@@ -485,6 +582,13 @@ impl WalWriter {
     /// recording cannot evict past [`WalConfig::live_blob_cap`]: one image larger than half the
     /// budget, or images on screen together, can never evict all history.
     pub fn write_blob(&mut self, encoding: ImageEncoding, bytes: &[u8]) -> Result<BlobHash, WalError> {
+        let hash = self.store_blob(encoding, bytes)?;
+        self.evict_to_budget();
+        Ok(hash)
+    }
+
+    /// [`Self::write_blob`] without the eviction.
+    fn store_blob(&mut self, encoding: ImageEncoding, bytes: &[u8]) -> Result<BlobHash, WalError> {
         let hash = hash_blob(bytes);
         let len = bytes.len() as u64;
         let existing_len = self
@@ -518,7 +622,6 @@ impl WalWriter {
             }
         }
         self.pending_blobs.insert(hash);
-        self.evict_to_budget()?;
         Ok(hash)
     }
 
@@ -556,7 +659,7 @@ impl WalWriter {
 
     /// Caps the blob hashes pinned by a new active keyframe so their accounted on-disk size never
     /// exceeds [`WalConfig::live_blob_cap`].
-    fn cap_keyframe_blobs(&self, raw_refs: BTreeSet<BlobHash>) -> BTreeSet<BlobHash> {
+    fn cap_keyframe_blobs(&self, raw_refs: Vec<BlobHash>) -> BTreeSet<BlobHash> {
         cap_keyframe_blobs_with(&self.blob_files, self.config.live_blob_cap(), raw_refs)
     }
 
@@ -654,50 +757,31 @@ impl WalWriter {
         max_file_bytes: u64,
     ) -> Result<(EvictionReport, Vec<BlobHash>), WalError> {
         // Validate & encode keyframe BEFORE sealing the active segment or creating any file on disk.
-        let effective_at_ms = at_ms.min(MAX_WAL_TIMESTAMP_MS).max(self.last_at_ms);
+        let sealed_ms = self.last_at_ms;
+        let at_ms = self.monotonic_ms(at_ms);
         let mut encoded_kf = Vec::new();
-        encode_framed_record(effective_at_ms, &WalRecord::Keyframe(Box::new(keyframe.clone())), &mut encoded_kf)?;
+        encode_framed_record(at_ms, &WalRecord::Keyframe(Box::new(keyframe.clone())), &mut encoded_kf)?;
 
         let seg_id = self.next_segment_id;
         let next_id = seg_id.checked_add(1).ok_or(WalError::LimitExceeded("segment id overflow"))?;
 
-        self.seal_active_capped(max_file_bytes)?;
-        // Previous active segment is now closed (evictable). Pin only the already-on-disk blobs
-        // required by the incoming `keyframe` in `pending_blobs` so `write_blob` -> `evict_to_budget()`
-        // cannot sweep or overshoot `live_blob_cap` on already-persisted incoming blobs while old-only
-        // blobs become evictable (`L4`). Restore `pending_blobs` on any I/O error so failed starts
-        // never leak stale pins.
-        let next_pending = self.cap_keyframe_blobs(keyframe.referenced_blobs()).into_iter().collect();
+        self.seal_active_at(sealed_ms, max_file_bytes)?;
+        // Previous active segment is now closed (evictable). Of the blobs already on the disk, only those
+        // the incoming `keyframe` requires stay pinned in `pending_blobs`, so that old-only ones no longer
+        // count towards `live_blob_cap` (`L4`).
+        let next_pending = self.cap_keyframe_blobs(keyframe.referenced_blobs());
         let prev_pending = std::mem::replace(&mut self.pending_blobs, next_pending);
-        let mut refused = Vec::new();
-        for blob in blobs {
-            match self.write_blob(blob.encoding(), blob.bytes()) {
-                Ok(_) => {}
-                Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL)) => {
-                    refused.push(crate::blobs::hash_blob(blob.bytes()));
-                }
-                Err(err) => {
-                    self.pending_blobs = prev_pending;
-                    return Err(err);
-                }
-            }
-        }
-
-        let at_ms = self.monotonic_ms(effective_at_ms);
         let path = self.dir.join(segment_filename(seg_id));
-        let mut file = match create_private_append_file(&path) {
-            Ok(f) => f,
+        let (file, refused) = match self.write_start(&path, blobs, &encoded_kf) {
+            Ok(written) => written,
             Err(err) => {
+                // Nothing stays of a start that failed, however often it is tried again.
+                let _ = fs::remove_file(&path);
                 self.pending_blobs = prev_pending;
-                return Err(WalError::Io(err));
+                self.sweep_blobs();
+                return Err(err);
             }
         };
-        if let Err(err) = file.write_all(&encoded_kf) {
-            drop(file);
-            let _ = fs::remove_file(&path);
-            self.pending_blobs = prev_pending;
-            return Err(WalError::Io(err));
-        }
         let _ = sync_dir(&self.dir);
         let size_bytes = encoded_kf.len() as u64;
 
@@ -719,6 +803,7 @@ impl WalWriter {
             record_count: 1,
             hasher,
             referenced_blobs,
+            torn: false,
         });
         // The newly captured keyframe now reflects the authoritative live image set; clear staged pins.
         self.pending_blobs.clear();
@@ -728,31 +813,60 @@ impl WalWriter {
 
         // `evict_to_budget` sweeps unreferenced blobs both before checking budget and after evicting
         // any image-bearing segment, so images cleared within a single segment are always reclaimed.
-        Ok((self.evict_to_budget()?, refused))
+        Ok((self.evict_to_budget(), refused))
+    }
+
+    /// Writes `blobs`, then the segment at `path` with its keyframe, and says which blobs were refused for
+    /// want of room. Nothing is evicted for them: a crash, or a disk that fails here, leaves all that the
+    /// keyframe takes the place of.
+    fn write_start(
+        &mut self,
+        path: &Path,
+        blobs: &[WalBlob],
+        encoded_kf: &[u8],
+    ) -> Result<(File, Vec<BlobHash>), WalError> {
+        let mut refused = Vec::new();
+        for blob in blobs {
+            match self.store_blob(blob.encoding(), blob.bytes()) {
+                Ok(_) => {}
+                Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL)) => refused.push(hash_blob(blob.bytes())),
+                Err(err) => return Err(err),
+            }
+        }
+        self.disk(DiskOp::SyncKeyframe)?;
+        Ok((write_new_segment(path, encoded_kf)?, refused))
+    }
+
+    /// Bytes left out of the recording for `reason` that no gap says yet.
+    fn dropped_mut(&mut self, reason: GapReason) -> &mut u64 {
+        match reason {
+            GapReason::NonGroundCap => &mut self.non_ground_dropped,
+            GapReason::BacklogOverflow => &mut self.overflow_dropped,
+            GapReason::DiskError => &mut self.disk_dropped,
+        }
+    }
+
+    fn note_dropped(&mut self, bytes: u64, reason: GapReason) {
+        let dropped = self.dropped_mut(reason);
+        *dropped = dropped.saturating_add(bytes);
+    }
+
+    /// Notes output at `at_ms` that is not going to be recorded, for the gap to come.
+    fn leave_out(&mut self, at_ms: u64, bytes: u64, reason: GapReason) {
+        self.monotonic_ms(at_ms);
+        self.note_dropped(bytes, reason);
     }
 
     fn flush_pending_gaps(&mut self, at_ms: u64, max_file_bytes: u64) -> Result<bool, WalError> {
-        if self.non_ground_dropped > 0 {
-            let dropped = self.non_ground_dropped;
-            if !self.append_record_capped(
-                at_ms,
-                &WalRecord::Gap { dropped_bytes: dropped, reason: GapReason::NonGroundCap },
-                max_file_bytes,
-            )? {
+        for reason in [GapReason::NonGroundCap, GapReason::BacklogOverflow, GapReason::DiskError] {
+            let dropped_bytes = *self.dropped_mut(reason);
+            if dropped_bytes == 0 {
+                continue;
+            }
+            if !self.append_record_capped(at_ms, &WalRecord::Gap { dropped_bytes, reason }, max_file_bytes)? {
                 return Ok(false);
             }
-            self.non_ground_dropped = 0;
-        }
-        if self.overflow_dropped > 0 {
-            let dropped = self.overflow_dropped;
-            if !self.append_record_capped(
-                at_ms,
-                &WalRecord::Gap { dropped_bytes: dropped, reason: GapReason::BacklogOverflow },
-                max_file_bytes,
-            )? {
-                return Ok(false);
-            }
-            self.overflow_dropped = 0;
+            *self.dropped_mut(reason) = 0;
         }
         Ok(true)
     }
@@ -760,21 +874,23 @@ impl WalWriter {
     /// Publish the loss so far without ending a non-ground run. A barrier or empty ground
     /// notification may leave this gap as the last write, so charge it to the budget here.
     fn flush_active_gaps(&mut self, at_ms: u64, max_file_bytes: u64) -> Result<bool, WalError> {
-        if self.non_ground_dropped == 0 && self.overflow_dropped == 0 {
+        if self.non_ground_dropped == 0 && self.overflow_dropped == 0 && self.disk_dropped == 0 {
             return Ok(true);
         }
         if self.active.is_none() {
             return Ok(false);
         }
         let complete = self.flush_pending_gaps(at_ms, max_file_bytes)?;
-        self.evict_to_budget()?;
+        self.evict_to_budget();
         Ok(complete)
     }
 
     /// Appends raw PTY output bytes to the active segment, enforcing the non-ground escape run cap.
     ///
     /// Returns [`RolloverHint::NeedKeyframe`] when the active segment has reached
-    /// [`WalConfig::rollover_bytes`] and `vt_at_ground` is `true`, or when the hard segment size cap is hit.
+    /// [`WalConfig::rollover_bytes`] or half the records it may hold and `vt_at_ground` is `true`, when
+    /// a hard segment cap is hit, or when a run over the non-ground cap has ended: the chunk that
+    /// ended it was left out too, and may have held more than the end of the sequence.
     pub fn record_output(&mut self, at_ms: u64, bytes: &[u8], vt_at_ground: bool) -> Result<RolloverHint, WalError> {
         self.record_output_capped(at_ms, bytes, vt_at_ground, crate::MAX_SEGMENT_FILE_BYTES)
     }
@@ -792,16 +908,22 @@ impl WalWriter {
         let previous_ms = self.last_at_ms;
         let at_ms = self.monotonic_ms(at_ms);
 
-        self.non_ground_run.advance(bytes.len(), vt_at_ground);
-        if vt_at_ground {
-            // Date a pending gap at the last omitted chunk, before the return to ground.
-            if !self.flush_active_gaps(previous_ms, max_file_bytes)? {
-                self.overflow_dropped = self.overflow_dropped.saturating_add(bytes.len() as u64);
-                return Ok(RolloverHint::NeedKeyframe);
+        let shed = self.non_ground_run.sheds(bytes.len(), vt_at_ground);
+        // Date a pending gap at the last omitted chunk, before the return to ground.
+        let flushed = if vt_at_ground { self.flush_active_gaps(previous_ms, max_file_bytes) } else { Ok(true) };
+        if shed || !matches!(flushed, Ok(true)) {
+            let reason = match flushed {
+                Err(_) => GapReason::DiskError,
+                Ok(_) if shed => GapReason::NonGroundCap,
+                Ok(_) => GapReason::BacklogOverflow,
+            };
+            self.note_dropped(bytes.len() as u64, reason);
+            flushed?;
+            if !vt_at_ground {
+                return Ok(RolloverHint::Continue);
             }
-        } else if self.non_ground_run.shedding() {
-            self.non_ground_dropped = self.non_ground_dropped.saturating_add(bytes.len() as u64);
-            return Ok(RolloverHint::Continue);
+            let _ = self.flush_active_gaps(at_ms, max_file_bytes)?;
+            return Ok(RolloverHint::NeedKeyframe);
         }
 
         // Hard ceiling leaving room for a final Gap record and 72-byte SegmentFooter so an active
@@ -811,29 +933,40 @@ impl WalWriter {
         if !bytes.is_empty() {
             let mut hit_hard_cap = false;
             let mut shed_bytes = 0u64;
+            let mut written = 0;
             for chunk in bytes.chunks(MAX_RECORD_PAYLOAD) {
                 let framed_len = (crate::RECORD_HEADER_LEN
                     .saturating_add(chunk.len())
                     .saturating_add(crate::RECORD_TRAILER_LEN)) as u64;
-                let cur_size = self.active.as_ref().map_or(0, |a| a.size_bytes);
-                if hit_hard_cap || cur_size.saturating_add(framed_len) > hard_data_cap {
+                let (cur_size, records) = self.active.as_ref().map_or((0, 0), |a| (a.size_bytes, a.record_count));
+                if hit_hard_cap
+                    || cur_size.saturating_add(framed_len) > hard_data_cap
+                    || records >= MAX_SEGMENT_RECORDS - RESERVED_RECORDS
+                {
                     hit_hard_cap = true;
                     shed_bytes = shed_bytes.saturating_add(chunk.len() as u64);
                     continue;
                 }
-                let _ = self.append_record_capped(at_ms, &WalRecord::Output(chunk.to_vec()), max_file_bytes)?;
+                if let Err(err) = self.append_record_capped(at_ms, &WalRecord::Output(chunk.to_vec()), max_file_bytes) {
+                    self.note_dropped((bytes.len() - written) as u64, GapReason::DiskError);
+                    return Err(err);
+                }
+                written += chunk.len();
             }
             if hit_hard_cap {
-                self.overflow_dropped = self.overflow_dropped.saturating_add(shed_bytes);
+                self.note_dropped(shed_bytes, GapReason::BacklogOverflow);
                 let _ = self.flush_pending_gaps(at_ms, max_file_bytes)?;
-                self.evict_to_budget()?;
+                self.evict_to_budget();
                 return Ok(RolloverHint::NeedKeyframe);
             }
-            self.evict_to_budget()?;
+            self.evict_to_budget();
         }
 
         let needs_rollover = vt_at_ground
-            && self.active.as_ref().is_some_and(|a| a.size_bytes >= self.config.rollover_bytes(a.keyframe_bytes));
+            && self.active.as_ref().is_some_and(|a| {
+                a.size_bytes >= self.config.rollover_bytes(a.keyframe_bytes)
+                    || a.record_count >= MAX_SEGMENT_RECORDS / 2
+            });
         Ok(if needs_rollover { RolloverHint::NeedKeyframe } else { RolloverHint::Continue })
     }
 
@@ -862,19 +995,11 @@ impl WalWriter {
         reason: GapReason,
         max_file_bytes: u64,
     ) -> Result<RolloverHint, WalError> {
-        let hint = self.record_control_capped(at_ms, &WalRecord::Gap { dropped_bytes, reason }, max_file_bytes)?;
-        if hint == RolloverHint::NeedKeyframe {
-            match reason {
-                GapReason::NonGroundCap => {
-                    self.non_ground_dropped = self.non_ground_dropped.saturating_add(dropped_bytes);
-                }
-                GapReason::BacklogOverflow => {
-                    self.overflow_dropped = self.overflow_dropped.saturating_add(dropped_bytes);
-                }
-                GapReason::DiskError => {}
-            }
+        let hint = self.record_control_capped(at_ms, &WalRecord::Gap { dropped_bytes, reason }, max_file_bytes);
+        if self.active.is_some() && !matches!(hint, Ok(RolloverHint::Continue)) {
+            self.note_dropped(dropped_bytes, reason);
         }
-        Ok(hint)
+        hint
     }
 
     pub(crate) fn record_control_capped(
@@ -897,7 +1022,7 @@ impl WalWriter {
         if !written {
             return Ok(RolloverHint::NeedKeyframe);
         }
-        self.evict_to_budget()?;
+        self.evict_to_budget();
         Ok(RolloverHint::Continue)
     }
 
@@ -909,8 +1034,11 @@ impl WalWriter {
     }
 
     pub(crate) fn seal_active_capped(&mut self, max_file_bytes: u64) -> Result<(), WalError> {
+        self.seal_active_at(self.last_at_ms, max_file_bytes)
+    }
+
+    fn seal_active_at(&mut self, at_ms: u64, max_file_bytes: u64) -> Result<(), WalError> {
         if self.active.is_some() {
-            let at_ms = self.last_at_ms;
             let _ = self.flush_pending_gaps(at_ms, max_file_bytes)?;
         }
         self.non_ground_run.bytes = 0;
@@ -921,6 +1049,7 @@ impl WalWriter {
         if active.size_bytes.saturating_add(crate::SEGMENT_FOOTER_LEN as u64) > max_file_bytes {
             return Err(WalError::LimitExceeded("WAL segment file"));
         }
+        active.cut_torn()?;
         active.file.sync_data()?;
 
         let footer = SegmentFooter {
@@ -931,9 +1060,9 @@ impl WalWriter {
             records_sha256: active.hasher.clone().finalize().into(),
         };
         let encoded_footer = footer.encode();
-        if let Err(err) = active.file.write_all(&encoded_footer).and_then(|()| active.file.sync_data()) {
-            let _ = active.file.set_len(active.size_bytes);
-            let _ = active.file.seek(SeekFrom::Start(active.size_bytes));
+        active.write(&encoded_footer)?;
+        if let Err(err) = active.file.sync_data() {
+            active.torn = true;
             return Err(WalError::Io(err));
         }
         let _ = sync_dir(&self.dir);
@@ -953,17 +1082,32 @@ impl WalWriter {
     /// Evicts oldest unpinned closed segments until aggregate segment + blob bytes fit within
     /// `config.budget_bytes`, sweeping unreferenced blobs before and during eviction so freeing a
     /// large image blob immediately credits the budget without cascading through unrelated segments.
-    /// Stops at the first pinned segment, so it never leaves a hole in the timeline.
-    pub fn evict_to_budget(&mut self) -> Result<EvictionReport, WalError> {
+    /// Stops at the first segment that is pinned or cannot be deleted, so it never leaves a hole in
+    /// the timeline; the next eviction tries it again. While no segment is being written, the newest
+    /// one stays whatever its size: its keyframe is the only way back to the session's screen.
+    pub fn evict_to_budget(&mut self) -> EvictionReport {
         let mut report = EvictionReport { swept_blobs: self.sweep_blobs(), ..EvictionReport::default() };
         while self.total_segment_bytes().saturating_add(self.blob_bytes) > self.config.budget_bytes {
             let Some(seg) = self.closed.front() else {
                 break;
             };
-            let canonical = self.claim.canonical_dir();
-            if !self.registry.try_unlink_if_unpinned(canonical, seg.id, || remove_file_if_present(&seg.path))? {
-                report.skipped_pinned += 1;
+            if self.active.is_none() && self.closed.len() == 1 {
                 break;
+            }
+            let unlinked = self.registry.try_unlink_if_unpinned(self.claim.canonical_dir(), seg.id, || {
+                self.disk(DiskOp::Evict)?;
+                remove_file_if_present(&seg.path)
+            });
+            match unlinked {
+                Ok(true) => {}
+                Ok(false) => {
+                    report.skipped_pinned += 1;
+                    break;
+                }
+                Err(_) => {
+                    report.skipped_failed += 1;
+                    break;
+                }
             }
             let Some(seg) = self.closed.pop_front() else {
                 break;
@@ -972,15 +1116,28 @@ impl WalWriter {
             report.evicted_segments += 1;
             report.swept_blobs += self.release_keyframe_refs(&seg.referenced_blobs);
         }
-        Ok(report)
+        report
     }
 
-    /// Clamps `at_ms` to at least the last timestamp written and at most [`MAX_WAL_TIMESTAMP_MS`]
-    /// (which a reader refuses past), and makes it the last timestamp written.
+    /// The place of the wall-clock time `at_ms` in the recording's timeline, which never goes back:
+    /// when the wall clock does (it was ahead for a while, or whoever wrote the recording last had
+    /// one that was), the timeline goes on from the last timestamp written at the clock's pace,
+    /// instead of standing still, until the clock is past it again. At most
+    /// [`MAX_WAL_TIMESTAMP_MS`], which a reader refuses past.
     fn monotonic_ms(&mut self, at_ms: u64) -> u64 {
-        let clamped = at_ms.min(MAX_WAL_TIMESTAMP_MS).max(self.last_at_ms);
-        self.last_at_ms = clamped;
-        clamped
+        self.clock_ahead_ms =
+            if at_ms < self.last_at_ms { self.clock_ahead_ms.max(self.last_at_ms - at_ms) } else { 0 };
+        self.last_at_ms = at_ms.saturating_add(self.clock_ahead_ms).min(MAX_WAL_TIMESTAMP_MS);
+        self.last_at_ms
+    }
+
+    /// Where a test makes the disk fail; elsewhere nothing.
+    fn disk(&self, _op: DiskOp) -> Result<(), WalError> {
+        #[cfg(test)]
+        if self.faults.lock().unwrap_or_else(|e| e.into_inner()).contains(&_op) {
+            return Err(WalError::Io(std::io::Error::other("disk fault made by a test")));
+        }
+        Ok(())
     }
 
     pub(crate) fn append_record_capped(
@@ -989,21 +1146,28 @@ impl WalWriter {
         record: &WalRecord,
         max_file_bytes: u64,
     ) -> Result<bool, WalError> {
+        #[cfg(test)]
+        let fault = self
+            .disk(DiskOp::Append)
+            .and_then(|()| self.disk(DiskOp::AppendAfter(self.active.as_ref().map_or(0, |a| a.record_count))));
         let Some(active) = self.active.as_mut() else {
             return Err(WalError::CorruptSegment("no active segment"));
         };
         self.encode_buf.clear();
         encode_framed_record(at_ms, record, &mut self.encode_buf)?;
         let max_records_end = max_file_bytes.saturating_sub(crate::SEGMENT_FOOTER_LEN as u64);
-        if active.size_bytes.saturating_add(self.encode_buf.len() as u64) > max_records_end {
+        if active.size_bytes.saturating_add(self.encode_buf.len() as u64) > max_records_end
+            || active.record_count >= MAX_SEGMENT_RECORDS
+        {
             return Ok(false);
         }
-        // Write the complete framed record in one contiguous `write_all` call; roll back length/cursor on failure.
-        if let Err(err) = active.file.write_all(&self.encode_buf) {
-            let _ = active.file.set_len(active.size_bytes);
-            let _ = active.file.seek(SeekFrom::Start(active.size_bytes));
-            return Err(WalError::Io(err));
+        #[cfg(test)]
+        if let Err(err) = fault {
+            active.write(&self.encode_buf[..self.encode_buf.len().div_ceil(2)])?;
+            active.torn = true;
+            return Err(err);
         }
+        active.write(&self.encode_buf)?;
         active.hasher.update(&self.encode_buf);
         active.size_bytes = active.size_bytes.saturating_add(self.encode_buf.len() as u64);
         active.last_ms = active.last_ms.max(at_ms);
@@ -1012,7 +1176,10 @@ impl WalWriter {
     }
 }
 
-enum WorkerCmd {
+/// The commands a worker has yet to do, each with the output bytes it is charged for.
+pub(crate) type CommandQueue = VecDeque<(usize, WorkerCmd)>;
+
+pub(crate) enum WorkerCmd {
     StartSegment { seq: u64, at_ms: u64, keyframe: Box<KeyframeV2>, blobs: Vec<WalBlob> },
     Output { at_ms: u64, bytes: Vec<u8>, vt_at_ground: bool },
     Resize { at_ms: u64, size: GridSize, cell_px: CellPx },
@@ -1029,18 +1196,81 @@ struct QueueState {
     /// Starts admitted but not yet popped. Each covers all the commands ahead of it.
     queued_starts: usize,
     tail_run: NonGroundRun,
-    queue: VecDeque<(usize, WorkerCmd)>,
+    /// Whether the writer will leave out the output queued last.
+    tail_shed: bool,
+    queue: CommandQueue,
     queued_bytes: usize,
     control_queued: usize,
     next_blob_seq: u64,
     closed: bool,
 }
 
-struct DoneGuard(Arc<AtomicBool>);
+/// What a [`WalHandle`] and its worker share.
+#[derive(Default)]
+pub(crate) struct Shared {
+    queue: Mutex<QueueState>,
+    /// Signalled when a command is queued or the queue is closed.
+    queued: Condvar,
+    failed: AtomicBool,
+    done: AtomicBool,
+    rollover_needed: AtomicBool,
+    has_refused_live_blobs: AtomicBool,
+    pub(crate) refused_live_blobs: Mutex<RefusedBlobState>,
+    live_blob_headroom_freed: AtomicBool,
+    submitted_blob_seq: AtomicU64,
+    pub(crate) completed_blob_seq: AtomicU64,
+}
 
-impl Drop for DoneGuard {
+impl Shared {
+    fn lock_queue(&self) -> MutexGuard<'_, QueueState> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn refuse_live_blobs(&self, hashes: impl IntoIterator<Item = BlobHash>) {
+        let mut refused = self.refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
+        for hash in hashes {
+            record_refused_live_blob(&mut refused, hash, MAX_REFUSED_LIVE_BLOBS);
+            self.has_refused_live_blobs.store(true, Ordering::Release);
+        }
+    }
+
+    /// Says that the blobs of the command `seq` are dealt with, `res` being how that went. The owner takes
+    /// those not refused by then for written, so after a failure all are refused first.
+    fn blobs_done(&self, seq: u64, res: Result<(), WalError>) -> Result<(), WalError> {
+        if res.is_err() {
+            self.refuse_every_live_blob();
+        }
+        self.completed_blob_seq.store(seq, Ordering::Release);
+        res
+    }
+
+    /// Has the owner forget which blobs are on the disk.
+    fn refuse_every_live_blob(&self) {
+        let mut refused = self.refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
+        *refused = RefusedBlobState { hashes: Vec::new(), overflowed: true };
+        self.has_refused_live_blobs.store(true, Ordering::Release);
+    }
+}
+
+/// Closes the queue when the worker ends, also by a panic, which leaves the recording failed for
+/// good. Nothing is queued past it, and whoever waits for a barrier is let go.
+struct WorkerExit<W: Fn()> {
+    shared: Arc<Shared>,
+    wake: W,
+}
+
+impl<W: Fn()> Drop for WorkerExit<W> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        let mut state = self.shared.lock_queue();
+        state.closed = true;
+        state.queue.clear();
+        self.shared.done.store(true, Ordering::Release);
+        drop(state);
+        if thread::panicking() {
+            self.shared.rollover_needed.store(false, Ordering::Release);
+            self.shared.failed.store(true, Ordering::Release);
+            (self.wake)();
+        }
     }
 }
 
@@ -1049,69 +1279,29 @@ pub struct WalWorker;
 
 impl WalWorker {
     /// Spawns a background thread owning `writer` with bounded backlog shedding.
-    pub fn spawn(writer: WalWriter) -> WalHandle {
-        Self::spawn_with_rollover_wake(writer, || {})
+    pub fn spawn(writer: WalWriter) -> Result<WalHandle, WalError> {
+        Self::spawn_with_wake(writer, || {})
     }
 
-    /// Also wakes the owner when a rollover first becomes pending, after publishing the hint.
-    /// The callback runs on the writer thread outside the queue lock. It must only signal
-    /// the owner, never wait for the owner or the worker.
-    pub fn spawn_with_rollover_wake(writer: WalWriter, wake: impl Fn() + Send + 'static) -> WalHandle {
+    /// Also wakes the owner when a rollover first becomes pending, after publishing the hint, and
+    /// when [`WalHandle::is_failed`] changes. The callback runs on the writer thread outside the
+    /// queue lock. It must only signal the owner, never wait for the owner or the worker.
+    ///
+    /// [`WalError::Io`] when the thread cannot be started; `writer` is dropped then, which lets go
+    /// of its directory.
+    pub fn spawn_with_wake(writer: WalWriter, wake: impl Fn() + Send + 'static) -> Result<WalHandle, WalError> {
+        writer.disk(DiskOp::StartThread)?;
         let max_backlog = writer.config().max_backlog_bytes;
         let max_blob = writer.config().max_blob_bytes();
         let writer_state = Some(writer.claim.state());
-        let shared = Arc::new((
-            Mutex::new(QueueState { tail_run: writer.non_ground_run, ..QueueState::default() }),
-            Condvar::new(),
-        ));
-        let failed = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let rollover_needed = Arc::new(AtomicBool::new(false));
-        let has_refused_live_blobs = Arc::new(AtomicBool::new(false));
-        let refused_live_blobs = Arc::new(Mutex::new(RefusedBlobState::default()));
-        let live_blob_headroom_freed = Arc::new(AtomicBool::new(false));
-        let completed_blob_seq = Arc::new(AtomicU64::new(0));
-
-        let worker_shared = Arc::clone(&shared);
-        let worker_failed = Arc::clone(&failed);
-        let worker_done = Arc::clone(&done);
-        let worker_rollover = Arc::clone(&rollover_needed);
-        let worker_has_refused = Arc::clone(&has_refused_live_blobs);
-        let worker_refused = Arc::clone(&refused_live_blobs);
-        let worker_headroom = Arc::clone(&live_blob_headroom_freed);
-        let worker_completed_blob_seq = Arc::clone(&completed_blob_seq);
-        let thread = thread::spawn(move || {
-            // RAII guard ensures `done` is set even if the worker panics, so `flush_barrier_timeout`
-            // unblocks immediately with `WorkerClosed` instead of waiting for the full 30s deadline.
-            let _done_guard = DoneGuard(worker_done);
-            run_worker_loop(
-                writer,
-                worker_shared,
-                worker_failed,
-                worker_rollover,
-                &wake,
-                worker_has_refused,
-                worker_refused,
-                worker_headroom,
-                worker_completed_blob_seq,
-            );
-        });
-
-        WalHandle {
-            shared,
-            failed,
-            done,
-            rollover_needed,
-            has_refused_live_blobs,
-            refused_live_blobs,
-            live_blob_headroom_freed,
-            submitted_blob_seq: AtomicU64::new(0),
-            completed_blob_seq,
-            max_backlog,
-            max_blob,
-            writer_state,
-            thread: Some(thread),
-        }
+        let queue = QueueState { tail_run: writer.non_ground_run, ..QueueState::default() };
+        let shared = Arc::new(Shared { queue: Mutex::new(queue), ..Shared::default() });
+        let exit = WorkerExit { shared: Arc::clone(&shared), wake };
+        let thread = thread::Builder::new().name(String::from("apack-wal")).spawn(move || {
+            // The writer is dropped before `exit`: once the worker is done, its directory is free.
+            Worker { writer, shared: &exit.shared, wake: &exit.wake, down: None }.run();
+        })?;
+        Ok(WalHandle { shared, max_backlog, max_blob, writer_state, thread: Some(thread) })
     }
 }
 
@@ -1173,201 +1363,243 @@ pub(crate) fn record_refused_live_blob(state: &mut RefusedBlobState, hash: BlobH
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_worker_loop(
-    mut writer: WalWriter,
-    shared: Arc<(Mutex<QueueState>, Condvar)>,
-    failed: Arc<AtomicBool>,
-    rollover_needed: Arc<AtomicBool>,
-    wake: &dyn Fn(),
-    has_refused_live_blobs: Arc<AtomicBool>,
-    refused_live_blobs: Arc<Mutex<RefusedBlobState>>,
-    live_blob_headroom_freed: Arc<AtomicBool>,
-    completed_blob_seq: Arc<AtomicU64>,
-) {
-    // The shard may already have chosen its idle timeout when this write completes.
-    // Serialize hint publication with keyframe admission. Older writes can finish
-    // after the shard has queued their keyframe. Never wake while holding the lock.
-    let request_rollover = || {
-        let state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.queued_starts == 0 && !rollover_needed.swap(true, Ordering::Release) {
-            drop(state);
-            wake();
-        }
-    };
-    let note_rollover_hint = |hint| {
-        if hint == RolloverHint::NeedKeyframe {
-            request_rollover();
-        }
-    };
-    let mut sticky_error: Option<String> = None;
+/// How long to wait before starting again after a failure, `last` being the wait before the attempt
+/// that failed now, if it was one.
+pub(crate) fn next_retry_delay(last: Option<Duration>) -> Duration {
+    last.map_or(MIN_RETRY_DELAY, |delay| delay.saturating_mul(2).min(MAX_RETRY_DELAY))
+}
 
-    loop {
-        let cmd = {
-            let (lock, cv) = &*shared;
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while should_worker_wait(state.queue.is_empty(), state.closed) {
-                state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
-            }
-            let Some((cost, cmd)) = state.queue.pop_front() else {
-                break;
-            };
-            state.queued_bytes = state.queued_bytes.saturating_sub(cost);
-            if matches!(cmd, WorkerCmd::StartSegment { .. }) {
-                state.queued_starts -= 1;
-            }
-            if matches!(
-                cmd,
-                WorkerCmd::StartSegment { .. }
-                    | WorkerCmd::Resize { .. }
-                    | WorkerCmd::Marks { .. }
-                    | WorkerCmd::LiveBlobs(_)
-            ) || matches!(&cmd, WorkerCmd::Output { bytes, .. } if bytes.is_empty())
-            {
-                state.control_queued = state.control_queued.saturating_sub(1);
-            }
-            cmd
-        };
+/// Why nothing is being recorded.
+pub(crate) struct Down {
+    error: String,
+    /// The wait before the next attempt to start again.
+    delay: Duration,
+    /// When to ask for the keyframe to start again with; `None` once it has been asked for.
+    retry_at: Option<Instant>,
+}
 
-        match cmd {
-            WorkerCmd::FlushBarrier(reply) => {
-                let result = match &sticky_error {
-                    Some(err) => Err(err.clone()),
-                    None => match writer.flush_active_gaps(writer.last_at_ms, MAX_SEGMENT_FILE_BYTES) {
-                        Ok(true) => Ok(()),
-                        Ok(false) => {
-                            request_rollover();
-                            Err("pending WAL gap requires a new segment".to_owned())
-                        }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            sticky_error = Some(msg.clone());
-                            failed.store(true, Ordering::Release);
-                            Err(msg)
-                        }
-                    },
-                };
-                let _ = reply.send(result);
-            }
-            other => {
-                if sticky_error.is_some() {
-                    continue;
+pub(crate) struct Worker<'a> {
+    pub(crate) writer: WalWriter,
+    pub(crate) shared: &'a Shared,
+    pub(crate) wake: &'a dyn Fn(),
+    /// Set by any write that fails, until a new segment has been started.
+    pub(crate) down: Option<Down>,
+}
+
+impl Worker<'_> {
+    fn run(mut self) {
+        while let Some(cmd) = self.next_cmd() {
+            match cmd {
+                WorkerCmd::FlushBarrier(reply) => {
+                    let _ = reply.send(self.flush());
                 }
-                let res = match other {
-                    WorkerCmd::StartSegment { seq, at_ms, keyframe, blobs } => {
-                        let before = writer.unevictable_blob_bytes();
-                        let res = writer
-                            .start_segment_with_keyframe_and_blobs_capped(
-                                at_ms,
-                                &keyframe,
-                                &blobs,
-                                MAX_SEGMENT_FILE_BYTES,
-                            )
-                            .map(|(_, refused_hashes)| {
-                                if !refused_hashes.is_empty() {
-                                    let mut refused = refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
-                                    for hash in refused_hashes {
-                                        record_refused_live_blob(&mut refused, hash, MAX_REFUSED_LIVE_BLOBS);
-                                    }
-                                    has_refused_live_blobs.store(true, Ordering::Release);
-                                }
-                            });
-                        if writer.unevictable_blob_bytes() < before {
-                            live_blob_headroom_freed.store(true, Ordering::Release);
-                        }
-                        completed_blob_seq.store(seq, Ordering::Release);
-                        res
+                cmd if self.down.is_some() => self.leave_out(cmd),
+                cmd => {
+                    if let Err(err) = self.apply(cmd) {
+                        self.fail(&err);
                     }
-                    WorkerCmd::Output { at_ms, bytes, vt_at_ground } => {
-                        if writer.active_segment_id().is_some() {
-                            writer.record_output(at_ms, &bytes, vt_at_ground).map(note_rollover_hint)
-                        } else {
-                            request_rollover();
-                            Ok(())
-                        }
-                    }
-                    WorkerCmd::Resize { at_ms, size, cell_px } => {
-                        if writer.active_segment_id().is_some() {
-                            writer.record_resize(at_ms, size, cell_px).map(note_rollover_hint)
-                        } else {
-                            request_rollover();
-                            Ok(())
-                        }
-                    }
-                    WorkerCmd::Marks { at_ms, key, last_seq } => {
-                        if writer.active_segment_id().is_some() {
-                            writer.record_marks(at_ms, key, last_seq).map(note_rollover_hint)
-                        } else {
-                            request_rollover();
-                            Ok(())
-                        }
-                    }
-                    WorkerCmd::BacklogGap { at_ms, dropped_bytes } => {
-                        if writer.active_segment_id().is_some() {
-                            writer.record_gap(at_ms, dropped_bytes, GapReason::BacklogOverflow).map(note_rollover_hint)
-                        } else {
-                            Ok(())
-                        }
-                    }
-                    // A blob refused for taking the images on screen past their share of the budget
-                    // is not kept; record its exact hash so the caller invalidates ONLY that hash
-                    // from its local persisted-blob cache and retries once headroom frees up (`L4`).
-                    WorkerCmd::Blob { seq, blob } => {
-                        let res = match writer.write_blob(blob.encoding(), blob.bytes()) {
-                            Ok(_) => Ok(()),
-                            Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL)) => {
-                                let hash = crate::blobs::hash_blob(blob.bytes());
-                                let mut refused = refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
-                                record_refused_live_blob(&mut refused, hash, MAX_REFUSED_LIVE_BLOBS);
-                                has_refused_live_blobs.store(true, Ordering::Release);
-                                Ok(())
-                            }
-                            Err(err) => Err(err),
-                        };
-                        completed_blob_seq.store(seq, Ordering::Release);
-                        res
-                    }
-                    WorkerCmd::LiveBlobs(live) => {
-                        let before = writer.unevictable_blob_bytes();
-                        let _ = writer.retain_live_blobs(&live);
-                        if writer.unevictable_blob_bytes() < before {
-                            live_blob_headroom_freed.store(true, Ordering::Release);
-                        }
+                }
+            }
+        }
+        let _ = self.writer.flush_active_gaps(self.writer.last_at_ms, MAX_SEGMENT_FILE_BYTES);
+    }
+
+    /// Waits for the next command, asking for a keyframe to start again with when it is time to.
+    /// `None` once the queue is closed and empty.
+    fn next_cmd(&mut self) -> Option<WorkerCmd> {
+        let mut state = self.shared.lock_queue();
+        loop {
+            let retry_in = self
+                .down
+                .as_ref()
+                .and_then(|down| down.retry_at)
+                .map(|at| at.saturating_duration_since(Instant::now()));
+            if retry_in.is_some_and(|left| left.is_zero()) {
+                self.down.as_mut()?.retry_at = None;
+                drop(state);
+                self.request_rollover();
+                state = self.shared.lock_queue();
+                continue;
+            }
+            if !should_worker_wait(state.queue.is_empty(), state.closed) {
+                break;
+            }
+            state = match retry_in {
+                Some(left) => self.shared.queued.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0,
+                None => self.shared.queued.wait(state).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+        let (cost, cmd) = state.queue.pop_front()?;
+        state.queued_bytes = state.queued_bytes.saturating_sub(cost);
+        if matches!(cmd, WorkerCmd::StartSegment { .. }) {
+            state.queued_starts -= 1;
+        }
+        if matches!(
+            cmd,
+            WorkerCmd::StartSegment { .. }
+                | WorkerCmd::Resize { .. }
+                | WorkerCmd::Marks { .. }
+                | WorkerCmd::LiveBlobs(_)
+        ) || matches!(&cmd, WorkerCmd::Output { bytes, .. } if bytes.is_empty())
+        {
+            state.control_queued = state.control_queued.saturating_sub(1);
+        }
+        Some(cmd)
+    }
+
+    /// The shard may already have chosen its idle timeout when a write completes, so it is woken.
+    /// Publication is serialized with keyframe admission: older writes can finish after the shard
+    /// has queued their keyframe. Never wakes while holding the lock.
+    fn request_rollover(&self) {
+        let state = self.shared.lock_queue();
+        if state.queued_starts == 0 && !self.shared.rollover_needed.swap(true, Ordering::Release) {
+            drop(state);
+            (self.wake)();
+        }
+    }
+
+    fn note_hint(&self, hint: RolloverHint) {
+        if hint == RolloverHint::NeedKeyframe {
+            self.request_rollover();
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        if let Some(down) = &self.down {
+            return Err(down.error.clone());
+        }
+        match self.writer.flush_active_gaps(self.writer.last_at_ms, MAX_SEGMENT_FILE_BYTES) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                self.request_rollover();
+                Err("pending WAL gap requires a new segment".to_owned())
+            }
+            Err(err) => {
+                self.fail(&err);
+                Err(err.to_string())
+            }
+        }
+    }
+
+    /// Stops recording until a new segment can be started, and says when to try.
+    fn fail(&mut self, err: &WalError) {
+        let delay = next_retry_delay(self.down.as_ref().map(|down| down.delay));
+        self.down = Some(Down { error: err.to_string(), delay, retry_at: Some(Instant::now() + delay) });
+        self.shared.refuse_every_live_blob();
+        self.shared.rollover_needed.store(false, Ordering::Release);
+        if !self.shared.failed.swap(true, Ordering::AcqRel) {
+            (self.wake)();
+        }
+    }
+
+    /// What becomes of `cmd` while nothing is being recorded: a start is an attempt to record again,
+    /// output is counted as missing, and the keyframe to come has the rest.
+    fn leave_out(&mut self, cmd: WorkerCmd) {
+        match cmd {
+            WorkerCmd::StartSegment { .. } => match self.apply(cmd) {
+                Ok(()) => {
+                    self.down = None;
+                    self.shared.failed.store(false, Ordering::Release);
+                    (self.wake)();
+                }
+                Err(err) => self.fail(&err),
+            },
+            WorkerCmd::Output { at_ms, bytes, .. } => {
+                self.writer.leave_out(at_ms, bytes.len() as u64, GapReason::DiskError);
+            }
+            WorkerCmd::BacklogGap { at_ms, dropped_bytes } => {
+                self.writer.leave_out(at_ms, dropped_bytes, GapReason::BacklogOverflow);
+            }
+            WorkerCmd::Blob { seq, blob } => {
+                self.shared.refuse_live_blobs([hash_blob(blob.bytes())]);
+                self.shared.completed_blob_seq.store(seq, Ordering::Release);
+            }
+            // Deleting what left the screen may be what makes room again.
+            WorkerCmd::LiveBlobs(live) => self.retain_live_blobs(&live),
+            // The segment the failure left behind may be sealed all the same, saying what is missing.
+            WorkerCmd::Seal => {
+                let _ = self.writer.seal_active();
+            }
+            WorkerCmd::Resize { .. } | WorkerCmd::Marks { .. } | WorkerCmd::FlushBarrier(_) => {}
+        }
+    }
+
+    pub(crate) fn apply(&mut self, cmd: WorkerCmd) -> Result<(), WalError> {
+        let recording = self.writer.active_segment_id().is_some();
+        match cmd {
+            WorkerCmd::StartSegment { seq, at_ms, keyframe, blobs } => {
+                let before = self.writer.unevictable_blob_bytes();
+                let res = self.writer.start_segment_with_keyframe_and_blobs_capped(
+                    at_ms,
+                    &keyframe,
+                    &blobs,
+                    MAX_SEGMENT_FILE_BYTES,
+                );
+                let res = res.map(|(_, refused)| self.shared.refuse_live_blobs(refused));
+                self.note_headroom(before);
+                self.shared.blobs_done(seq, res)
+            }
+            WorkerCmd::Output { .. } | WorkerCmd::Resize { .. } | WorkerCmd::Marks { .. } if !recording => {
+                self.request_rollover();
+                Ok(())
+            }
+            WorkerCmd::Output { at_ms, bytes, vt_at_ground } => {
+                self.writer.record_output(at_ms, &bytes, vt_at_ground).map(|hint| self.note_hint(hint))
+            }
+            WorkerCmd::Resize { at_ms, size, cell_px } => {
+                self.writer.record_resize(at_ms, size, cell_px).map(|hint| self.note_hint(hint))
+            }
+            WorkerCmd::Marks { at_ms, key, last_seq } => {
+                self.writer.record_marks(at_ms, key, last_seq).map(|hint| self.note_hint(hint))
+            }
+            WorkerCmd::BacklogGap { at_ms, dropped_bytes } if recording => self
+                .writer
+                .record_gap(at_ms, dropped_bytes, GapReason::BacklogOverflow)
+                .map(|hint| self.note_hint(hint)),
+            WorkerCmd::BacklogGap { .. } => Ok(()),
+            // A blob refused for taking the images on screen past their share of the budget
+            // is not kept; record its exact hash so the caller invalidates ONLY that hash
+            // from its local persisted-blob cache and retries once headroom frees up (`L4`).
+            WorkerCmd::Blob { seq, blob } => {
+                let res = match self.writer.write_blob(blob.encoding(), blob.bytes()) {
+                    Ok(_) => Ok(()),
+                    Err(WalError::LimitExceeded(LIVE_BLOB_REFUSAL)) => {
+                        self.shared.refuse_live_blobs([hash_blob(blob.bytes())]);
                         Ok(())
                     }
-                    WorkerCmd::Seal => writer.seal_active(),
-                    WorkerCmd::FlushBarrier(_) => unreachable!("handled above"),
+                    Err(err) => Err(err),
                 };
-                if let Err(err) = res {
-                    sticky_error = Some(err.to_string());
-                    failed.store(true, Ordering::Release);
-                }
+                self.shared.blobs_done(seq, res)
             }
+            WorkerCmd::LiveBlobs(live) => {
+                self.retain_live_blobs(&live);
+                Ok(())
+            }
+            WorkerCmd::Seal => self.writer.seal_active(),
+            WorkerCmd::FlushBarrier(_) => Ok(()),
+        }
+    }
+
+    fn retain_live_blobs(&mut self, live: &HashSet<BlobHash>) {
+        let before = self.writer.unevictable_blob_bytes();
+        let _ = self.writer.retain_live_blobs(live);
+        self.note_headroom(before);
+    }
+
+    fn note_headroom(&self, before: u64) {
+        if self.writer.unevictable_blob_bytes() < before {
+            self.shared.live_blob_headroom_freed.store(true, Ordering::Release);
         }
     }
 }
 
 /// Non-blocking handle to a background [`WalWorker`] thread.
 pub struct WalHandle {
-    shared: Arc<(Mutex<QueueState>, Condvar)>,
-    failed: Arc<AtomicBool>,
-    done: Arc<AtomicBool>,
-    rollover_needed: Arc<AtomicBool>,
-    has_refused_live_blobs: Arc<AtomicBool>,
-    refused_live_blobs: Arc<Mutex<RefusedBlobState>>,
-    live_blob_headroom_freed: Arc<AtomicBool>,
-    submitted_blob_seq: AtomicU64,
-    completed_blob_seq: Arc<AtomicU64>,
+    shared: Arc<Shared>,
     max_backlog: usize,
     max_blob: u64,
     writer_state: Option<Arc<WriterState>>,
     thread: Option<JoinHandle<()>>,
-}
-
-pub(crate) fn release_empty_output_control_slot(prev_cost: usize, control_queued: &mut usize) {
-    if prev_cost == 0 {
-        *control_queued = control_queued.saturating_sub(1);
-    }
 }
 
 pub(crate) fn try_reserve_backlog(queued: &mut usize, cost: usize, max_backlog: usize) -> bool {
@@ -1420,65 +1652,72 @@ impl WalHandle {
         self.max_blob
     }
 
-    /// Returns `true` if a disk failure permanently marked this recording failed.
+    /// Whether output is missing from the recording: a write failed, and no segment could be started
+    /// since; or the worker died, and none ever will.
     pub fn is_failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+        self.shared.failed.load(Ordering::Acquire)
+    }
+
+    /// Whether a keyframe is of no use now: the recording has failed, and the worker has not asked
+    /// for one to start again with yet ([`Self::rollover_needed`]).
+    pub fn waits_to_retry(&self) -> bool {
+        self.is_failed() && !self.rollover_needed()
     }
 
     /// Returns `true` if the background writer currently has an unconsumed
     /// [`RolloverHint::NeedKeyframe`] without clearing the flag.
     pub fn rollover_needed(&self) -> bool {
-        self.rollover_needed.load(Ordering::Acquire)
+        self.shared.rollover_needed.load(Ordering::Acquire)
     }
 
     /// Returns `true` once when the background writer reports [`RolloverHint::NeedKeyframe`],
     /// atomically clearing the flag so the caller can capture and submit a fresh keyframe.
     pub fn take_rollover_needed(&self) -> bool {
-        self.rollover_needed.swap(false, Ordering::AcqRel)
+        self.shared.rollover_needed.swap(false, Ordering::AcqRel)
     }
 
     /// Drains and returns the exact hashes (or [`RefusedLiveBlobs::Overflowed`]) of any blobs
     /// asynchronously refused by the background writer under `LIVE_BLOB_REFUSAL`, so the caller
     /// invalidates only those hashes without re-enqueuing already-persisted blobs (`L4`).
     pub fn take_refused_live_blobs(&self) -> RefusedLiveBlobs {
-        if !self.has_refused_live_blobs.swap(false, Ordering::AcqRel) {
+        if !self.shared.has_refused_live_blobs.swap(false, Ordering::AcqRel) {
             return RefusedLiveBlobs::Hashes(Vec::new());
         }
-        let mut state = self.refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
         let taken = std::mem::take(&mut *state);
         if taken.overflowed { RefusedLiveBlobs::Overflowed } else { RefusedLiveBlobs::Hashes(taken.hashes) }
     }
 
     /// Returns `true` if the background writer has an unconsumed headroom-freed notification.
     pub fn has_live_blob_headroom_freed(&self) -> bool {
-        self.live_blob_headroom_freed.load(Ordering::Acquire)
+        self.shared.live_blob_headroom_freed.load(Ordering::Acquire)
     }
 
     /// Returns `true` once after the background writer's `retain_live_blobs` or `StartSegment`
     /// reduced unevictable blob bytes, signaling that previously refused live blobs may now fit (`L4`).
     pub fn take_live_blob_headroom_freed(&self) -> bool {
-        self.live_blob_headroom_freed.swap(false, Ordering::AcqRel)
+        self.shared.live_blob_headroom_freed.swap(false, Ordering::AcqRel)
     }
 
     /// Returns the monotonic sequence number of the latest enqueued blob or segment-blob write.
     pub fn blob_write_seq(&self) -> u64 {
-        self.submitted_blob_seq.load(Ordering::Acquire)
+        self.shared.submitted_blob_seq.load(Ordering::Acquire)
     }
 
     /// Returns the monotonic sequence number of the latest blob or segment-blob write finished by
     /// the background worker (synchronized `Release` after updating `refused_live_blobs`).
     pub fn completed_blob_seq(&self) -> u64 {
-        self.completed_blob_seq.load(Ordering::Acquire)
+        self.shared.completed_blob_seq.load(Ordering::Acquire)
     }
 
     /// Lightweight O(1) preflight matching [`Self::start_segment`] admission rules 1:1 so callers
-    /// never waste `capture_keyframe()` work under partial backlog.
+    /// never waste `capture_keyframe()` work under partial backlog or before a failed recording may
+    /// be tried again.
     pub fn can_accept_segment(&self) -> bool {
-        if self.is_failed() {
+        if self.waits_to_retry() {
             return false;
         }
-        let (lock, _) = &*self.shared;
-        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.shared.lock_queue();
         can_admit_segment_locked(state.closed, state.control_queued, state.queued_bytes, self.max_backlog)
     }
 
@@ -1499,13 +1738,14 @@ impl WalHandle {
         keyframe: KeyframeV2,
         blobs: Vec<(ImageEncoding, Vec<u8>)>,
     ) -> bool {
-        self.enqueue_segment(at_ms, keyframe, blobs, self.max_backlog)
+        !self.waits_to_retry() && self.enqueue_segment(at_ms, keyframe, blobs, self.max_backlog)
     }
 
     /// Enqueues a single terminal segment keyframe right before async close (bounded by
     /// [`MAX_CONTROL_QUEUE_LEN`]), allowing a short-lived session that just persisted a large
     /// `> max_backlog_bytes` image blob to commit its final keyframe before sealing without
-    /// blocking the shard thread.
+    /// blocking the shard thread. A failed recording is tried once more with it, whenever the next
+    /// attempt was due.
     pub fn start_segment_on_close(&self, at_ms: u64, keyframe: KeyframeV2) -> bool {
         self.start_segment_on_close_with_blobs(at_ms, keyframe, Vec::new())
     }
@@ -1528,14 +1768,10 @@ impl WalHandle {
         blobs: Vec<(ImageEncoding, Vec<u8>)>,
         backlog_limit: usize,
     ) -> bool {
-        if self.is_failed() {
-            return false;
-        }
         let (wal_blobs, dropped_hashes) = self.filter_segment_blobs(blobs);
         let blob_bytes: usize = wal_blobs.iter().map(|b| b.bytes().len()).fold(0usize, usize::saturating_add);
         let cost = keyframe.estimated_memory_bytes().max(1).saturating_add(blob_bytes);
-        let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.lock_queue();
         if !can_admit_segment_locked(state.closed, state.control_queued, state.queued_bytes, backlog_limit) {
             return false;
         }
@@ -1545,27 +1781,16 @@ impl WalHandle {
         let seq = state.next_blob_seq;
         // Record refused dropped blobs BEFORE making `StartSegment { seq }` visible to the worker
         // so `completed_blob_seq.store(seq, Release)` strictly happens-after `refused_live_blobs`.
-        self.record_dropped_segment_blobs(&dropped_hashes);
-        self.submitted_blob_seq.store(seq, Ordering::Release);
+        self.shared.refuse_live_blobs(dropped_hashes);
+        self.shared.submitted_blob_seq.store(seq, Ordering::Release);
         state
             .queue
             .push_back((cost, WorkerCmd::StartSegment { seq, at_ms, keyframe: Box::new(keyframe), blobs: wal_blobs }));
         state.queued_starts += 1;
         state.tail_run.bytes = 0;
-        self.rollover_needed.store(false, Ordering::Release);
-        cv.notify_one();
+        self.shared.rollover_needed.store(false, Ordering::Release);
+        self.shared.queued.notify_one();
         true
-    }
-
-    fn record_dropped_segment_blobs(&self, dropped_hashes: &[BlobHash]) {
-        if dropped_hashes.is_empty() {
-            return;
-        }
-        let mut refused = self.refused_live_blobs.lock().unwrap_or_else(|e| e.into_inner());
-        for &hash in dropped_hashes {
-            record_refused_live_blob(&mut refused, hash, MAX_REFUSED_LIVE_BLOBS);
-        }
-        self.has_refused_live_blobs.store(true, Ordering::Release);
     }
 
     fn filter_segment_blobs(&self, blobs: Vec<(ImageEncoding, Vec<u8>)>) -> (Vec<WalBlob>, Vec<BlobHash>) {
@@ -1578,7 +1803,7 @@ impl WalHandle {
                 continue;
             }
             if total.saturating_add(len) > self.max_blob {
-                dropped.push(crate::blobs::hash_blob(&bytes));
+                dropped.push(hash_blob(&bytes));
                 continue;
             }
             if let Ok(wb) = WalBlob::new(enc, bytes) {
@@ -1593,16 +1818,11 @@ impl WalHandle {
     /// [`GapReason::BacklogOverflow`] record coalesced at the tail of the queue if overloaded.
     #[must_use = "a `false` return means output was shed to a BacklogGap and the caller should arm a rollover keyframe"]
     pub fn write_output(&self, at_ms: u64, bytes: Vec<u8>, vt_at_ground: bool) -> bool {
-        if self.is_failed() {
-            return false;
-        }
-        let cost = bytes.len();
-        let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.lock_queue();
         if state.closed {
             return false;
         }
-        if cost == 0 {
+        if bytes.is_empty() {
             // Coalesce repeated empty ground notifications so zero-byte writes cannot grow the queue unboundedly.
             if matches!(
                 state.queue.back(),
@@ -1614,33 +1834,34 @@ impl WalHandle {
             if !try_reserve_control_slot(state.closed, &mut state.control_queued) {
                 return false;
             }
-            state.tail_run.advance(0, vt_at_ground);
+            state.tail_shed = state.tail_run.sheds(0, vt_at_ground);
             state.queue.push_back((0, WorkerCmd::Output { at_ms, bytes, vt_at_ground }));
-            cv.notify_one();
+            self.shared.queued.notify_one();
             return true;
         }
+        let len = bytes.len();
+        let cost = len.saturating_add(QUEUED_COMMAND_BYTES);
         if !try_reserve_backlog(&mut state.queued_bytes, cost, self.max_backlog) {
-            push_backlog_gap_locked(&mut state, at_ms, cost as u64);
-            cv.notify_one();
+            push_backlog_gap_locked(&mut state, at_ms, len as u64);
+            self.shared.queued.notify_one();
             return false;
         }
-        // The cap drops the whole first chunk past the limit. Keep it separate
-        // from the last retained chunk, even at the same time and parser state.
-        let was_shedding = state.tail_run.shedding();
-        state.tail_run.advance(cost, vt_at_ground);
-        if was_shedding == state.tail_run.shedding()
+        // The writer leaves out whole chunks. Keep the last one of a kind separate from the first of
+        // the other, even at the same time and parser state.
+        let shed = state.tail_run.sheds(len, vt_at_ground);
+        let same_fate = shed == std::mem::replace(&mut state.tail_shed, shed);
+        if same_fate
             && let Some((prev_cost, WorkerCmd::Output { at_ms: prev_ms, bytes: prev_bytes, vt_at_ground: prev_g })) =
                 state.queue.back_mut()
+            && !prev_bytes.is_empty()
             && try_coalesce_output(prev_bytes, (*prev_ms, *prev_g), &bytes, (at_ms, vt_at_ground), MAX_RECORD_PAYLOAD)
         {
-            let was_cost = *prev_cost;
-            *prev_cost = prev_cost.saturating_add(cost);
-            release_empty_output_control_slot(was_cost, &mut state.control_queued);
-            cv.notify_one();
+            *prev_cost = prev_cost.saturating_add(len);
+            state.queued_bytes -= QUEUED_COMMAND_BYTES;
             return true;
         }
         state.queue.push_back((cost, WorkerCmd::Output { at_ms, bytes, vt_at_ground }));
-        cv.notify_one();
+        self.shared.queued.notify_one();
         true
     }
 
@@ -1648,54 +1869,51 @@ impl WalHandle {
     /// reservation (all-or-nothing), preventing multi-chunk Kitty `t=f`/`t=s` inline APC streams
     /// from shedding trailing `m=0;` terminators and leaving an unclosed `m=1` APC in the WAL.
     ///
-    /// If the aggregate non-empty byte size does not fit in `max_backlog_bytes`, writes ZERO
+    /// If they do not fit in `max_backlog_bytes`, writes ZERO
     /// chunks, records a single coalesced [`GapReason::BacklogOverflow`] gap, and returns `false`.
     pub fn write_output_atomic(&self, at_ms: u64, chunks: Vec<(Vec<u8>, bool)>) -> bool {
-        if self.is_failed() {
-            return false;
-        }
+        let mut total_len = 0usize;
         let mut total_cost = 0usize;
-        for (bytes, _) in &chunks {
-            total_cost = total_cost.saturating_add(bytes.len());
+        for (bytes, _) in chunks.iter().filter(|(bytes, _)| !bytes.is_empty()) {
+            total_len = total_len.saturating_add(bytes.len());
+            total_cost = total_cost.saturating_add(bytes.len()).saturating_add(QUEUED_COMMAND_BYTES);
         }
         if total_cost == 0 {
             return true;
         }
-        let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.lock_queue();
         if state.closed {
             return false;
         }
         if !try_reserve_backlog(&mut state.queued_bytes, total_cost, self.max_backlog) {
-            push_backlog_gap_locked(&mut state, at_ms, total_cost as u64);
-            cv.notify_one();
+            push_backlog_gap_locked(&mut state, at_ms, total_len as u64);
+            self.shared.queued.notify_one();
             return false;
         }
         for (bytes, vt_at_ground) in chunks {
-            let cost = bytes.len();
-            if cost == 0 {
+            if bytes.is_empty() {
                 continue;
             }
-            state.tail_run.advance(cost, vt_at_ground);
+            let cost = bytes.len().saturating_add(QUEUED_COMMAND_BYTES);
+            state.tail_shed = state.tail_run.sheds(bytes.len(), vt_at_ground);
             state.queue.push_back((cost, WorkerCmd::Output { at_ms, bytes, vt_at_ground }));
         }
-        cv.notify_one();
+        self.shared.queued.notify_one();
         true
     }
 
     /// Enqueues (or coalesces) an explicit [`GapReason::BacklogOverflow`] marker when an entire
     /// stream (e.g. a `> 16 MiB` resolved Kitty `t=f`/`t=s` image) exceeds `max_backlog_bytes`.
     pub fn record_backlog_gap(&self, at_ms: u64, dropped_bytes: u64) -> bool {
-        if self.is_failed() || dropped_bytes == 0 {
+        if dropped_bytes == 0 {
             return false;
         }
-        let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.lock_queue();
         if state.closed {
             return false;
         }
         push_backlog_gap_locked(&mut state, at_ms, dropped_bytes);
-        cv.notify_one();
+        self.shared.queued.notify_one();
         true
     }
 
@@ -1718,26 +1936,22 @@ impl WalHandle {
     /// when the queue is empty. Rejects empty/oversized blobs or writes after worker close without
     /// poisoning the background worker.
     pub fn write_blob(&self, encoding: ImageEncoding, bytes: Vec<u8>) -> bool {
-        if self.is_failed() {
-            return false;
-        }
         if bytes.len() as u64 > self.max_blob {
             return false;
         }
         let Ok(blob) = WalBlob::new(encoding, bytes) else {
             return false;
         };
-        let cost = blob.bytes().len();
-        let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cost = blob.bytes().len().saturating_add(QUEUED_COMMAND_BYTES);
+        let mut state = self.shared.lock_queue();
         if state.closed || !try_reserve_blob_backlog(&mut state.queued_bytes, cost, self.max_backlog) {
             return false;
         }
         state.next_blob_seq = state.next_blob_seq.saturating_add(1);
         let seq = state.next_blob_seq;
-        self.submitted_blob_seq.store(seq, Ordering::Release);
+        self.shared.submitted_blob_seq.store(seq, Ordering::Release);
         state.queue.push_back((cost, WorkerCmd::Blob { seq, blob }));
-        cv.notify_one();
+        self.shared.queued.notify_one();
         true
     }
 
@@ -1746,12 +1960,8 @@ impl WalHandle {
     /// waiting for the next keyframe. Replaces a set still queued last; otherwise takes a control
     /// slot ([`MAX_CONTROL_QUEUE_LEN`]), returning `false` if none is free.
     pub fn set_live_blobs(&self, live: impl IntoIterator<Item = BlobHash>) -> bool {
-        if self.is_failed() {
-            return false;
-        }
         let live: HashSet<BlobHash> = live.into_iter().collect();
-        let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.lock_queue();
         if state.closed {
             return false;
         }
@@ -1763,23 +1973,19 @@ impl WalHandle {
             return false;
         }
         state.queue.push_back((0, WorkerCmd::LiveBlobs(live)));
-        cv.notify_one();
+        self.shared.queued.notify_one();
         true
     }
 
     /// Enqueues an explicit active-segment seal (never starved by output queue length).
     pub fn seal(&self) -> bool {
-        if self.is_failed() {
-            return false;
-        }
-        let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.lock_queue();
         if state.closed {
             return false;
         }
         state.tail_run.bytes = 0;
         state.queue.push_back((0, WorkerCmd::Seal));
-        cv.notify_one();
+        self.shared.queued.notify_one();
         true
     }
 
@@ -1797,36 +2003,18 @@ impl WalHandle {
         }
         let (tx, rx) = mpsc::sync_channel(1);
         {
-            let (lock, cv) = &*self.shared;
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if self.done.load(Ordering::Acquire) {
+            let mut state = self.shared.lock_queue();
+            if self.shared.done.load(Ordering::Acquire) {
                 return Err(WalError::WorkerClosed);
             }
             state.queue.push_back((0, WorkerCmd::FlushBarrier(tx)));
-            cv.notify_one();
+            self.shared.queued.notify_one();
         }
-        let deadline = Instant::now().checked_add(timeout);
-        loop {
-            let slice = match deadline {
-                Some(dl) => {
-                    let rem = dl.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        return Err(WalError::Timeout);
-                    }
-                    rem.min(Duration::from_millis(25))
-                }
-                None => Duration::from_millis(25),
-            };
-            match rx.recv_timeout(slice) {
-                Ok(Ok(())) => return Ok(()),
-                Ok(Err(msg)) => return Err(WalError::Io(std::io::Error::other(msg))),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(WalError::WorkerClosed),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if self.done.load(Ordering::Acquire) {
-                        return Err(WalError::WorkerClosed);
-                    }
-                }
-            }
+        match rx.recv_timeout(timeout) {
+            Ok(flushed) => flushed.map_err(|msg| WalError::Io(std::io::Error::other(msg))),
+            // A worker that ends lets go of what is still queued.
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(WalError::WorkerClosed),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(WalError::Timeout),
         }
     }
 
@@ -1866,10 +2054,9 @@ impl WalHandle {
             ws.mark_finishing();
         }
         {
-            let (lock, cv) = &*self.shared;
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.shared.lock_queue();
             state.closed = true;
-            cv.notify_all();
+            self.shared.queued.notify_all();
         }
         if let Some(handle) = self.thread.take() {
             reaper.reap(handle);
@@ -1878,76 +2065,40 @@ impl WalHandle {
 
     #[cfg(test)]
     pub(crate) fn mark_closed_for_test(&self) {
-        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.shared.lock_queue().closed = true;
+    }
+
+    /// A handle to a thread that runs `work` in place of the worker.
+    #[cfg(test)]
+    fn spawn_test(work: impl FnOnce() + Send + 'static) -> Self {
+        let shared = Arc::new(Shared::default());
+        let exit = WorkerExit { shared: Arc::clone(&shared), wake: || {} };
+        let thread = thread::spawn(move || {
+            let _exit = exit;
+            work();
+        });
+        Self { shared, max_backlog: 1024, max_blob: MAX_BLOB_FILE_BYTES, writer_state: None, thread: Some(thread) }
     }
 
     #[cfg(test)]
     pub(crate) fn spawn_test_blocked(release: mpsc::Receiver<()>) -> Self {
-        let shared = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
-        let failed = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let rollover_needed = Arc::new(AtomicBool::new(false));
-        let worker_done = Arc::clone(&done);
-        let thread = thread::spawn(move || {
-            let _done_guard = DoneGuard(worker_done);
+        Self::spawn_test(move || {
             let _ = release.recv_timeout(Duration::from_secs(2));
-        });
-        Self {
-            shared,
-            failed,
-            done,
-            rollover_needed,
-            has_refused_live_blobs: Arc::new(AtomicBool::new(false)),
-            refused_live_blobs: Arc::new(Mutex::new(RefusedBlobState::default())),
-            live_blob_headroom_freed: Arc::new(AtomicBool::new(false)),
-            submitted_blob_seq: AtomicU64::new(0),
-            completed_blob_seq: Arc::new(AtomicU64::new(0)),
-            max_backlog: 1024,
-            max_blob: MAX_BLOB_FILE_BYTES,
-            writer_state: None,
-            thread: Some(thread),
-        }
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn spawn_test_panicking() -> Self {
-        let shared = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
-        let failed = Arc::new(AtomicBool::new(false));
-        let done = Arc::new(AtomicBool::new(false));
-        let rollover_needed = Arc::new(AtomicBool::new(false));
-        let worker_done = Arc::clone(&done);
-        let thread = thread::spawn(move || {
-            let _done_guard = DoneGuard(worker_done);
-            panic!("simulated wal worker panic");
-        });
-        Self {
-            shared,
-            failed,
-            done,
-            rollover_needed,
-            has_refused_live_blobs: Arc::new(AtomicBool::new(false)),
-            refused_live_blobs: Arc::new(Mutex::new(RefusedBlobState::default())),
-            live_blob_headroom_freed: Arc::new(AtomicBool::new(false)),
-            submitted_blob_seq: AtomicU64::new(0),
-            completed_blob_seq: Arc::new(AtomicU64::new(0)),
-            max_backlog: 1024,
-            max_blob: MAX_BLOB_FILE_BYTES,
-            writer_state: None,
-            thread: Some(thread),
-        }
+        Self::spawn_test(|| panic!("simulated wal worker panic"))
     }
 
     fn push_control(&self, cmd: WorkerCmd) -> bool {
-        if self.is_failed() {
-            return false;
-        }
-        let (lock, cv) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.shared.lock_queue();
         if !try_reserve_control_slot(state.closed, &mut state.control_queued) {
             return false;
         }
         state.queue.push_back((0, cmd));
-        cv.notify_one();
+        self.shared.queued.notify_one();
         true
     }
 
@@ -1956,10 +2107,9 @@ impl WalHandle {
             ws.mark_finishing();
         }
         {
-            let (lock, cv) = &*self.shared;
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.shared.lock_queue();
             state.closed = true;
-            cv.notify_all();
+            self.shared.queued.notify_all();
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -1973,19 +2123,27 @@ impl Drop for WalHandle {
     }
 }
 
+/// Creates the segment file at `path` holding `keyframe`, on the disk once this returns. A file
+/// already there is one a start that failed could not take away: no other has its ID.
+fn write_new_segment(path: &Path, keyframe: &[u8]) -> Result<File, WalError> {
+    remove_file_if_present(path)?;
+    let mut file = create_private_append_file(path)?;
+    file.write_all(keyframe)?;
+    file.sync_data()?;
+    Ok(file)
+}
+
 pub(crate) fn remove_file_if_present(path: &Path) -> Result<(), WalError> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(WalError::Io(err)),
-    }
+    unless_missing(fs::remove_file(path))?;
+    Ok(())
 }
 
 fn blob_hash_bytes_in(blob_files: &BlobFiles, hash: BlobHash) -> u64 {
     blob_files.get(&hash).map_or(0, |files| files.iter().fold(0u64, |acc, &(_, len)| acc.saturating_add(len)))
 }
 
-fn cap_keyframe_blobs_with(blob_files: &BlobFiles, cap: u64, raw_refs: BTreeSet<BlobHash>) -> BTreeSet<BlobHash> {
+/// Of `raw_refs`, in order, those whose files fit in `cap` together.
+fn cap_keyframe_blobs_with(blob_files: &BlobFiles, cap: u64, raw_refs: Vec<BlobHash>) -> BTreeSet<BlobHash> {
     let mut total = 0u64;
     let mut kept = BTreeSet::new();
     for hash in raw_refs {

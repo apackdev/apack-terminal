@@ -9,8 +9,11 @@ use apack_core::marks::MarksMode;
 use apack_core::session::{SessionEffect, SessionMachine, StreamAttachmentId};
 use apack_core::time::{TimestampMs, WallMs};
 use apack_core::vt::{AnchorId, AnchorPos, MAX_ANCHORS, VtEngine, VtEvent};
+use apack_proto::MAX_STRING_BYTES;
 use apack_proto::messages::{BrokerMsg, ClientMsg};
-use apack_proto::types::{CellPx, GridSize, NonZeroStreamId, RequestId, ResizePolicy, SessionId, SubFlags};
+use apack_proto::types::{
+    CellPos, CellPx, CellSpan, GridSize, NonZeroStreamId, RequestId, ResizePolicy, SessionId, SubFlags, TextCursor,
+};
 
 use crate::{GhosttyConfig, GhosttyEngine};
 
@@ -72,8 +75,8 @@ impl Shell {
     }
 
     fn output(&mut self, command_id: u64) -> Option<String> {
-        match self.ask(ClientMsg::CommandOutput { command_id }).pop() {
-            Some(BrokerMsg::CommandOutputReply { text }) => text,
+        match self.ask(ClientMsg::CommandOutput { command_id, from: None }).pop() {
+            Some(BrokerMsg::CommandOutputReply { text, .. }) => text,
             other => panic!("{other:?}"),
         }
     }
@@ -282,4 +285,55 @@ fn an_engine_holds_a_bounded_number_of_anchors_and_never_drops_one_it_was_asked_
     vt.feed(b"\x1b]133;A\x07", &mut events);
     assert!(anchors(&events)[0] > *flood.last().unwrap(), "an id is given once");
     assert_eq!(vt.anchor_pos(kept[0]), None);
+}
+
+/// A client reads all of a long output by asking again for the rest, each of the three ways to ask.
+#[test]
+fn text_longer_than_a_reply_is_read_page_by_page() {
+    let mut shell = Shell::with_history(120, 10, 40_000);
+    let lines: Vec<String> = (0..24_000).map(|n| format!("{n} {}", "日本é ".repeat(n % 23))).collect();
+    let printed = lines.iter().map(|line| line.trim_end()).collect::<Vec<_>>().join("\n");
+    shell.prints(format!("before\r\n\x1b]133;C\x07{}\r\n\x1b]133;D;0\x07after", lines.join("\r\n")));
+
+    let meta = shell.0.vt().meta();
+    assert_eq!((meta.oldest_line(), meta.epoch), (0, 1));
+    let last = CellPos { line: meta.total_lines() - 1, col: 119 };
+    let whole = CellSpan { start: CellPos { line: 0, col: 0 }, end: last };
+    let mut page = |msg| match shell.ask(msg).pop() {
+        Some(BrokerMsg::TextReply { text, next }) => (text, next),
+        Some(BrokerMsg::CommandOutputReply { text: Some(text), next }) => {
+            assert!(next.is_none_or(|next| next.epoch == 1));
+            (text, next.map(|next| next.pos))
+        }
+        other => panic!("{other:?}"),
+    };
+    let mut read = |ask: &dyn Fn(Option<CellPos>) -> ClientMsg| {
+        let mut pages = Vec::new();
+        let mut from = None;
+        loop {
+            let (text, next) = page(ask(from));
+            assert!(text.len() <= MAX_STRING_BYTES);
+            pages.push(text);
+            if next.is_none() {
+                return pages;
+            }
+            from = next;
+        }
+    };
+
+    let output =
+        read(&|from| ClientMsg::CommandOutput { command_id: 1, from: from.map(|pos| TextCursor { epoch: 1, pos }) });
+    assert!(output.len() > 2 && output.concat() == printed);
+
+    let text =
+        read(&|from| ClientMsg::TextOf { span: CellSpan { start: from.unwrap_or(whole.start), ..whole }, epoch: 1 });
+    assert!(text.len() > 2 && text.concat() == format!("before\n{printed}\nafter"));
+
+    let block = read(&|from| ClientMsg::TextOfRect {
+        span: CellSpan { start: CellPos { line: from.map_or(0, |next| next.line), col: 0 }, end: last },
+        epoch: 1,
+    });
+    // A block has a line for each row, and rows that wrap are not joined
+    let rows = shell.0.vt().text_of_rect(whole, usize::MAX);
+    assert!(block.len() > 2 && block.concat() == rows && rows.lines().count() > 24_002);
 }

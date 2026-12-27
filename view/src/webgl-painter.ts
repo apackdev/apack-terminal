@@ -255,6 +255,7 @@ const UNIT_QUAD = new Float32Array([
 
 interface ImageTextureEntry {
   readonly texture: WebGLTexture
+  /** Of the picture it was made from, which is larger than the texture when no texture can be that large */
   readonly width: number
   readonly height: number
   readonly byteSize: number
@@ -482,7 +483,7 @@ export class WebGL2AtlasPainter implements Painter {
     gl.useProgram(this.program)
     gl.bindVertexArray(this.vao)
     gl.uniform2f(this.uViewportPx, viewportW, viewportH)
-    gl.uniform1f(this.uOffsetPx, scene.offset * cellHeight)
+    gl.uniform1f(this.uOffsetPx, snapped(scene.offset * cellHeight, this.pixelRatio))
     gl.uniform1f(this.uCellWidth, cellWidth)
     gl.uniform1f(this.uPixelRatio, this.pixelRatio)
     gl.uniform1i(this.uAtlas, 0)
@@ -1101,7 +1102,10 @@ export class WebGL2AtlasPainter implements Painter {
     }
     if (typeof SVGImageElement !== 'undefined' && picture instanceof SVGImageElement) return null
     if (dims.width <= 0 || dims.height <= 0) return null
-    if (dims.width > this.maxTextureSize || dims.height > this.maxTextureSize) return null
+    // One larger than a texture can be is uploaded as large as one can.
+    const scale = Math.min(1, this.maxTextureSize / dims.width, this.maxTextureSize / dims.height)
+    const width = Math.max(1, Math.floor(dims.width * scale))
+    const height = Math.max(1, Math.floor(dims.height * scale))
 
     // Reclaim any closed or GC'd image textures before allocating/evicting live GPU textures.
     this.sweepDeadImageTextures()
@@ -1109,7 +1113,9 @@ export class WebGL2AtlasPainter implements Painter {
     const gl = this.gl
     const tex = gl.createTexture()
     if (!tex) return null
+    let smaller: HTMLCanvasElement | null = null
     try {
+      if (scale < 1) smaller = resized(picture, dims, width, height)
       gl.activeTexture(gl.TEXTURE0)
       gl.bindTexture(gl.TEXTURE_2D, tex)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
@@ -1117,13 +1123,16 @@ export class WebGL2AtlasPainter implements Painter {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1)
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, picture as TexImageSource)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, smaller ?? (picture as TexImageSource))
     } catch {
       gl.deleteTexture(tex)
       return null
+    } finally {
+      // The canvas holds its pixels until it is collected or has none.
+      if (smaller) smaller.width = 0
     }
 
-    const byteSize = Math.max(4, dims.width * dims.height * 4)
+    const byteSize = width * height * 4
     const sourceRef = typeof WeakRef === 'function' ? new WeakRef(picture) : null
     const entry: ImageTextureEntry = { texture: tex, width: dims.width, height: dims.height, byteSize, sourceRef }
     this.imageTextures.set(key, entry)
@@ -1211,6 +1220,22 @@ export class WebGL2AtlasPainter implements Painter {
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, this.instanceCount)
     this.drawCallsLastFrame += 1
   }
+}
+
+/** `picture` drawn on a canvas of `width` by `height`. */
+function resized(
+  picture: CanvasImageSource,
+  from: { readonly width: number; readonly height: number },
+  width: number,
+  height: number,
+): HTMLCanvasElement {
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('This canvas has no 2D context to draw an image on')
+  context.drawImage(picture, 0, 0, from.width, from.height, 0, 0, width, height)
+  return canvas
 }
 
 function glyphKey(text: string, cells: number, bold: boolean, italic: boolean): string {

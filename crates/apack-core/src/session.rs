@@ -14,15 +14,15 @@ use core::num::NonZeroU64;
 
 use apack_proto::messages::{BrokerMsg, ClientMsg, FrameUpdate};
 use apack_proto::types::{
-    CellPos, CellPx, CellSpan, CommandRecord, CursorState, ErrorCode, GridSize, MarksKey, NonZeroStreamId, PackedRow,
-    PasteOutcome, ProgressState, RequestId, ResizePolicy, SessionId, SignalTarget, StatusRecord, StreamId, SubFlags,
-    ViewModes, ViewportHint, WaitCondition, WaitOutcome,
+    CellPos, CellPx, CellSpan, CommandOutcome, CommandRecord, CursorState, ErrorCode, GridSize, MarksKey,
+    NonZeroStreamId, PackedRow, PasteOutcome, ProgressState, RecordingState, RequestId, ResizePolicy, SessionId,
+    SignalTarget, StatusRecord, StreamId, SubFlags, TextCursor, ViewModes, ViewportHint, WaitCondition, WaitOutcome,
 };
-use apack_proto::{BULK_CHUNK_BYTES, MAX_ROWS_PER_FETCH, MAX_SEARCH_MATCHES, MAX_STRING_BYTES};
+use apack_proto::{BULK_CHUNK_BYTES, MAX_COMMANDS, MAX_ROWS_PER_FETCH, MAX_SEARCH_MATCHES, MAX_STRING_BYTES};
 
 use crate::flow::OutboundPriority;
 use crate::lease::ConnId;
-use crate::marks::{MarkEffect, MarksMode, MarksTracker};
+use crate::marks::{MarkEffect, MarksMode, MarksTracker, TrackedCommand};
 use crate::status::{StatusEffect, StatusTable};
 use crate::time::{TimerId, TimerWheel, TimestampMs, WallMs};
 use crate::vt::{DirtyViewport, PasteEncode, VtEngine, VtEvent, VtSnapshotMeta};
@@ -182,6 +182,7 @@ enum SessionTimer {
     SearchFlush,
     TextWaitFlush,
     WaitTimeout,
+    Resend,
 }
 
 #[derive(Debug)]
@@ -280,28 +281,20 @@ struct SearchWatch {
 }
 
 impl SearchWatch {
-    fn new(
-        query: String,
-        case_sensitive: bool,
-        epoch: u64,
-        last_oldest_line: u64,
-        matches: &[CellSpan],
-        truncated: bool,
-    ) -> Self {
-        let mut watch = Self {
+    /// A watch with everything still to be found ([`Self::refresh`]).
+    fn new(query: String, case_sensitive: bool) -> Self {
+        Self {
             query,
             case_sensitive,
-            epoch,
-            last_oldest_line,
-            needs_full_refresh: false,
+            epoch: 0,
+            last_oldest_line: 0,
+            needs_full_refresh: true,
             was_truncated: false,
             dirty_range: None,
             line_counts: BTreeMap::new(),
             spanning_matches: BTreeMap::new(),
             total_matches: 0,
-        };
-        watch.reset_counts_from(matches, truncated);
-        watch
+        }
     }
 
     fn reset_counts_from(&mut self, matches: &[CellSpan], truncated: bool) {
@@ -309,18 +302,19 @@ impl SearchWatch {
         self.line_counts.clear();
         self.spanning_matches.clear();
         self.total_matches = 0;
-        for span in matches {
-            self.spanning_matches
-                .entry(span.start.line)
-                .and_modify(|end| *end = (*end).max(span.end.line))
-                .or_insert(span.end.line);
+        if !truncated {
+            self.count(matches);
         }
-        if truncated {
-            return;
-        }
+    }
+
+    fn count(&mut self, matches: &[CellSpan]) {
+        self.total_matches += matches.len();
         for span in matches {
             *self.line_counts.entry(span.start.line).or_insert(0) += 1;
-            self.total_matches += 1;
+            if span.end.line != span.start.line {
+                let end = self.spanning_matches.entry(span.start.line).or_insert(span.end.line);
+                *end = (*end).max(span.end.line);
+            }
         }
     }
 
@@ -350,47 +344,38 @@ impl SearchWatch {
     /// Returns `true` if total matches remain `<= MAX_SEARCH_MATCHES`; returns `false` if the
     /// cap is exceeded and the caller must promote to an authoritative full `SearchMatches`.
     fn try_apply_delta(&mut self, from: u64, to: u64, added: &[CellSpan], delta_truncated: bool) -> bool {
-        if delta_truncated {
-            self.was_truncated = true;
-            self.line_counts.clear();
-            self.spanning_matches.clear();
-            self.total_matches = 0;
+        let removed: usize = self.line_counts.range(from..to).map(|(_, &count)| count as usize).sum();
+        let kept = self.total_matches - removed;
+        if delta_truncated || kept + added.len() > MAX_SEARCH_MATCHES {
             return false;
         }
-        let mut removed = 0usize;
-        let old_keys: Vec<u64> = self
-            .line_counts
-            .range(from..to)
-            .map(|(&line, &count)| {
-                removed = removed.saturating_add(count as usize);
-                line
-            })
-            .collect();
-        let next_total = self.total_matches.saturating_sub(removed).saturating_add(added.len());
-        if next_total > MAX_SEARCH_MATCHES {
-            self.was_truncated = true;
-            self.line_counts.clear();
-            self.spanning_matches.clear();
-            self.total_matches = 0;
-            return false;
-        }
-        for key in old_keys {
-            self.line_counts.remove(&key);
-        }
-        let old_span_keys: Vec<u64> = self.spanning_matches.range(from..to).map(|(&line, _)| line).collect();
-        for key in old_span_keys {
-            self.spanning_matches.remove(&key);
-        }
-        for span in added {
-            *self.line_counts.entry(span.start.line).or_insert(0) += 1;
-            self.spanning_matches
-                .entry(span.start.line)
-                .and_modify(|end| *end = (*end).max(span.end.line))
-                .or_insert(span.end.line);
-        }
-        self.total_matches = next_total;
+        self.line_counts.retain(|line, _| !(from..to).contains(line));
+        self.spanning_matches.retain(|line, _| !(from..to).contains(line));
+        self.total_matches = kept;
+        self.count(added);
         true
     }
+
+    /// Searches the whole terminal and starts counting again from what it finds.
+    fn refresh<V: VtEngine>(&mut self, vt: &V, meta: &VtSnapshotMeta) -> BrokerMsg {
+        let (oldest, total_lines) = (meta.oldest_line(), meta.total_lines());
+        let (matches, truncated) = search_capped(vt, oldest, total_lines, &self.query, self.case_sensitive);
+        self.epoch = meta.epoch;
+        self.last_oldest_line = oldest;
+        self.needs_full_refresh = false;
+        self.dirty_range = None;
+        self.reset_counts_from(&matches, truncated);
+        BrokerMsg::SearchMatches { epoch: meta.epoch, matches, truncated }
+    }
+}
+
+/// The matches of `query` in lines `[from, to)`, at most the newest [`MAX_SEARCH_MATCHES`], and whether there are more.
+fn search_capped<V: VtEngine>(vt: &V, from: u64, to: u64, query: &str, case_sensitive: bool) -> (Vec<CellSpan>, bool) {
+    let mut matches = Vec::new();
+    let truncated = vt.search_lines(from, to, query, case_sensitive, MAX_SEARCH_MATCHES, &mut matches);
+    let excess = matches.len().saturating_sub(MAX_SEARCH_MATCHES);
+    matches.drain(..excess);
+    (matches, truncated || excess > 0)
 }
 
 #[derive(Debug)]
@@ -426,6 +411,7 @@ pub struct RestoreKeyframe {
 #[derive(Debug)]
 pub struct Replay {
     prev_title: String,
+    prev_cwd: Option<String>,
     min_epoch: u64,
     emit_status_events: bool,
 }
@@ -447,7 +433,7 @@ pub enum ReplayFinish {
     },
 }
 
-/// One ordered WAL tail record replayed through [`SessionMachine::restore_from_replay`].
+/// One ordered WAL tail record replayed through [`SessionMachine::replay_record`].
 #[derive(Debug, Clone)]
 pub enum ReplayRecord<'a> {
     /// Raw PTY output slice emitted at `at_ms`.
@@ -487,8 +473,15 @@ pub struct SessionMachine<V: VtEngine> {
     marks: MarksTracker,
     statuses: StatusTable,
     timers: TimerWheel<SessionTimer>,
+    /// When the latest feed or timer poll was, for a timer that a client message sets: it carries no time.
+    now: TimestampMs,
     sync_hold: Option<TimerId>,
+    /// Since when the views have not been free to be sent: what caps holds that follow each other with no
+    /// chance to send between them at [`SYNC_HOLD_MAX_MS`] together.
     sync_hold_started: Option<TimestampMs>,
+    /// When the latest feed was, if it ended with the views free to be sent. They are sent only once all that
+    /// was read at once is fed, which can take several feeds: those share their time.
+    fed_free: Option<TimestampMs>,
     search_flush_timer: Option<TimerId>,
     text_wait_flush_timer: Option<TimerId>,
     viewport_seq: u64,
@@ -501,61 +494,53 @@ pub struct SessionMachine<V: VtEngine> {
     waiters: Vec<Waiter>,
     pty_write_queue: VecDeque<u8>,
     max_pty_write_bytes: usize,
-    /// State-replacing events held while one VT feed is processed (`Some` only inside a feed).
-    turn_events: Option<TurnEvents>,
-    /// Per-kind rate limit on bursty push events.
+    /// The state `SUB_EVENTS` subscribers have not been told of.
+    unsent: UnsentState,
+    /// Set while [`Self::unsent`] holds what [`Self::bursts`] refused, for the end of its window.
+    resend_timer: Option<TimerId>,
+    /// Ids of the statuses clients know of: those sent, or in the table when one attached, and not told
+    /// cleared since. Every one is in the table when a feed ends, so at most `MAX_STATUSES`.
+    announced_statuses: BTreeSet<String>,
+    /// Rate limit on push events.
     bursts: BurstLimiter,
     /// Bursty push events dropped by [`Self::bursts`] over the session's life.
     dropped_events: u64,
+    /// Whether the session's output is reaching its recording, as last told ([`Self::set_recording`]).
+    recording: RecordingState,
 }
 
-/// State-replacing push events raised during one VT feed, of which only the latest of each is sent
-/// when the feed ends: a title, progress, working directory or program status that is replaced in the
-/// same turn was never on screen, so sending it is cost with nothing to show for it.
+/// State that has changed and that `SUB_EVENTS` subscribers have not been told of. It says what changed,
+/// and the value is read when it is sent, so a client that applies the events ends up with the session's
+/// own state however many changes were never sent.
 ///
-/// Status IDs that did not exist before the turn (`!pre_existing.contains(id)`) and are cleared or
-/// evicted within the same turn are dropped completely rather than emitting spurious
-/// `ProgramStatusCleared` messages, bounding `statuses.len()` to `<= 2 * MAX_STATUSES`.
+/// What one VT feed changes is sent when the feed ends: a title, progress, working directory or program
+/// status that is replaced in the same feed was never on screen, so sending it is cost with nothing to
+/// show for it. Command events are sent as they come. What [`BurstLimiter`] refuses stays here until its
+/// window ends ([`SessionTimer::Resend`]).
 #[derive(Debug, Default)]
-struct TurnEvents {
-    title: Option<BrokerMsg>,
-    cwd: Option<BrokerMsg>,
-    progress: Option<BrokerMsg>,
-    pre_existing_statuses: BTreeSet<String>,
-    /// Latest `ProgramStatus` / `ProgramStatusCleared` per status id.
-    statuses: BTreeMap<String, BrokerMsg>,
+struct UnsentState {
+    title: bool,
+    cwd: bool,
+    /// The latest report itself, which the session keeps nowhere else.
+    progress: Option<(ProgressState, Option<u8>)>,
+    /// Ids updated or cleared: only ids that are in the table or that clients know of, so at most twice
+    /// `MAX_STATUSES`.
+    statuses: BTreeSet<String>,
+    /// Ids of the commands whose events were refused and of every later one, which waits its turn behind
+    /// them. At most the newest `MAX_COMMANDS`, which are all the session keeps.
+    commands: BTreeSet<u64>,
 }
 
-impl TurnEvents {
-    fn with_existing_statuses<'a>(existing: impl Iterator<Item = &'a str>) -> Self {
-        Self { pre_existing_statuses: existing.map(String::from).collect(), ..Self::default() }
+impl UnsentState {
+    fn is_empty(&self) -> bool {
+        !self.title && !self.cwd && self.progress.is_none() && self.statuses.is_empty() && self.commands.is_empty()
     }
 
-    /// Holds `msg` if it replaces state, returning it back otherwise.
-    fn hold(&mut self, msg: BrokerMsg) -> Option<BrokerMsg> {
-        match msg {
-            BrokerMsg::Title { .. } => self.title = Some(msg),
-            BrokerMsg::CwdChanged { .. } => self.cwd = Some(msg),
-            BrokerMsg::Progress { .. } => self.progress = Some(msg),
-            BrokerMsg::ProgramStatus(ref rec) => {
-                let id = rec.id.clone();
-                self.statuses.insert(id, msg);
-            }
-            BrokerMsg::ProgramStatusCleared { ref id } => {
-                if self.pre_existing_statuses.contains(id) {
-                    let id = id.clone();
-                    self.statuses.insert(id, msg);
-                } else {
-                    self.statuses.remove(id);
-                }
-            }
-            other => return Some(other),
+    fn hold_command(&mut self, id: u64) {
+        self.commands.insert(id);
+        if self.commands.len() > MAX_COMMANDS {
+            self.commands.pop_first();
         }
-        None
-    }
-
-    fn into_messages(self) -> impl Iterator<Item = BrokerMsg> {
-        self.title.into_iter().chain(self.cwd).chain(self.progress).chain(self.statuses.into_values())
     }
 }
 
@@ -565,7 +550,7 @@ impl TurnEvents {
 pub const MAX_EVENT_BYTES_PER_WINDOW: usize = 2 << 20;
 
 /// Maximum unvouched (`MarksMode::Claimed`) command-lifecycle push events broadcast per
-/// [`BURST_EVENT_WINDOW_MS`].
+/// [`BURST_EVENT_WINDOW_MS`]. The commands past it are sent in the windows that follow, each as it is then.
 pub const MAX_UNVOUCHED_CMD_EVENTS_PER_WINDOW: u32 = 64;
 
 /// Bursty push event kinds rate-limited per session.
@@ -596,6 +581,11 @@ impl BurstLimiter {
             self.unvouched_cmds = 0;
             self.event_bytes = 0;
         }
+    }
+
+    /// When what was refused last may be tried again.
+    fn window_end(&self) -> Option<TimestampMs> {
+        self.window_start.map(|start| start.saturating_add(BURST_EVENT_WINDOW_MS))
     }
 
     fn admit(&mut self, kind: BurstKind, bytes: usize, now: TimestampMs) -> bool {
@@ -668,8 +658,10 @@ impl<V: VtEngine> SessionMachine<V> {
             marks: MarksTracker::new(marks_mode),
             statuses: StatusTable::new(),
             timers: TimerWheel::new(),
+            now: TimestampMs::from_millis(0),
             sync_hold: None,
             sync_hold_started: None,
+            fed_free: None,
             search_flush_timer: None,
             text_wait_flush_timer: None,
             viewport_seq: 0,
@@ -682,9 +674,12 @@ impl<V: VtEngine> SessionMachine<V> {
             waiters: Vec::new(),
             pty_write_queue: VecDeque::new(),
             max_pty_write_bytes,
-            turn_events: None,
+            unsent: UnsentState::default(),
+            resend_timer: None,
+            announced_statuses: BTreeSet::new(),
             bursts: BurstLimiter::default(),
             dropped_events: 0,
+            recording: RecordingState::Off,
         }
     }
 
@@ -781,27 +776,9 @@ impl<V: VtEngine> SessionMachine<V> {
         self.current_cell_px
     }
 
-    /// Creates a new [`SessionMachine`] directly from a hydrated WAL keyframe engine and tail records
-    /// without allocating a throwaway VT engine first.
-    pub fn from_replay(
-        id: SessionId,
-        vt: V,
-        resize_policy: ResizePolicy,
-        keyframe: RestoreKeyframe,
-        tail: &[ReplayRecord<'_>],
-    ) -> Self {
-        let mut ignored = Vec::new();
-        let (mut machine, replay) = Self::replaying(id, vt, resize_policy, keyframe);
-        for rec in tail {
-            machine.replay_record(rec);
-        }
-        machine.finish_replay(replay, ReplayFinish::Historical, &mut ignored);
-        machine
-    }
-
     /// Creates a new [`SessionMachine`] from a hydrated WAL keyframe engine, its tail still to be
-    /// replayed ([`Self::replay_output_with`], [`Self::replay_record`]) and the replay finished
-    /// ([`Self::finish_replay`]): [`Self::from_replay`] a record (or part of one) at a time.
+    /// replayed ([`Self::replay_output_with`], [`Self::replay_record`]), a record (or part of one) at a
+    /// time, and the replay finished ([`Self::finish_replay`]).
     pub fn replaying(id: SessionId, vt: V, resize_policy: ResizePolicy, keyframe: RestoreKeyframe) -> (Self, Replay) {
         let mut machine = Self::new(id, vt, resize_policy, keyframe.marks_mode, keyframe.cell_px);
         let mut ignored = Vec::new();
@@ -810,28 +787,10 @@ impl<V: VtEngine> SessionMachine<V> {
         (machine, replay)
     }
 
-    /// Transactionally replaces the VT engine from a WAL keyframe and replays `tail` through
-    /// `SessionMachine` (enforcing monotonic `epoch >= prev_epoch + 1`, resetting/hydrating
-    /// `MarksTracker` & `StatusTable`, refreshing all `SearchWatch`es, and forcing `needs_full_sync`
-    /// across all attached `SUB_VIEW` subscribers).
-    pub fn restore_from_replay(
-        &mut self,
-        fresh_vt: V,
-        keyframe: RestoreKeyframe,
-        tail: &[ReplayRecord<'_>],
-        emit_status_events: bool,
-        effects: &mut Vec<SessionEffect>,
-    ) {
-        let replay = self.restore_replaying(fresh_vt, keyframe, emit_status_events, effects);
-        for rec in tail {
-            self.replay_record(rec);
-        }
-        self.finish_replay(replay, ReplayFinish::Historical, effects);
-    }
-
-    /// [`Self::restore_from_replay`] with the tail still to be replayed ([`Self::replay_output_with`],
-    /// [`Self::replay_record`]) and the replay finished ([`Self::finish_replay`]), a record (or part
-    /// of one) at a time: the engine is replaced and the keyframe's marks and statuses applied now.
+    /// Replaces the VT engine from a WAL keyframe (enforcing monotonic `epoch >= prev_epoch + 1`) and
+    /// resets/hydrates `MarksTracker` & `StatusTable` now, with the tail still to be replayed
+    /// ([`Self::replay_output_with`], [`Self::replay_record`]), a record (or part of one) at a time, and
+    /// the replay finished ([`Self::finish_replay`]).
     pub fn restore_replaying(
         &mut self,
         mut fresh_vt: V,
@@ -864,6 +823,7 @@ impl<V: VtEngine> SessionMachine<V> {
         effects: &mut Vec<SessionEffect>,
     ) -> Replay {
         let prev_title = core::mem::take(&mut self.title);
+        let prev_cwd = self.marks.last_cwd().map(String::from);
 
         self.marks.restore_from_keyframe(
             keyframe.marks_mode,
@@ -877,9 +837,10 @@ impl<V: VtEngine> SessionMachine<V> {
         let mut cleared_statuses = Vec::new();
         self.statuses.clear_all(&mut cleared_statuses);
         if emit_status_events {
-            self.apply_status_effects(cleared_statuses, None, None, effects);
+            self.apply_status_effects(cleared_statuses, None, effects);
+            self.send_unsent_statuses(None, effects);
         }
-        Replay { prev_title, min_epoch, emit_status_events }
+        Replay { prev_title, prev_cwd, min_epoch, emit_status_events }
     }
 
     /// Replays one tail record through `SessionMachine` (driving VT, marks, statuses, and title
@@ -980,7 +941,7 @@ impl<V: VtEngine> SessionMachine<V> {
 
     /// Finishes a replay begun by [`Self::replaying`] or [`Self::restore_replaying`]: settles
     /// statuses, atomically transitions marks/statuses into live mode when `finish` is
-    /// [`ReplayFinish::Live`], announces the title and statuses when asked to, keeps the epoch past
+    /// [`ReplayFinish::Live`], announces the title, directory and statuses when asked to, keeps the epoch past
     /// the one replaced, forces a full sync on every view, refreshes every search watch, marks
     /// views dirty, and re-evaluates pending waiters.
     pub fn finish_replay(&mut self, replay: Replay, finish: ReplayFinish, effects: &mut Vec<SessionEffect>) {
@@ -992,12 +953,10 @@ impl<V: VtEngine> SessionMachine<V> {
         }
 
         if replay.emit_status_events {
-            if self.title != replay.prev_title {
-                self.broadcast_event(BrokerMsg::Title { title: self.title.clone() }, effects);
-            }
-            for rec in self.statuses.all() {
-                self.broadcast_event(BrokerMsg::ProgramStatus(Box::new(rec)), effects);
-            }
+            self.unsent.title |= self.title != replay.prev_title;
+            self.unsent.cwd |= self.marks.last_cwd() != replay.prev_cwd.as_deref();
+            self.unsent.statuses.extend(self.statuses.ids().map(String::from));
+            self.send_unsent(None, effects);
         }
 
         // Guarantee monotonic epoch even if `fresh_vt` started below `min_epoch`.
@@ -1009,15 +968,12 @@ impl<V: VtEngine> SessionMachine<V> {
             view.scroll_delta = 0;
         }
 
-        let new_epoch = self.vt.meta().epoch;
         if !self.searches.is_empty() {
             if let Some(tid) = self.search_flush_timer.take() {
                 self.timers.cancel(tid);
             }
             for watch in self.searches.values_mut() {
-                watch.epoch = new_epoch;
                 watch.needs_full_refresh = true;
-                watch.dirty_range = None;
             }
             self.flush_searches(effects);
         }
@@ -1057,12 +1013,6 @@ impl<V: VtEngine> SessionMachine<V> {
         self.pty_write_queue.drain(..drop_n);
     }
 
-    /// Drains up to `max_bytes` from the bounded PTY stdin write queue.
-    pub fn drain_pty_write(&mut self, max_bytes: usize) -> Vec<u8> {
-        let take = max_bytes.min(self.pty_write_queue.len());
-        self.pty_write_queue.drain(..take).collect()
-    }
-
     /// Returns the active [`StreamAttachmentId`] for `key`, if currently attached.
     pub fn attachment_of(&self, key: StreamKey) -> Option<StreamAttachmentId> {
         self.subscribers.get(&key).map(|&(att, _)| att)
@@ -1078,6 +1028,10 @@ impl<V: VtEngine> SessionMachine<V> {
         effects: &mut Vec<SessionEffect>,
     ) {
         self.subscribers.insert(key, (attachment_id, flags));
+        if flags.contains(SubFlags::EVENTS) {
+            // `Attached` tells this client of every status in the table, sent before or not.
+            self.announced_statuses.extend(self.statuses.ids().map(String::from));
+        }
         if flags.contains(SubFlags::VIEW) {
             self.views.insert(key, ViewSubscriber::new());
             if let Some(hint) = initial_viewport {
@@ -1126,6 +1080,12 @@ impl<V: VtEngine> SessionMachine<V> {
         }
         self.waiters = kept;
         self.cancel_orphaned_text_wait_flush();
+    }
+
+    fn schedule_search_flush(&mut self) {
+        self.search_flush_timer.get_or_insert_with(|| {
+            self.timers.schedule(self.now.saturating_add(SEARCH_COALESCE_MS), SessionTimer::SearchFlush)
+        });
     }
 
     fn schedule_text_wait_flush(&mut self, now: TimestampMs) {
@@ -1219,6 +1179,12 @@ impl<V: VtEngine> SessionMachine<V> {
         effects: &mut Vec<SessionEffect>,
         feed: impl FnOnce(&mut V, &mut Vec<VtEvent>) -> R,
     ) -> R {
+        self.now = now;
+        if self.fed_free.is_some_and(|at| at != now) {
+            // The views could be sent since, so the next hold's time counts from its own start. One that took
+            // nothing is behind for its own reasons, not for a hold.
+            self.sync_hold_started = None;
+        }
         let before_meta = self.vt.meta();
         let mut vt_events = Vec::new();
         let result = feed(&mut self.vt, &mut vt_events);
@@ -1237,14 +1203,12 @@ impl<V: VtEngine> SessionMachine<V> {
         let mut marked = false;
         let mut pending_verify: BTreeMap<String, (u64, String)> = BTreeMap::new();
         // State-replacing events are held for the length of this feed and only the latest of each
-        // is sent (`TurnEvents`); bursty ones are rate- and byte-limited (`BurstLimiter`).
-        self.turn_events = Some(TurnEvents::with_existing_statuses(self.statuses.ids()));
+        // is sent (`UnsentState`); bursty ones are rate- and byte-limited (`BurstLimiter`).
         for ev in vt_events {
             match ev {
                 VtEvent::Title(raw) => {
-                    let title = truncate_utf8(&raw, MAX_EVENT_STRING_BYTES);
-                    self.title = title.clone();
-                    self.broadcast_event(BrokerMsg::Title { title }, effects);
+                    self.title = truncate_utf8(&raw, MAX_EVENT_STRING_BYTES);
+                    self.unsent.title = true;
                 }
                 VtEvent::Bell => {
                     if self.admit_burst(BurstKind::Bell, 32, now) {
@@ -1268,13 +1232,10 @@ impl<V: VtEngine> SessionMachine<V> {
                     }
                 }
                 VtEvent::Progress { state, percent } => {
-                    let percent = normalize_progress(state, percent);
-                    self.broadcast_event(BrokerMsg::Progress { state, percent }, effects);
+                    self.unsent.progress = Some((state, normalize_progress(state, percent)));
                 }
                 VtEvent::Cwd(raw) => {
-                    if let Some(cwd) = self.marks.on_cwd(&raw) {
-                        self.broadcast_event(BrokerMsg::CwdChanged { cwd }, effects);
-                    }
+                    self.unsent.cwd |= self.marks.on_cwd(&raw).is_some();
                 }
                 VtEvent::SyncOutput(true) => {
                     if !self.views.is_empty() {
@@ -1294,16 +1255,11 @@ impl<V: VtEngine> SessionMachine<V> {
                 // A command's places move with their text, so a new epoch takes nothing from them.
                 VtEvent::EpochChanged => {}
                 VtEvent::Reset => {
-                    if !self.title.is_empty() {
-                        self.title.clear();
-                        self.broadcast_event(BrokerMsg::Title { title: String::new() }, effects);
-                    }
+                    self.unsent.title |= !self.title.is_empty();
+                    self.title.clear();
                     let mut mark_effects = Vec::new();
-                    let cwd_cleared = self.marks.on_reset(wall, &mut mark_effects);
+                    self.unsent.cwd |= self.marks.on_reset(wall, &mut mark_effects);
                     self.apply_mark_effects(mark_effects, Some(&mut pending_verify), Some(now), effects);
-                    if cwd_cleared {
-                        self.broadcast_event(BrokerMsg::CwdChanged { cwd: String::new() }, effects);
-                    }
                 }
                 VtEvent::Osc133 { payload, at } => {
                     marked = true;
@@ -1320,7 +1276,7 @@ impl<V: VtEngine> SessionMachine<V> {
                 VtEvent::ProgramStatus(update) => {
                     let mut status_effects = Vec::new();
                     self.statuses.ingest_update_deferred(update, wall, &mut status_effects);
-                    self.apply_status_effects(status_effects, Some(&mut pending_verify), None, effects);
+                    self.apply_status_effects(status_effects, Some(&mut pending_verify), effects);
                 }
                 VtEvent::DeviceResponse(reply) => {
                     let _ = self.enqueue_device_response(&reply, effects);
@@ -1329,14 +1285,9 @@ impl<V: VtEngine> SessionMachine<V> {
         }
         let mut deferred_status = Vec::new();
         self.statuses.flush_descendant_apps(&mut deferred_status);
-        self.apply_status_effects(deferred_status, Some(&mut pending_verify), None, effects);
-        if let Some(turn) = self.turn_events.take() {
-            for msg in turn.into_messages() {
-                if self.admit_event_bytes(crate::broker::estimate_encoded_bytes(&msg), now) {
-                    self.broadcast_event(msg, effects);
-                }
-            }
-        }
+        self.apply_status_effects(deferred_status, Some(&mut pending_verify), effects);
+        self.send_unsent(Some(now), effects);
+        self.fed_free = self.sync_hold.is_none().then_some(now);
         if marked {
             self.vt.retain_anchors(&self.marks.anchors());
         }
@@ -1353,10 +1304,7 @@ impl<V: VtEngine> SessionMachine<V> {
             let mut need_timer = false;
             for watch in self.searches.values_mut() {
                 if watch.epoch != after_meta.epoch {
-                    watch.epoch = after_meta.epoch;
-                    watch.last_oldest_line = oldest_line;
                     watch.needs_full_refresh = true;
-                    watch.dirty_range = None;
                     need_timer = true;
                 } else if oldest_line > watch.last_oldest_line || dirty_abs_range.is_some() {
                     // A new match can cross a hard break in either direction. Expanding the
@@ -1372,9 +1320,8 @@ impl<V: VtEngine> SessionMachine<V> {
                     need_timer = true;
                 }
             }
-            if need_timer && self.search_flush_timer.is_none() {
-                let tid = self.timers.schedule(now.saturating_add(SEARCH_COALESCE_MS), SessionTimer::SearchFlush);
-                self.search_flush_timer = Some(tid);
+            if need_timer {
+                self.schedule_search_flush();
             }
         }
 
@@ -1435,7 +1382,7 @@ impl<V: VtEngine> SessionMachine<V> {
     /// Applies an asynchronous OSC 7501 foreground-process verification result.
     ///
     /// Broadcasts are charged against [`MAX_EVENT_BYTES_PER_WINDOW`] via `now` so cross-turn root
-    /// `app=` toggles cannot bypass the event byte budget through `fg_worker` replies (`H6`/`H7`).
+    /// `app=` toggles cannot bypass the event byte budget through `fg_worker` replies.
     pub fn apply_status_confirmation(
         &mut self,
         id: &str,
@@ -1446,7 +1393,8 @@ impl<V: VtEngine> SessionMachine<V> {
     ) {
         let mut status_effects = Vec::new();
         let root_completed = self.statuses.apply_confirmation(id, changed, confirmed, &mut status_effects);
-        self.apply_status_effects(status_effects, None, Some(now), effects);
+        self.apply_status_effects(status_effects, None, effects);
+        self.send_unsent(Some(now), effects);
         if root_completed && let Some(state) = self.statuses.root_ready_for_wait() {
             self.wake_waiters(|c| matches!(c, WaitCondition::Status(states) if states.contains(&state)), effects);
         }
@@ -1490,19 +1438,33 @@ impl<V: VtEngine> SessionMachine<V> {
         self.flush_searches(effects);
         self.sync_hold_started = None;
 
+        // With `Exited` the broker sends every command once, for all streams to share. Those held here would
+        // cost each stream its own copy of up to `MAX_COMMANDS` of them, all in one burst.
+        self.unsent.commands.clear();
         let mut mark_effects = Vec::new();
         self.marks.on_session_exit(wall, &mut mark_effects);
         self.apply_mark_effects(mark_effects, None, None, effects);
 
         let mut status_effects = Vec::new();
         self.statuses.on_session_exit(&mut status_effects);
-        self.apply_status_effects(status_effects, None, None, effects);
+        self.apply_status_effects(status_effects, None, effects);
+        // No later window comes, so what else the limiter holds is sent whatever it costs.
+        self.send_unsent(None, effects);
 
         self.notify_views_dirty(effects);
         let mut survivors = survivors;
         survivors.truncate(apack_proto::MAX_EXIT_SURVIVORS);
         self.broadcast_event(BrokerMsg::Exited { exit_code, signal, survivors }, effects);
         self.resolve_waiters_on_exit(effects);
+    }
+
+    /// Notes whether the session's output is reaching its recording, telling `EVENTS` subscribers when
+    /// that has changed.
+    pub fn set_recording(&mut self, state: RecordingState, effects: &mut Vec<SessionEffect>) {
+        if self.recording != state {
+            self.recording = state;
+            self.broadcast_event(BrokerMsg::Recording { state }, effects);
+        }
     }
 
     /// Closes a rewound (recording-playback) session cleanly, cancelling timers and answering every
@@ -1542,8 +1504,9 @@ impl<V: VtEngine> SessionMachine<V> {
         }
     }
 
-    /// Fires all expired session timers (`SyncHold`, `SearchFlush`, `WaitTimeout`) at `now`.
+    /// Fires all expired session timers at `now`.
     pub fn poll_timers(&mut self, now: TimestampMs, effects: &mut Vec<SessionEffect>) {
+        self.now = now;
         let mut expired = Vec::new();
         self.timers.poll_expired(now, &mut expired);
         for (tid, timer) in expired {
@@ -1585,6 +1548,12 @@ impl<V: VtEngine> SessionMachine<V> {
                             msg: BrokerMsg::Waited { outcome: WaitOutcome::Timeout },
                         });
                         self.cancel_orphaned_text_wait_flush();
+                    }
+                }
+                SessionTimer::Resend => {
+                    if self.resend_timer == Some(tid) {
+                        self.resend_timer = None;
+                        self.send_unsent(Some(now), effects);
                     }
                 }
             }
@@ -1832,17 +1801,15 @@ impl<V: VtEngine> SessionMachine<V> {
                     send_stream_error(conn, wire_stream, att, req_id, ErrorCode::StaleEpoch, "stale epoch", effects);
                     return;
                 }
-                let text = match clamp_span(span, &meta) {
-                    Some(clamped) => truncate_utf8(&self.vt.text_of(clamped, MAX_STRING_BYTES), MAX_STRING_BYTES),
-                    None => String::new(),
-                };
+                let (text, next) =
+                    clamp_span(span, &meta).map(|s| self.vt.text_page(s, MAX_STRING_BYTES)).unwrap_or_default();
                 effects.push(SessionEffect::Send {
                     conn,
                     stream_id: wire_stream,
                     attachment: att,
                     req_id,
                     priority: OutboundPriority::Bulk,
-                    msg: BrokerMsg::TextReply { text },
+                    msg: BrokerMsg::TextReply { text, next },
                 });
             }
             ClientMsg::TextOfRect { epoch, span } => {
@@ -1851,17 +1818,16 @@ impl<V: VtEngine> SessionMachine<V> {
                     send_stream_error(conn, wire_stream, att, req_id, ErrorCode::StaleEpoch, "stale epoch", effects);
                     return;
                 }
-                let text = match clamp_rect_span(span, &meta) {
-                    Some(clamped) => truncate_utf8(&self.vt.text_of_rect(clamped, MAX_STRING_BYTES), MAX_STRING_BYTES),
-                    None => String::new(),
-                };
+                let (text, next) = clamp_rect_span(span, &meta)
+                    .map(|s| self.vt.text_page_of_rect(s, MAX_STRING_BYTES))
+                    .unwrap_or_default();
                 effects.push(SessionEffect::Send {
                     conn,
                     stream_id: wire_stream,
                     attachment: att,
                     req_id,
                     priority: OutboundPriority::Bulk,
-                    msg: BrokerMsg::TextReply { text },
+                    msg: BrokerMsg::TextReply { text, next },
                 });
             }
             ClientMsg::SetSearch { query, case_sensitive } => {
@@ -1895,24 +1861,16 @@ impl<V: VtEngine> SessionMachine<V> {
                     );
                     return;
                 }
-                let oldest = meta.oldest_line();
-                let total_lines = meta.total_lines();
-                let mut matches = Vec::new();
-                let mut truncated =
-                    self.vt.search_lines(oldest, total_lines, &query, case_sensitive, MAX_SEARCH_MATCHES, &mut matches);
-                if matches.len() > MAX_SEARCH_MATCHES {
-                    matches.truncate(MAX_SEARCH_MATCHES);
-                    truncated = true;
-                }
-                self.searches
-                    .insert(key, SearchWatch::new(query, case_sensitive, meta.epoch, oldest, &matches, truncated));
+                let mut watch = SearchWatch::new(query, case_sensitive);
+                let msg = watch.refresh(&self.vt, &meta);
+                self.searches.insert(key, watch);
                 effects.push(SessionEffect::Send {
                     conn,
                     stream_id: wire_stream,
                     attachment: att,
                     req_id,
                     priority: OutboundPriority::Bulk,
-                    msg: BrokerMsg::SearchMatches { epoch: meta.epoch, matches, truncated },
+                    msg,
                 });
             }
             ClientMsg::Commands => {
@@ -1928,15 +1886,21 @@ impl<V: VtEngine> SessionMachine<V> {
                     msg: BrokerMsg::CommandsReply { commands: self.commands() },
                 });
             }
-            ClientMsg::CommandOutput { command_id } => {
-                let text = self.extract_command_output(command_id);
+            ClientMsg::CommandOutput { command_id, from } => {
+                let epoch = self.vt.meta().epoch;
+                if from.is_some_and(|from| from.epoch != epoch) {
+                    send_stream_error(conn, wire_stream, att, req_id, ErrorCode::StaleEpoch, "stale epoch", effects);
+                    return;
+                }
+                let (text, next) = self.command_output_page(command_id, from.map(|from| from.pos)).unzip();
+                let next = next.flatten().map(|pos| TextCursor { epoch, pos });
                 effects.push(SessionEffect::Send {
                     conn,
                     stream_id: wire_stream,
                     attachment: att,
                     req_id,
                     priority: OutboundPriority::Bulk,
-                    msg: BrokerMsg::CommandOutputReply { text },
+                    msg: BrokerMsg::CommandOutputReply { text, next },
                 });
             }
             ClientMsg::Images => {
@@ -2160,15 +2124,11 @@ impl<V: VtEngine> SessionMachine<V> {
             self.check_text_waiters(meta.oldest_line(), meta.total_lines(), effects);
         }
         if new_epoch != prev_epoch && !self.searches.is_empty() {
-            if let Some(tid) = self.search_flush_timer.take() {
-                self.timers.cancel(tid);
-            }
             for watch in self.searches.values_mut() {
-                watch.epoch = new_epoch;
                 watch.needs_full_refresh = true;
-                watch.dirty_range = None;
             }
-            self.flush_searches(effects);
+            // A window drag is many resizes, each of which can move every match: one search serves them all.
+            self.schedule_search_flush();
         }
         for view in self.views.values_mut() {
             view.needs_full_sync = true;
@@ -2189,40 +2149,23 @@ impl<V: VtEngine> SessionMachine<V> {
     ) {
         let mut idle_triggered = false;
         let mut command_finished = false;
-        let is_claimed = matches!(self.marks.mode(), MarksMode::Claimed);
         for me in mark_effects {
             match me {
-                MarkEffect::CommandStarted(command) => {
-                    let record = command.resolve(|anchor| self.vt.anchor_pos(anchor));
-                    let msg = BrokerMsg::CommandStarted(Box::new(record));
-                    if !is_claimed
-                        || now.is_none_or(|t| self.admit_unvouched_cmd(crate::broker::estimate_encoded_bytes(&msg), t))
-                    {
-                        self.broadcast_event(msg, effects);
-                    }
-                }
+                MarkEffect::CommandStarted(command) => self.command_changed(command, now, effects),
                 MarkEffect::CommandFinished(command) => {
                     command_finished = true;
-                    let record = command.resolve(|anchor| self.vt.anchor_pos(anchor));
-                    let msg = BrokerMsg::CommandFinished(Box::new(record));
-                    if !is_claimed
-                        || now.is_none_or(|t| self.admit_unvouched_cmd(crate::broker::estimate_encoded_bytes(&msg), t))
-                    {
-                        self.broadcast_event(msg, effects);
-                    }
+                    self.command_changed(command, now, effects);
                 }
                 MarkEffect::PromptArrived => {
                     idle_triggered = true;
                 }
-                MarkEffect::CwdChanged(cwd) => {
-                    self.broadcast_event(BrokerMsg::CwdChanged { cwd }, effects);
-                }
+                MarkEffect::CwdChanged(_) => self.unsent.cwd = true,
             }
         }
         if command_finished {
             let mut st_fx = Vec::new();
             self.statuses.clear_active_on_command_finished(&mut st_fx);
-            self.apply_status_effects(st_fx, coalesce_verify, None, effects);
+            self.apply_status_effects(st_fx, coalesce_verify, effects);
         }
         if idle_triggered {
             self.wake_waiters(|c| matches!(c, WaitCondition::Idle), effects);
@@ -2233,7 +2176,6 @@ impl<V: VtEngine> SessionMachine<V> {
         &mut self,
         status_effects: Vec<StatusEffect>,
         mut coalesce_verify: Option<&mut BTreeMap<String, (u64, String)>>,
-        rate_limit_now: Option<TimestampMs>,
         effects: &mut Vec<SessionEffect>,
     ) {
         let mut root_updated = false;
@@ -2248,22 +2190,16 @@ impl<V: VtEngine> SessionMachine<V> {
                     {
                         map.remove(&rec.id);
                     }
-                    let msg = BrokerMsg::ProgramStatus(Box::new(rec));
-                    if rate_limit_now
-                        .is_none_or(|t| self.admit_event_bytes(crate::broker::estimate_encoded_bytes(&msg), t))
-                    {
-                        self.broadcast_event(msg, effects);
-                    }
+                    self.unsent.statuses.insert(rec.id);
                 }
                 StatusEffect::Cleared { id } => {
                     if let Some(map) = coalesce_verify.as_mut() {
                         map.remove(&id);
                     }
-                    let msg = BrokerMsg::ProgramStatusCleared { id };
-                    if rate_limit_now
-                        .is_none_or(|t| self.admit_event_bytes(crate::broker::estimate_encoded_bytes(&msg), t))
-                    {
-                        self.broadcast_event(msg, effects);
+                    if self.announced_statuses.contains(&id) {
+                        self.unsent.statuses.insert(id);
+                    } else {
+                        self.unsent.statuses.remove(&id);
                     }
                 }
                 StatusEffect::VerifyForeground { id, changed, app } => {
@@ -2280,203 +2216,51 @@ impl<V: VtEngine> SessionMachine<V> {
         }
     }
 
-    pub(crate) fn expand_to_logical_lines(&self, from: u64, to: u64, oldest: u64, total_lines: u64) -> (u64, u64) {
-        let mut lo = from.max(oldest).min(total_lines);
-        let mut hi = to.max(lo).min(total_lines);
-        if lo < hi {
-            if let Some(span) = self.vt.line_at(lo) {
-                lo = lo.min(span.start.line).max(oldest);
-            }
-            if let Some(span) = self.vt.line_at(hi - 1) {
-                hi = hi.max(span.end.line.saturating_add(1)).min(total_lines);
-            }
-        }
-        (lo, hi)
-    }
-
     fn flush_searches(&mut self, effects: &mut Vec<SessionEffect>) {
         let meta = self.vt.meta();
-        let overlapping = self.vt.search_matches_overlap();
-        let oldest = meta.oldest_line();
-        let total_lines = meta.total_lines();
-        let mut expanded_ranges: Vec<(StreamKey, u64, u64)> = Vec::new();
-        for (&key, watch) in &self.searches {
-            if !watch.needs_full_refresh
-                && watch.epoch == meta.epoch
-                && let Some((from, to)) = watch.dirty_range
-            {
-                let (mut lo, mut hi) = self.expand_to_logical_lines(from, to, oldest, total_lines);
+        let (oldest, total_lines) = (meta.oldest_line(), meta.total_lines());
+        for (&(conn, stream_id), watch) in &mut self.searches {
+            let attachment = self.subscribers.get(&(conn, stream_id)).map(|&(att, _)| att);
+            let mut push = |msg| {
+                effects.push(SessionEffect::Send {
+                    conn,
+                    stream_id: stream_id.as_stream_id(),
+                    attachment,
+                    req_id: RequestId::PUSH,
+                    priority: OutboundPriority::Bulk,
+                    msg,
+                });
+            };
+            if watch.needs_full_refresh || watch.epoch != meta.epoch {
+                push(watch.refresh(&self.vt, &meta));
+                continue;
+            }
+            let evicted_from = core::mem::replace(&mut watch.last_oldest_line, oldest);
+            let evicted = (oldest > evicted_from).then(|| (evicted_from, oldest, Vec::new()));
+            if evicted.is_some() {
+                watch.evict_before(oldest);
+            }
+            let mut found = None;
+            if let Some((from, to)) = watch.dirty_range.take() {
+                let (mut lo, mut hi) = expand_to_logical_lines(&self.vt, from, to, oldest, total_lines);
                 loop {
-                    let span_lo = watch.earliest_spanning_into(lo).max(oldest);
+                    let span_lo = watch.earliest_spanning_into(lo);
                     if span_lo >= lo {
                         break;
                     }
-                    (lo, hi) = self.expand_to_logical_lines(span_lo, hi, oldest, total_lines);
+                    (lo, hi) = expand_to_logical_lines(&self.vt, span_lo, hi, oldest, total_lines);
                 }
-                expanded_ranges.push((key, lo, hi));
-            }
-        }
-        for (&(conn, stream_id), watch) in &mut self.searches {
-            let att = self.subscribers.get(&(conn, stream_id)).map(|&(a, _)| a);
-            if watch.needs_full_refresh || watch.epoch != meta.epoch {
-                watch.epoch = meta.epoch;
-                watch.last_oldest_line = oldest;
-                watch.needs_full_refresh = false;
-                watch.dirty_range = None;
-                let mut matches = Vec::new();
-                let mut truncated = self.vt.search_lines(
-                    oldest,
-                    total_lines,
-                    &watch.query,
-                    watch.case_sensitive,
-                    MAX_SEARCH_MATCHES,
-                    &mut matches,
-                );
-                if matches.len() > MAX_SEARCH_MATCHES {
-                    matches.truncate(MAX_SEARCH_MATCHES);
-                    truncated = true;
-                }
-                watch.reset_counts_from(&matches, truncated);
-                effects.push(SessionEffect::Send {
-                    conn,
-                    stream_id: stream_id.as_stream_id(),
-                    attachment: att,
-                    req_id: RequestId::PUSH,
-                    priority: OutboundPriority::Bulk,
-                    msg: BrokerMsg::SearchMatches { epoch: meta.epoch, matches, truncated },
-                });
-                continue;
-            }
-            let eviction = if oldest > watch.last_oldest_line {
-                let evicted_from = watch.last_oldest_line;
-                watch.last_oldest_line = oldest;
-                watch.evict_before(oldest);
-                Some(evicted_from)
-            } else {
-                None
-            };
-            // Matches that do not overlap depend on where their logical line starts, so a change
-            // that moves a line's start moves the matches after it in that line: when eviction cut
-            // the head off the first logical line left, search that line again, and when a change
-            // split a line, search the part after the change (the next logical line) again.
-            let line_end = |line: u64| self.vt.line_at(line).map_or(line, |l| l.end.line).saturating_add(1);
-            let dirty = watch.dirty_range.take().map(|_| {
-                let (lo, hi) = expanded_ranges
-                    .iter()
-                    .find(|(k, _, _)| *k == (conn, stream_id))
-                    .map_or((oldest, oldest), |&(_, lo, hi)| (lo, hi));
-                if overlapping || hi >= total_lines { (lo, hi) } else { (lo, line_end(hi).min(total_lines)) }
-            });
-            let head = eviction.filter(|_| !overlapping).map(|_| (oldest, line_end(oldest).min(total_lines)));
-            let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(2);
-            match (head, dirty) {
-                (Some((head_lo, head_hi)), Some((lo, hi))) if head_hi >= lo => {
-                    ranges.push((head_lo.min(lo), head_hi.max(hi)));
-                }
-                (Some(h), Some(d)) => {
-                    ranges.push(h);
-                    ranges.push(d);
-                }
-                (Some(r), None) | (None, Some(r)) => ranges.push(r),
-                (None, None) => {}
-            }
-            if !ranges.is_empty() {
-                let mut deltas: Vec<(u64, u64, Vec<CellSpan>)> = Vec::with_capacity(ranges.len());
-                let mut overflowed = false;
-                for (clamped_from, clamped_to) in ranges {
-                    let mut added = Vec::new();
-                    let mut truncated = self.vt.search_lines(
-                        clamped_from,
-                        clamped_to,
-                        &watch.query,
-                        watch.case_sensitive,
-                        MAX_SEARCH_MATCHES,
-                        &mut added,
-                    );
-                    // Enforce apack-proto SearchDelta wire invariant strictly.
-                    added.retain(|s| s.start.line >= clamped_from && s.end.line < clamped_to);
-                    if added.len() > MAX_SEARCH_MATCHES {
-                        added.truncate(MAX_SEARCH_MATCHES);
-                        truncated = true;
-                    }
-                    if !watch.try_apply_delta(clamped_from, clamped_to, &added, truncated) {
-                        overflowed = true;
-                        break;
-                    }
-                    deltas.push((clamped_from, clamped_to, added));
-                }
-                if overflowed {
-                    let mut matches = Vec::new();
-                    let mut full_truncated = self.vt.search_lines(
-                        oldest,
-                        total_lines,
-                        &watch.query,
-                        watch.case_sensitive,
-                        MAX_SEARCH_MATCHES,
-                        &mut matches,
-                    );
-                    if matches.len() > MAX_SEARCH_MATCHES {
-                        matches.truncate(MAX_SEARCH_MATCHES);
-                        full_truncated = true;
-                    }
-                    watch.reset_counts_from(&matches, full_truncated);
-                    effects.push(SessionEffect::Send {
-                        conn,
-                        stream_id: stream_id.as_stream_id(),
-                        attachment: att,
-                        req_id: RequestId::PUSH,
-                        priority: OutboundPriority::Bulk,
-                        msg: BrokerMsg::SearchMatches { epoch: meta.epoch, matches, truncated: full_truncated },
-                    });
+                let (mut added, truncated) = search_capped(&self.vt, lo, hi, &watch.query, watch.case_sensitive);
+                // Enforce apack-proto SearchDelta wire invariant strictly.
+                added.retain(|s| s.start.line >= lo && s.end.line < hi);
+                if !watch.try_apply_delta(lo, hi, &added, truncated) {
+                    push(watch.refresh(&self.vt, &meta));
                     continue;
                 }
-                if let Some(evicted_from) = eviction {
-                    effects.push(SessionEffect::Send {
-                        conn,
-                        stream_id: stream_id.as_stream_id(),
-                        attachment: att,
-                        req_id: RequestId::PUSH,
-                        priority: OutboundPriority::Bulk,
-                        msg: BrokerMsg::SearchDelta {
-                            epoch: meta.epoch,
-                            from_line: evicted_from,
-                            to_line: oldest,
-                            added: Vec::new(),
-                            truncated: false,
-                        },
-                    });
-                }
-                for (clamped_from, clamped_to, added) in deltas {
-                    effects.push(SessionEffect::Send {
-                        conn,
-                        stream_id: stream_id.as_stream_id(),
-                        attachment: att,
-                        req_id: RequestId::PUSH,
-                        priority: OutboundPriority::Bulk,
-                        msg: BrokerMsg::SearchDelta {
-                            epoch: meta.epoch,
-                            from_line: clamped_from,
-                            to_line: clamped_to,
-                            added,
-                            truncated: false,
-                        },
-                    });
-                }
-            } else if let Some(evicted_from) = eviction {
-                effects.push(SessionEffect::Send {
-                    conn,
-                    stream_id: stream_id.as_stream_id(),
-                    attachment: att,
-                    req_id: RequestId::PUSH,
-                    priority: OutboundPriority::Bulk,
-                    msg: BrokerMsg::SearchDelta {
-                        epoch: meta.epoch,
-                        from_line: evicted_from,
-                        to_line: oldest,
-                        added: Vec::new(),
-                        truncated: false,
-                    },
-                });
+                found = Some((lo, hi, added));
+            }
+            for (from_line, to_line, added) in evicted.into_iter().chain(found) {
+                push(BrokerMsg::SearchDelta { epoch: meta.epoch, from_line, to_line, added, truncated: false });
             }
         }
     }
@@ -2595,31 +2379,45 @@ impl<V: VtEngine> SessionMachine<V> {
         self.waiters = kept;
     }
 
-    /// What a command printed: from the line its output began on to the cell before the place it ended,
-    /// which is where the shell draws its next prompt, or to the end of the screen while it has no end.
+    /// A page of what a command printed, and where the next one starts: from the line its output began on, or
+    /// `from`, to the cell before the place it ended, which is where the shell draws its next prompt, or to the
+    /// end of the screen while it has no end.
     ///
     /// `None` when the command is not kept, or when either place has left the history or is on the
     /// screen that is not showing.
-    pub(crate) fn extract_command_output(&self, command_id: u64) -> Option<String> {
+    pub(crate) fn command_output_page(
+        &self,
+        command_id: u64,
+        from: Option<CellPos>,
+    ) -> Option<(String, Option<CellPos>)> {
         let command = self.marks.find_command(command_id)?;
-        let from = self.vt.anchor_pos(command.output?)?;
         let meta = self.vt.meta();
+        // The place it began may leave the history while a client still reads the pages after it.
+        let began = self.vt.anchor_pos(command.output?);
+        let start = match (began.map(|at| CellPos { line: at.line, col: 0 }), from) {
+            (Some(first), Some(from)) => from.max(first),
+            (None, Some(from)) if from.line >= meta.oldest_line() => from,
+            (first, _) => first?,
+        };
         let last_col = meta.size.cols.get() - 1;
         let to = match command.end {
             None => CellPos { line: meta.total_lines().saturating_sub(1), col: last_col },
             Some(end) => {
                 let end = self.vt.anchor_pos(end)?;
-                if (end.line, end.col) <= (from.line, from.col) {
-                    return Some(String::new());
+                if began.is_some_and(|began| (end.line, end.col) <= (began.line, began.col)) {
+                    return Some(Default::default());
                 }
                 match end.col {
-                    0 => CellPos { line: end.line - 1, col: last_col },
+                    0 => CellPos { line: end.line.checked_sub(1)?, col: last_col },
                     past => CellPos { line: end.line, col: (past - 1).min(last_col) },
                 }
             }
         };
-        let span = CellSpan { start: CellPos { line: from.line, col: 0 }, end: to };
-        Some(truncate_utf8(&self.vt.text_of(span, MAX_STRING_BYTES), MAX_STRING_BYTES))
+        Some(
+            clamp_span(CellSpan { start, end: to }, &meta)
+                .map(|s| self.vt.text_page(s, MAX_STRING_BYTES))
+                .unwrap_or_default(),
+        )
     }
 
     /// Returns all currently live OSC 7501 status entries awaiting foreground confirmation
@@ -2638,32 +2436,107 @@ impl<V: VtEngine> SessionMachine<V> {
         admitted
     }
 
-    fn admit_unvouched_cmd(&mut self, bytes: usize, now: TimestampMs) -> bool {
-        let admitted = self.bursts.admit_unvouched_cmd(bytes, now);
-        if !admitted {
-            self.dropped_events = self.dropped_events.saturating_add(1);
+    /// Tells clients of a change to `command` (`now`; `None` once no limit applies). Only what is claimed is
+    /// limited, and while one command waits for the next window every later one waits behind it, so
+    /// clients hear of them in the order they ran.
+    fn command_changed(&mut self, command: TrackedCommand, now: Option<TimestampMs>, effects: &mut Vec<SessionEffect>) {
+        let id = command.record.id;
+        let msg = self.command_event(command);
+        let claimed = matches!(self.marks.mode(), MarksMode::Claimed);
+        let limit = now.filter(|_| claimed);
+        if self.unsent.commands.is_empty()
+            && limit.is_none_or(|now| self.bursts.admit_unvouched_cmd(crate::broker::estimate_encoded_bytes(&msg), now))
+        {
+            self.broadcast_event(msg, effects);
+        } else {
+            self.unsent.hold_command(id);
+        }
+    }
+
+    fn command_event(&self, command: TrackedCommand) -> BrokerMsg {
+        let record = Box::new(command.resolve(|anchor| self.vt.anchor_pos(anchor)));
+        match record.outcome {
+            CommandOutcome::Running => BrokerMsg::CommandStarted(record),
+            _ => BrokerMsg::CommandFinished(record),
+        }
+    }
+
+    /// Sends the current value of everything in [`UnsentState`], as far as the limiter admits it (`now`;
+    /// `None` once no limit applies), and has the rest sent when the limiter's window ends.
+    fn send_unsent(&mut self, now: Option<TimestampMs>, effects: &mut Vec<SessionEffect>) {
+        if self.unsent.title {
+            self.unsent.title = !self.send_state(BrokerMsg::Title { title: self.title.clone() }, now, effects);
+        }
+        if self.unsent.cwd {
+            let cwd = String::from(self.marks.last_cwd().unwrap_or_default());
+            self.unsent.cwd = !self.send_state(BrokerMsg::CwdChanged { cwd }, now, effects);
+        }
+        if let Some((state, percent)) = self.unsent.progress
+            && self.send_state(BrokerMsg::Progress { state, percent }, now, effects)
+        {
+            self.unsent.progress = None;
+        }
+        self.send_unsent_statuses(now, effects);
+        self.send_unsent_commands(now, effects);
+
+        if self.unsent.is_empty() {
+            if let Some(tid) = self.resend_timer.take() {
+                self.timers.cancel(tid);
+            }
+        } else if self.resend_timer.is_none() {
+            let window_end = self.bursts.window_end().expect("only a limiter that has a window refuses");
+            self.resend_timer = Some(self.timers.schedule(window_end, SessionTimer::Resend));
+        }
+    }
+
+    fn send_unsent_statuses(&mut self, now: Option<TimestampMs>, effects: &mut Vec<SessionEffect>) {
+        for id in core::mem::take(&mut self.unsent.statuses) {
+            match self.statuses.get(&id) {
+                // Never held back: an admitted update that was larger than this told clients of the id, and
+                // the ids they know of stay those of the table.
+                None => {
+                    self.announced_statuses.remove(&id);
+                    self.broadcast_event(BrokerMsg::ProgramStatusCleared { id }, effects);
+                }
+                Some(rec) => {
+                    let msg = BrokerMsg::ProgramStatus(Box::new(rec.clone()));
+                    if self.send_state(msg, now, effects) {
+                        self.announced_statuses.insert(id);
+                    } else {
+                        self.unsent.statuses.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_unsent_commands(&mut self, now: Option<TimestampMs>, effects: &mut Vec<SessionEffect>) {
+        while let Some(&id) = self.unsent.commands.first() {
+            // A command the session has let go of has left the clients' lists too, behind the newer ones.
+            if let Some(command) = self.marks.find_command(id) {
+                let msg = self.command_event(command.clone());
+                let bytes = crate::broker::estimate_encoded_bytes(&msg);
+                if now.is_some_and(|now| !self.bursts.admit_unvouched_cmd(bytes, now)) {
+                    return;
+                }
+                self.broadcast_event(msg, effects);
+            }
+            self.unsent.commands.pop_first();
+        }
+    }
+
+    /// Broadcasts a state-replacing `msg` if the limiter admits it, answering whether it did.
+    fn send_state(&mut self, msg: BrokerMsg, now: Option<TimestampMs>, effects: &mut Vec<SessionEffect>) -> bool {
+        let bytes = crate::broker::estimate_encoded_bytes(&msg);
+        let admitted = now.is_none_or(|now| self.bursts.admit_event_bytes(bytes, now));
+        if admitted {
+            self.broadcast_event(msg, effects);
         }
         admitted
     }
 
-    fn admit_event_bytes(&mut self, bytes: usize, now: TimestampMs) -> bool {
-        let admitted = self.bursts.admit_event_bytes(bytes, now);
-        if !admitted {
-            self.dropped_events = self.dropped_events.saturating_add(1);
-        }
-        admitted
-    }
-
-    /// Sends `msg` to every `SUB_EVENTS` subscriber, or, inside a VT feed, holds it until the feed
-    /// ends when it replaces state ([`TurnEvents`]).
-    fn broadcast_event(&mut self, msg: BrokerMsg, effects: &mut Vec<SessionEffect>) {
-        let msg = match self.turn_events.as_mut() {
-            Some(turn) => match turn.hold(msg) {
-                Some(msg) => msg,
-                None => return,
-            },
-            None => msg,
-        };
+    /// Sends `msg` to every `SUB_EVENTS` subscriber.
+    fn broadcast_event(&self, msg: BrokerMsg, effects: &mut Vec<SessionEffect>) {
         for (&(conn, stream_id), &(att, flags)) in &self.subscribers {
             if flags.contains(SubFlags::EVENTS) {
                 effects.push(SessionEffect::Send {
@@ -2677,6 +2550,28 @@ impl<V: VtEngine> SessionMachine<V> {
             }
         }
     }
+}
+
+/// Widens `[from, to)` to whole logical lines. A row that wraps onto the next says so whatever it holds, while
+/// [`VtEngine::line_at`] may leave blank rows at either end of a logical line out.
+pub(crate) fn expand_to_logical_lines<V: VtEngine>(
+    vt: &V,
+    from: u64,
+    to: u64,
+    oldest: u64,
+    total_lines: u64,
+) -> (u64, u64) {
+    let mut lo = from.max(oldest).min(total_lines);
+    let mut hi = to.max(lo).min(total_lines);
+    if lo < hi {
+        while lo > oldest && vt.row_wraps(lo - 1) {
+            lo -= 1;
+        }
+        while hi < total_lines && vt.row_wraps(hi - 1) {
+            hi += 1;
+        }
+    }
+    (lo, hi)
 }
 
 /// Lines of text read per chunk when scanning lines for waited-for text.

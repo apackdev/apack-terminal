@@ -4,15 +4,65 @@
 //! OSC 7 cwd, OSC 133/633 shell marks, OSC 7501 program status, CSI `?2026h/l` DEC 2026 sync
 //! output, CSI `?1049h/l` alt screen, CSI `6n` DSR reply, BEL, CR, LF scrolling, and scrollback).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use apack_core::vt::{
-    AnchorId, AnchorPos, CompressStep, DirtyViewport, PasteEncode, VtEngine, VtEvent, VtGenerations, VtSnapshotMeta,
+    AnchorId, AnchorPos, CompressStep, DirtyViewport, PasteEncode, ProgramStatusUpdate, VtEngine, VtEvent,
+    VtGenerations, VtSnapshotMeta,
 };
 use apack_proto::types::{
-    CellPos, CellPx, CellSpan, CursorShape, CursorState, GridSize, ImagePlacement, KeyInput, PackedRow, PackedRun,
-    PaletteOverrides, PointerInput, ViewModes,
+    BlockedKind, CellPos, CellPx, CellSpan, CursorShape, CursorState, GridSize, ImagePlacement, KeyInput, PackedRow,
+    PackedRun, PaletteOverrides, PointerInput, StatusState, ViewModes,
 };
+
+/// The report in the body of an OSC 7501: `name=value` fields with a `:` between them, the title and the
+/// message in base64. One without a state this knows is no report.
+fn program_status(body: &str) -> Option<ProgramStatusUpdate> {
+    let field = |name| {
+        let value = body.split(':').find_map(|field| field.strip_prefix(name)?.strip_prefix('='))?;
+        Some(String::from(value))
+    };
+    let id = field("id").unwrap_or_default();
+    let state = match field("state")?.as_str() {
+        "clear" => return Some(ProgramStatusUpdate::Clear { id }),
+        "idle" => StatusState::Idle,
+        "working" => StatusState::Working,
+        "done" => StatusState::Done,
+        "blocked" => StatusState::Blocked,
+        "error" => StatusState::Error,
+        _ => return None,
+    };
+    let kind = field("kind").and_then(|kind| match kind.as_str() {
+        "permission" => Some(BlockedKind::Permission),
+        "question" => Some(BlockedKind::Question),
+        "auth" => Some(BlockedKind::Auth),
+        _ => None,
+    });
+    Some(ProgramStatusUpdate::Set {
+        id,
+        state,
+        kind,
+        progress: field("progress").and_then(|percent| percent.parse().ok()),
+        app: field("app"),
+        title: field("title").and_then(|title| base64_text(&title)),
+        message: field("msg").and_then(|message| base64_text(&message)),
+    })
+}
+
+fn base64_text(encoded: &str) -> Option<String> {
+    const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::new();
+    let (mut bits, mut held) = (0u32, 0);
+    for digit in encoded.trim_end_matches('=').bytes() {
+        bits = (bits << 6) | DIGITS.iter().position(|&d| d == digit)? as u32;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            bytes.push((bits >> held) as u8);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
 
 #[derive(Debug, Clone)]
 enum ParseState {
@@ -263,11 +313,7 @@ impl MockVt {
             "7" => events.push(VtEvent::Cwd(String::from(body))),
             "133" => events.push(VtEvent::Osc133 { payload: String::from(body), at: Some(self.anchor_cursor()) }),
             "633" => events.push(VtEvent::Osc633 { payload: String::from(body), at: Some(self.anchor_cursor()) }),
-            "7501" => {
-                if let Some(update) = apack_core::status::parse_osc7501(body) {
-                    events.push(VtEvent::ProgramStatus(update));
-                }
-            }
+            "7501" => events.extend(program_status(body).map(VtEvent::ProgramStatus)),
             _ => {}
         }
     }
@@ -591,6 +637,8 @@ impl VtEngine for MockVt {
         }
         let needle_cmp = if case_sensitive { String::from(needle) } else { needle.to_lowercase() };
         let needle_chars = needle_cmp.chars().count();
+        let mut found = VecDeque::new();
+        let mut truncated = false;
         let mut line = clamped_from;
         while line < clamped_to {
             // Assemble one logical line starting at `line` (joining soft-wrapped rows within `[clamped_from, clamped_to)`).
@@ -609,19 +657,27 @@ impl VtEngine for MockVt {
                     break;
                 }
             }
-            for (byte_idx, _) in logical.match_indices(&needle_cmp) {
-                if out.len() >= limit {
-                    return true;
+            for (byte_idx, _) in logical.char_indices() {
+                if !logical[byte_idx..].starts_with(&needle_cmp) {
+                    continue;
                 }
                 let start_ci = logical[..byte_idx].chars().count();
                 let end_ci = start_ci + needle_chars.saturating_sub(1);
                 if let (Some(&(sl, sc)), Some(&(el, ec))) = (pos_map.get(start_ci), pos_map.get(end_ci)) {
-                    out.push(CellSpan { start: CellPos { line: sl, col: sc }, end: CellPos { line: el, col: ec } });
+                    found.push_back(CellSpan {
+                        start: CellPos { line: sl, col: sc },
+                        end: CellPos { line: el, col: ec },
+                    });
+                    if found.len() > limit {
+                        found.pop_front();
+                        truncated = true;
+                    }
                 }
             }
             line = cur;
         }
-        false
+        out.extend(found);
+        truncated
     }
 
     fn images(&self) -> Vec<ImagePlacement> {
