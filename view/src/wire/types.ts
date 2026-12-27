@@ -81,7 +81,8 @@ export const PackedStyleFlag = {
   INVERSE: 0x0080,
   INVISIBLE: 0x0100,
   FAINT: 0x0200,
-  ALL_MASK: 0x03ff,
+  OVERLINE: 0x0400,
+  ALL_MASK: 0x07ff,
 } as const
 
 export type UnderlineKind = 'none' | 'single' | 'double' | 'curly' | 'dotted' | 'dashed'
@@ -175,6 +176,23 @@ export function decodeResizePolicy(r: WireReader): ResizePolicy {
   const tag = r.u8()
   const value = TAG_TO_RESIZE[tag]
   if (!value) throw new WireError('InvalidTag', `invalid ResizePolicy wire tag ${tag}`)
+  return value
+}
+
+export type RecordingState = 'off' | 'active' | 'failed'
+const RECORDING_TO_TAG: Record<RecordingState, number> = {
+  off: 0,
+  active: 1,
+  failed: 2,
+}
+const TAG_TO_RECORDING: readonly (RecordingState | undefined)[] = ['off', 'active', 'failed']
+export function encodeRecordingState(w: WireWriter, value: RecordingState): void {
+  w.u8(expectEnumTag(RECORDING_TO_TAG, value, 'RecordingState'))
+}
+export function decodeRecordingState(r: WireReader): RecordingState {
+  const tag = r.u8()
+  const value = TAG_TO_RECORDING[tag]
+  if (!value) throw new WireError('InvalidTag', `invalid RecordingState wire tag ${tag}`)
   return value
 }
 
@@ -360,6 +378,12 @@ const RESUME_TOKEN_LEN = 32
 const BLOB_HASH_LEN = 32
 const CURSOR_ALL_FLAGS_MASK = 0x03
 const VIEW_MODES_ALL_FLAGS_MASK = 0x0f
+const CURSOR_FLAG_BLINKING = 0x01
+const CURSOR_FLAG_HIDDEN = 0x02
+const VIEW_MODE_ALT_SCREEN = 0x01
+const VIEW_MODE_MOUSE = 0x02
+const VIEW_MODE_REVERSE_VIDEO = 0x04
+const VIEW_MODE_BRACKETED_PASTE = 0x08
 const MODIFIER_ALL_MASK = 0x3f
 const POINTER_MAX_BUTTON = 2
 const POINTER_BUTTON_NONE = 255
@@ -695,7 +719,7 @@ export function encodeCursorState(w: WireWriter, state: CursorState): void {
     w.u16(state.col)
     w.u16(state.row)
     encodeCursorShape(w, state.shape)
-    w.u8((state.blinking ? 1 : 0) | (state.hidden ? 2 : 0))
+    w.u8((state.blinking ? CURSOR_FLAG_BLINKING : 0) | (state.hidden ? CURSOR_FLAG_HIDDEN : 0))
   })
 }
 export function decodeCursorState(r: WireReader): CursorState {
@@ -704,7 +728,13 @@ export function decodeCursorState(r: WireReader): CursorState {
   const shape = decodeCursorShape(r)
   const flags = r.u8()
   if (flags > CURSOR_ALL_FLAGS_MASK) throw new WireError('InvalidValue', 'unknown CursorState flag bits')
-  return { col, row, shape, blinking: (flags & 1) !== 0, hidden: (flags & 2) !== 0 }
+  return {
+    col,
+    row,
+    shape,
+    blinking: (flags & CURSOR_FLAG_BLINKING) !== 0,
+    hidden: (flags & CURSOR_FLAG_HIDDEN) !== 0,
+  }
 }
 
 export interface ViewModes {
@@ -724,16 +754,21 @@ export function encodeViewModes(w: WireWriter, m: ViewModes): void {
   ) {
     throw new WireError('InvalidValue', 'ViewModes fields must be booleans')
   }
-  w.u8((m.altScreen ? 1 : 0) | (m.mouse ? 2 : 0) | (m.reverseVideo ? 4 : 0) | (m.bracketedPaste ? 8 : 0))
+  w.u8(
+    (m.altScreen ? VIEW_MODE_ALT_SCREEN : 0) |
+      (m.mouse ? VIEW_MODE_MOUSE : 0) |
+      (m.reverseVideo ? VIEW_MODE_REVERSE_VIDEO : 0) |
+      (m.bracketedPaste ? VIEW_MODE_BRACKETED_PASTE : 0),
+  )
 }
 export function decodeViewModes(r: WireReader): ViewModes {
   const bits = r.u8()
   if (bits > VIEW_MODES_ALL_FLAGS_MASK) throw new WireError('InvalidValue', 'unknown ViewModes flag bits')
   return {
-    altScreen: (bits & 1) !== 0,
-    mouse: (bits & 2) !== 0,
-    reverseVideo: (bits & 4) !== 0,
-    bracketedPaste: (bits & 8) !== 0,
+    altScreen: (bits & VIEW_MODE_ALT_SCREEN) !== 0,
+    mouse: (bits & VIEW_MODE_MOUSE) !== 0,
+    reverseVideo: (bits & VIEW_MODE_REVERSE_VIDEO) !== 0,
+    bracketedPaste: (bits & VIEW_MODE_BRACKETED_PASTE) !== 0,
   }
 }
 
@@ -914,6 +949,25 @@ export function decodeCellPos(r: WireReader): CellPos {
   return {
     line: r.varU64(),
     col: r.u16(),
+  }
+}
+
+export interface TextCursor {
+  readonly epoch: number
+  readonly pos: CellPos
+}
+
+export function encodeTextCursor(w: WireWriter, v: TextCursor): void {
+  w.atomic((w) => {
+    expectObject(v, 'TextCursor')
+    w.varU64(v.epoch)
+    encodeCellPos(w, v.pos)
+  })
+}
+export function decodeTextCursor(r: WireReader): TextCursor {
+  return {
+    epoch: r.varU64(),
+    pos: decodeCellPos(r),
   }
 }
 

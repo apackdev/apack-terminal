@@ -30,6 +30,16 @@ export interface DisplayHost {
   schedule(): void
 }
 
+/** The room `element` has for a child: its size within its borders, scrollbars and padding. */
+function contentBox(element: HTMLElement): { readonly width: number; readonly height: number } {
+  const style = getComputedStyle(element)
+  const px = (length: string) => Number.parseFloat(length) || 0
+  return {
+    width: element.clientWidth - px(style.paddingLeft) - px(style.paddingRight),
+    height: element.clientHeight - px(style.paddingTop) - px(style.paddingBottom),
+  }
+}
+
 /**
  * Owns container fit measurement, `ResizeObserver`, `devicePixelRatio` (`matchMedia`) & webfont
  * re-measurement, and deduplicated `ViewportHint` transmission.
@@ -42,6 +52,8 @@ export class DisplayController {
   private containerHeight = 0
   private lastFit: FitSize | null = null
   private lastHintSent: ViewportHint | null = null
+  /** Tells the source which of the views sharing it a hint is from. */
+  private readonly view = Symbol('terminal view')
 
   constructor(private readonly host: DisplayHost) {}
 
@@ -87,11 +99,12 @@ export class DisplayController {
     const parent = this.host.element.parentElement
     if (!parent) return
     this.containerHeight = this.host.element.clientHeight
-    if (parent.clientWidth <= 0 || parent.clientHeight <= 0) return
+    const { width, height } = contentBox(parent)
+    if (width <= 0 || height <= 0) return
     const { cellWidth, cellHeight } = this.host.painter.metrics
     if (cellWidth <= 0 || cellHeight <= 0) return
-    const columns = Math.min(MAX_GRID_COLS, Math.max(1, Math.floor((parent.clientWidth - this.gutter) / cellWidth)))
-    const rows = Math.min(MAX_GRID_ROWS, Math.max(1, Math.floor(parent.clientHeight / cellHeight)))
+    const columns = Math.min(MAX_GRID_COLS, Math.max(1, Math.floor((width - this.gutter) / cellWidth)))
+    const rows = Math.min(MAX_GRID_ROWS, Math.max(1, Math.floor(height / cellHeight)))
     const last = this.lastFit
     if (
       last
@@ -107,7 +120,8 @@ export class DisplayController {
     this.pushViewportHint()
   }
 
-  pushViewportHint(): void {
+  /** Tells the source the view's size, focus and whether it shows, which an unmounting view passes as `false`. */
+  pushViewportHint(visible = this.host.isVisible()): void {
     if (!this.host.isListening() || this.host.isDisposed() || this.host.isEnded()) return
     const fit = this.lastFit
     const cols = fit?.columns ?? this.host.columns()
@@ -116,7 +130,7 @@ export class DisplayController {
     const hint: ViewportHint = {
       size: { cols, rows },
       cellPx: integerCellPx(this.host.painter.metrics),
-      visible: this.host.isVisible(),
+      visible,
       focused: this.host.isFocused(),
     }
     const prev = this.lastHintSent
@@ -133,7 +147,7 @@ export class DisplayController {
     }
     this.lastHintSent = hint
     try {
-      this.host.source.sendViewportHint(hint)
+      this.host.source.sendViewportHint(hint, this.view)
     } catch (err) {
       if (this.lastHintSent === hint) this.lastHintSent = prev
       throw err
@@ -258,23 +272,31 @@ export async function copySelection(
 ): Promise<boolean> {
   if (isDisposed() || !selection.span) return false
   const sync = selection.syncText()
-  if (sync !== null) {
-    if (sync === '') return false
-    if (onCopy) {
-      onCopy(sync)
-      return true
-    }
-    const clipboard = navigator.clipboard
-    if (!clipboard) return false
-    try {
-      await clipboard.writeText(sync)
-      return true
-    } catch {
-      return false
-    }
+  if (sync === null) return copyWhenKnown(selection.text(), onCopy, isDisposed)
+  if (sync === '') return false
+  if (onCopy) {
+    onCopy(sync)
+    return true
   }
+  const clipboard = navigator.clipboard
+  if (!clipboard) return false
+  try {
+    await clipboard.writeText(sync)
+    return true
+  } catch {
+    return false
+  }
+}
 
-  const text = selection.text()
+/**
+ * Copies text that is still being asked for. The clipboard is handed the promise at once, since a browser
+ * takes a write only while the click or key that asked for it is being handled.
+ */
+export async function copyWhenKnown(
+  text: Promise<string>,
+  onCopy: ((text: string) => void) | undefined,
+  isDisposed: () => boolean,
+): Promise<boolean> {
   if (onCopy) {
     const copied = await text.catch(() => '')
     if (isDisposed() || copied === '') return false

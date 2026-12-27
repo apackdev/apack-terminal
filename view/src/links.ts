@@ -18,7 +18,7 @@ export interface Link {
   readonly to: number
 }
 
-/** Finds things to open in a row's text. Offsets are into the text it is given */
+/** Finds things to open in a line's text. Offsets are into the text it is given. One that throws finds nothing */
 export interface Detector {
   readonly kind: string
   find(text: string): ReadonlyArray<{ readonly start: number; readonly end: number; readonly target?: string }>
@@ -58,11 +58,36 @@ function validateUrlAuthority(candidate: string): boolean {
   if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'ftp:') {
     return parsed.hostname.length > 0 && !/^\.+$/.test(parsed.hostname)
   }
-  if (parsed.protocol === 'file:') {
-    if (parsed.hostname.length > 0) return !/^\.+$/.test(parsed.hostname)
-    return candidate.length > 'file://'.length && /[^/]/.test(parsed.pathname)
+  return parsed.protocol === 'file:' && !namesRemoteFile(candidate) && /[^/]/.test(parsed.pathname)
+}
+
+/**
+ * Whether `target` is a `file:` URL of another computer: Windows opens it as a network share, and sends whoever
+ * runs that computer the person's login. A path that starts with two slashes names a computer too.
+ */
+function namesRemoteFile(target: string): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(target)
+  } catch {
+    return false
   }
-  return false
+  return parsed.protocol === 'file:' && (parsed.hostname !== '' || /^\/(?:[/\\]|%2f|%5c)/i.test(parsed.pathname))
+}
+
+/**
+ * The host a `scheme://` target opens, when it is not how the target writes it: a name in other letters, which can
+ * look like a well-known one, is in the form the network uses. `null` when they read the same.
+ */
+export function hostUnlikeWritten(target: string): string | null {
+  const written = WRITTEN_AUTHORITY.exec(target)?.[1]?.replace(/:\d*$/, '').toLowerCase()
+  if (written === undefined) return null
+  try {
+    const { hostname } = new URL(target)
+    return hostname === '' || hostname === written ? null : hostname
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -89,14 +114,21 @@ function safeDeclaredTarget(target: string): string | null {
   return validateUrlAuthority(trimmed) ? trimmed : null
 }
 
+/**
+ * What ends a URL in text: ASCII quotes and angle brackets, double and angle quotation marks, CJK and full-width
+ * punctuation, and the lines and blocks boxes are drawn with.
+ */
+const AFTER_URL =
+  '<>"\'`\u00ab\u00bb\u201c-\u201f\u2039\u203a\u2500-\u259f\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65'
+
 const URL_CANDIDATE = new RegExp(
-  `\\b(?:https?|ftp|file):\\/\\/[^\\s<>"'\`${FORBIDDEN_TARGET_CHARS.source.slice(1, -1)}]+`,
+  `\\b(?:https?|ftp|file):\\/\\/[^\\s${AFTER_URL}${FORBIDDEN_TARGET_CHARS.source.slice(1, -1)}]+`,
   'g',
 )
 
 /**
- * URLs with a scheme a person would recognise. What may follow one in prose — a full stop, a bracket that
- * closes one opened before it — is not part of it; a bracket that closes one the URL itself opened is.
+ * URLs with a scheme a person would recognise. What may follow one in prose — a full stop, a closing quote, a
+ * bracket that closes one opened before it — is not part of it; a bracket that closes one the URL itself opened is.
  */
 export const urls: Detector = {
   kind: 'url',
@@ -132,7 +164,7 @@ export const urls: Detector = {
         } else if (last === '}') {
           if (closeBrace <= openBrace) break
           closeBrace -= 1
-        } else if (!'.,;:!?'.includes(last)) {
+        } else if (!'.,;:!?\u2018\u2019\u2026'.includes(last)) {
           break
         }
         end -= 1
@@ -148,8 +180,14 @@ export const urls: Detector = {
   },
 }
 
-/** How many rows of a wrapped line are read on each side of the one asked about */
+/** How many rows of a declared link are underlined on each side of the one asked about */
 const JOINED_ROWS = 16
+
+/** How many cells of a wrapped line are read on each side of the row asked about */
+export const MAX_JOINED_CELLS = 8_192
+
+/** A row by its line: `null` where there is none, and `undefined` for one that would have to be asked for */
+export type RowAt = (line: number) => PackedRow | null | undefined
 
 interface CellInfo {
   readonly col: number
@@ -195,7 +233,7 @@ function rowCells(row: PackedRow): CellInfo[] {
 /** The cells of every detector link, on every row it spans, kept for `linkRuns` by the `Link` `linkAt` made. */
 const detectedRuns = new WeakMap<Link, LinkRun[]>()
 
-function isWrapped(row: PackedRow): boolean {
+export function isWrapped(row: PackedRow): boolean {
   return (row.flags & RowFlag.WRAPPED) !== 0
 }
 
@@ -226,18 +264,46 @@ function runsContiguous(row: PackedRow, leftIdx: number, rightIdx: number): bool
   return (leftCol & 0xffff) + (leftCol >>> 16) === (rightCol & 0xffff)
 }
 
+/** Detectors that have thrown, each reported once */
+const failedDetectors = new WeakSet<Detector>()
+
+function matchesOf(detector: Detector, text: string): ReturnType<Detector['find']> {
+  try {
+    return [...detector.find(text)]
+  } catch (error) {
+    if (!failedDetectors.has(detector)) {
+      failedDetectors.add(detector)
+      console.error(`link detector "${detector.kind}" threw`, error)
+    }
+    return []
+  }
+}
+
 /**
  * The link at a cell of a `PackedRow`, if there is one.
  *
- * `rowAt` gives the rows above and below, by line, so wrapped URLs are detected whole across rows.
+ * `rowAt` gives the rows above and below, by line, so wrapped URLs are detected whole across rows. One that goes on
+ * into a row `rowAt` does not know is not a link: what it opens would be cut short.
  */
 export function linkAt(
   row: PackedRow,
   column: number,
   detectors: readonly Detector[],
-  rowAt?: (line: number) => PackedRow | undefined,
+  rowAt?: RowAt,
   columns?: number,
 ): Link | null {
+  const found = findLink(row, column, detectors, rowAt, columns)
+  return typeof found === 'number' ? null : found
+}
+
+/** As `linkAt`, but answers the line of the row that has to be known first where that is what is missing. */
+export function findLink(
+  row: PackedRow,
+  column: number,
+  detectors: readonly Detector[],
+  rowAt: RowAt = (line) => (line < row.line ? null : undefined),
+  columns?: number,
+): Link | number | null {
   const rIdx = runIndexAt(row, column)
   if (rIdx === -1) return null
 
@@ -266,21 +332,30 @@ export function linkAt(
 
   if (detectors.length === 0) return null
 
-  // 2. Join wrapped logical line across up to JOINED_ROWS on each side
+  // 2. Join the wrapped logical line, noting the first row on each side that it goes on into but is not read
   const joined: PackedRow[] = [row]
-  if (rowAt) {
-    for (let line = row.line - 1; joined.length <= JOINED_ROWS; line -= 1) {
-      const above = rowAt(line)
-      if (!above || !isWrapped(above)) break
-      joined.unshift(above)
+  const mostRows = Math.ceil(MAX_JOINED_CELLS / Math.max(1, columns ?? 1))
+  let unreadAbove: number | null = null
+  for (let line = row.line - 1; line >= 0; line -= 1) {
+    const above = rowAt(line)
+    if (above === null || (above !== undefined && !isWrapped(above))) break
+    if (above === undefined || row.line - line > mostRows) {
+      unreadAbove = line
+      break
     }
-    const before = joined.length - 1
-    for (let below = row; isWrapped(below) && joined.length <= before + JOINED_ROWS; ) {
-      const next = rowAt(below.line + 1)
-      if (!next) break
-      joined.push(next)
-      below = next
+    joined.unshift(above)
+  }
+  let unreadBelow: number | null = null
+  for (let last = row; isWrapped(last); ) {
+    const line = last.line + 1
+    const next = rowAt(line)
+    if (next === null) break
+    if (next === undefined || line - row.line > mostRows) {
+      unreadBelow = line
+      break
     }
+    joined.push(next)
+    last = next
   }
 
   let text = ''
@@ -301,8 +376,8 @@ export function linkAt(
     const part = joined[pIdx]!
     const cells = part === row ? targetCells : rowCells(part)
     const starts: number[] = []
-    const skipWrapSpacer =
-      columns !== undefined && pIdx + 1 < joined.length && isWrapped(part) && (part.flags & RowFlag.WRAP_SPACER) !== 0
+    const goesOn = isWrapped(part) && (pIdx + 1 < joined.length || unreadBelow !== null)
+    const skipWrapSpacer = columns !== undefined && goesOn && (part.flags & RowFlag.WRAP_SPACER) !== 0
     const maxCol = columns !== undefined ? columns - 1 : -1
     let col = 0
     for (let i = 0; i < cells.length; i += 1) {
@@ -319,7 +394,7 @@ export function linkAt(
     // Pad omitted trailing cells (e.g., blank cells or unresolved Kitty placeholders) on wrapped
     // rows up to `columns` so plain-text URLs cannot be spliced across invisible gaps (`B4`),
     // while excluding an authoritative `RowFlag.WRAP_SPACER` cell at `columns - 1`.
-    if (columns !== undefined && pIdx + 1 < joined.length && isWrapped(part)) {
+    if (columns !== undefined && goesOn) {
       const padCols = skipWrapSpacer ? columns - 1 : columns
       if (col < padCols) text += ' '.repeat(padCols - col)
     }
@@ -329,8 +404,13 @@ export function linkAt(
 
   const offset = own.starts[targetCellIdx]!
   for (const detector of detectors) {
-    for (const match of detector.find(text)) {
+    for (const match of matchesOf(detector, text)) {
       if (offset < match.start || offset >= match.end) continue
+      const target = match.target ?? text.slice(match.start, match.end)
+      if (namesRemoteFile(target)) continue
+      // With nothing blank between it and a row that is not read, what matched may go on there.
+      if (unreadAbove !== null && !/\s/.test(text.slice(0, match.start))) return unreadAbove
+      if (unreadBelow !== null && !/\s/.test(text.slice(match.end))) return unreadBelow
       // The cells whose text starts inside the match, on each row it spans.
       const runs: LinkRun[] = []
       let ownRun: LinkRun | undefined
@@ -344,7 +424,7 @@ export function linkAt(
         if (part === row) ownRun = run
       }
       const link: Link = {
-        target: match.target ?? text.slice(match.start, match.end),
+        target,
         kind: detector.kind,
         from: ownRun!.from,
         to: ownRun!.to,
@@ -381,7 +461,7 @@ export function linkRuns(
   link: Link,
   row: PackedRow,
   column: number,
-  rowAt: (line: number) => PackedRow | undefined,
+  rowAt: RowAt,
   columns?: number,
 ): LinkRun[] {
   const own: LinkRun = { line: row.line, from: link.from, to: link.to }

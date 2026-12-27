@@ -854,7 +854,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
     unsubA()
 
     // 4. H4: Re-entrant unsubscribe during multi-frame subscribe() replay preserves undelivered frames
-    //    [2, 3] for the next subscriber AND does not auto-ack when zero sinks remain!
+    //    [2, 3] for the next subscriber, after the screen so far, AND does not auto-ack when zero sinks remain!
     const replay = await client.attachSession(202)
     pipe.pushBroker(replay.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'f1') })
     pipe.pushBroker(replay.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'f2') })
@@ -879,7 +879,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
       onSearchMatches: () => {},
       onSearchDelta: () => {},
     })
-    expect(replaySeen2).toEqual([2, 3])
+    expect(replaySeen2).toEqual([1, 2, 3])
     expect(acks.length).toBe(acksBeforeReplay + 1)
     unsubNext()
 
@@ -911,15 +911,15 @@ describe('TerminalClient & BrokerSessionSource', () => {
     handoff.subscribe(sinkA, { manualAck: true, onSubscribed: (u) => { unsubHandoffA = u } })
     expect(handoffA).toEqual([1])
     pipe.pushBroker(handoff.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(3, 'h3') })
-    // sinkB receives undelivered buffered frame 2 in order during handoff, then live frame 3!
-    expect(handoffB).toEqual([2, 3])
+    // sinkB receives the screen so far and undelivered buffered frame 2 in order during handoff, then live frame 3!
+    expect(handoffB).toEqual([1, 2, 3])
     const unsubHandoffC = handoff.subscribe({
       onFrame: (fc) => handoffC.push(fc.seq),
       onSearchMatches: () => {},
       onSearchDelta: () => {},
     })
-    // sinkC MUST NOT receive stale frame 2 from bufferedFrames!
-    expect(handoffC).toEqual([])
+    // sinkC receives the current screen, and MUST NOT receive stale frame 2 from bufferedFrames!
+    expect(handoffC).toEqual([3])
     unsubHandoffB()
     unsubHandoffC()
 
@@ -1012,7 +1012,8 @@ describe('TerminalClient & BrokerSessionSource', () => {
     pipe.pushBroker(fanOutClose.streamId, PUSH_REQ_ID, { kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     expect(fanEvents).toEqual(['A:exited'])
 
-    // 9. Re-entrant unsub1() + subscribe(sink2) during multi-frame live replay MUST deliver f2 to sink2 (no drop/credit stall)
+    // 9. Re-entrant unsub1() + subscribe(sink2) during multi-frame live replay MUST deliver the screen
+    //    so far and then f2 to sink2 (no drop/credit stall)
     const liveReenter = await client.attachSession(210, { maxInFlightFrames: 2 })
     pipe.pushBroker(liveReenter.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'lr1') })
     pipe.pushBroker(liveReenter.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'lr2') })
@@ -1044,11 +1045,12 @@ describe('TerminalClient & BrokerSessionSource', () => {
       { manualAck: true, onSubscribed: (u) => { unsubLr1 = u } },
     )
     expect(lr1Seen).toEqual([1])
-    expect(lr2Seen).toEqual([2])
+    expect(lr2Seen).toEqual([1, 2])
     expect(acks.at(-1)).toMatchObject({ streamId: liveReenter.streamId, seq: 2 })
     unsubLr2()
 
-    // 10. Re-entrant unsub1() + subscribe(sink2) during multi-frame disposed replay delivers f2 BEFORE exited,
+    // 10. Re-entrant unsub1() + subscribe(sink2) during multi-frame disposed replay delivers the screen so far
+    //     and f2 BEFORE exited,
     //     and source.dispose() inside onFrame(f1) never resurrects f2
     const dispReenter = await client.attachSession(211)
     pipe.pushBroker(dispReenter.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'dr1') })
@@ -1073,7 +1075,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
       },
       { onSubscribed: (u) => { unsubDr1 = u } },
     )
-    expect(dr2Trace).toEqual(['frame:2', 'event:exited'])
+    expect(dr2Trace).toEqual(['frame:1', 'frame:2', 'event:exited'])
 
     const dispKill = await client.attachSession(212)
     pipe.pushBroker(dispKill.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(1, 'dk1') })
@@ -1135,7 +1137,8 @@ describe('TerminalClient & BrokerSessionSource', () => {
     const client = await TerminalClient.connect(pipe.stream)
 
     // H1: Prior sink consumes frame 1 and unsubscribes leaving lastSeq=1, lastAckedSeq=0, bufferedFrames=[].
-    //     When a fresh TerminalView attaches with manualAck: true, owedAckSeq is 0 so credit replenishes immediately!
+    //     A fresh TerminalView attaching with manualAck: true is given that screen and owes no ack for it, so
+    //     credit replenishes immediately!
     const h1 = await client.attachSession(301, { maxInFlightFrames: 1 })
     const unsubPrior = h1.subscribe(
       { onFrame: () => {}, onSearchMatches: () => {}, onSearchDelta: () => {} },
@@ -1150,12 +1153,12 @@ describe('TerminalClient & BrokerSessionSource', () => {
       { onFrame: (f) => h1Frames.push(f.seq), onSearchMatches: () => {}, onSearchDelta: () => {} },
       { manualAck: true },
     )
-    expect(h1Frames).toEqual([])
+    expect(h1Frames).toEqual([1])
     expect(acks.length).toBe(acksBeforeH1 + 1)
     expect(acks.at(-1)).toEqual({ streamId: h1.streamId, seq: 1 })
     // Subsequent frame 2 delivered to view sets owedAckSeq=2 -> held until view calls ackFrame(2)
     pipe.pushBroker(h1.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(2, 'for-view') })
-    expect(h1Frames).toEqual([2])
+    expect(h1Frames).toEqual([1, 2])
     expect(acks.length).toBe(acksBeforeH1 + 1)
     h1.ackFrame(2)
     expect(acks.at(-1)).toEqual({ streamId: h1.streamId, seq: 2 })
@@ -1192,7 +1195,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
       },
       { manualAck: true, onSubscribed: (u) => { unsubS1 = u } },
     )
-    expect(trace).toEqual(['s1:1', 's2:2', 's2:3'])
+    expect(trace).toEqual(['s1:1', 's2:1', 's2:2', 's2:3'])
     expect(acks.length).toBe(acksBeforeH2 + 1)
     expect(acks.at(-1)).toEqual({ streamId: h2.streamId, seq: 3 })
     unsubS2()
@@ -1200,6 +1203,7 @@ describe('TerminalClient & BrokerSessionSource', () => {
     // H3: Re-entrant unsub1() + subscribe(sameSink) on unique subscription tokens:
     //     (a) calling stale unsub1() a second time does NOT kill u2,
     //     (b) with RAW_OUTPUT + buffered [F1, F2] + exited, endedEvent is delivered ONCE to u2 AFTER F2!
+    //     u2 is a new subscription, so it starts from the screen F1 made.
     const h3 = await client.attachSession(303, {
       flags: SubFlags.VIEW | SubFlags.EVENTS | SubFlags.RAW_OUTPUT, onRawOutput: () => {},
     })
@@ -1227,14 +1231,14 @@ describe('TerminalClient & BrokerSessionSource', () => {
       onEvent: (ev) => h3Log.push(`event:${ev.kind}`),
     }
     h3.subscribe(sameSink, { onSubscribed: (u) => { u1 = u } })
-    expect(h3Log).toEqual(['frame:1', 'frame:2', 'event:exited'])
+    expect(h3Log).toEqual(['frame:1', 'frame:1', 'frame:2', 'event:exited'])
 
     // u2 is still alive (stale u1() did not kill it) and receives subsequent live frames
     pipe.pushBroker(h3.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(3, 'r3') })
-    expect(h3Log).toEqual(['frame:1', 'frame:2', 'event:exited', 'frame:3'])
+    expect(h3Log).toEqual(['frame:1', 'frame:1', 'frame:2', 'event:exited', 'frame:3'])
     u2()
     pipe.pushBroker(h3.streamId, PUSH_REQ_ID, { kind: 'frame', frame: sampleFrame(4, 'r4') })
-    expect(h3Log).toEqual(['frame:1', 'frame:2', 'event:exited', 'frame:3'])
+    expect(h3Log).toEqual(['frame:1', 'frame:1', 'frame:2', 'event:exited', 'frame:3'])
 
     client.close()
   })

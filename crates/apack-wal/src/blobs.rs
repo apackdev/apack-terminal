@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use apack_proto::types::{BlobHash, ImageEncoding};
 use sha2::{Digest, Sha256};
 
+use crate::directory::unless_missing;
 use crate::safe_fs::{
     check_file_size, create_private_dir, create_private_file, read_regular_file_bounded, sync_dir,
     verify_private_dir_meta, verify_real_dir,
@@ -204,14 +205,11 @@ pub fn read_blob(recording_dir: &Path, hash: BlobHash, encoding: ImageEncoding) 
 fn existing_blobs_dir(recording_dir: &Path) -> Result<Option<std::path::PathBuf>, WalError> {
     verify_real_dir(recording_dir)?;
     let blobs_dir = recording_dir.join("blobs");
-    match fs::symlink_metadata(&blobs_dir) {
-        Ok(meta) => {
-            verify_private_dir_meta(&meta, WalError::InvalidFormat("blobs path is not a directory"))?;
-            Ok(Some(blobs_dir))
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(WalError::Io(err)),
-    }
+    let Some(meta) = unless_missing(fs::symlink_metadata(&blobs_dir))? else {
+        return Ok(None);
+    };
+    verify_private_dir_meta(&meta, WalError::InvalidFormat("blobs path is not a directory"))?;
+    Ok(Some(blobs_dir))
 }
 
 /// Computes total on-disk bytes occupied by canonical files inside `<recording_dir>/blobs/`.

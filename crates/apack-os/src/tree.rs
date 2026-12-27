@@ -1,9 +1,9 @@
 //! Kernel-enforced process-tree ownership and foreground process inspection.
 //!
 //! - On Windows, [`TreeGuard`] owns a Win32 Job Object configured with
-//!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so closing the guard (or crashing the broker) atomically
-//!   terminates the entire process tree, and [`TreeGuard::owns`] queries
-//!   `JobObjectBasicProcessIdList` natively.
+//!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so dropping the guard (or crashing the broker) atomically
+//!   terminates the entire process tree (`TreeGuard::release` lets go of it instead), and
+//!   [`TreeGuard::owns`] queries `JobObjectBasicProcessIdList` natively.
 //! - On Unix, [`TreeGuard`] records the session leader PID and [`TreeGuard::owns`] performs the
 //!   bounded ancestry/session-id check in [`crate::signal::inside_tree`].
 
@@ -145,23 +145,6 @@ pub fn argv_for_pid(pid: u32) -> Option<Vec<String>> {
         let argv: Vec<String> =
             system.process(of)?.cmd().iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
         (!argv.is_empty()).then_some(argv)
-    }
-}
-
-/// Reads the command-line `argv` of the foreground process group leader of a PTY master.
-///
-/// Used by the broker to vouch for `OSC 7501` program status claims against the actual foreground
-/// executable. Returns `None` on Windows or when unavailable.
-pub fn foreground_argv(master: &(dyn MasterPty + Send)) -> Option<Vec<String>> {
-    #[cfg(not(unix))]
-    {
-        let _ = master;
-        None
-    }
-    #[cfg(unix)]
-    {
-        let pid: i32 = master.process_group_leader()?;
-        argv_for_pid(u32::try_from(pid).ok()?)
     }
 }
 

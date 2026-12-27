@@ -3,11 +3,12 @@
 //! cross-platform files.
 //!
 //! **Why this matters for mutation testing:**
-//! - Linux mutation shards skip `#[cfg(windows)]` / `#[cfg(not(unix))]` regions (not compiled on Linux).
+//! - `cargo mutants` does not evaluate `cfg`: on a Linux shard it mutates a `#[cfg(windows)]` region too, which Linux
+//!   never compiles, so every such mutant passes the suite and is reported missed whatever the tests are.
 //! - Windows mutation CI (`.github/workflows/mutants.yml`) only mutates files listed in
 //!   `.cargo/windows-only` (because mixed files contain `#[cfg(unix)]` arms that Windows does not compile).
-//! - Consequently, any Windows-only function, `impl`, inline `mod`, trait default method, or mutable
-//!   branch/operator placed outside `.cargo/windows-only` is a silent blind spot for BOTH mutation gates.
+//! - Consequently, a Windows-only function, `impl`, inline `mod`, trait default method, or mutable
+//!   branch/operator placed outside `.cargo/windows-only` has mutants that no test on any runner can kill.
 //!
 //! Thin wiring (such as `mod foo_windows;`, `use`, struct/enum/union fields & variants, match-arm
 //! delegation, or single-call delegation into `*_windows.rs`) is permitted in mixed files; real
@@ -1726,6 +1727,8 @@ impl<'ast> Visit<'ast> for MutableLogicFinder {
                 syn::UnOp::Neg(_) if !matches!(&*u.expr, Expr::Lit(_)) => self.flag("unary negation `-`"),
                 _ => self.visit_expr(&u.expr),
             },
+            // `cargo mutants` deletes a field that a base would fill in
+            Expr::Struct(s) if s.rest.is_some() => self.flag("struct literal with a `..base`"),
             Expr::Macro(m) => self.visit_macro(&m.mac),
             Expr::Closure(c) => {
                 // Inside macro invocations, `syn` can parse a leading or-pattern + bitwise OR

@@ -365,72 +365,31 @@ fn client_mock_transport_fin_req_id_and_multi_frame() {
 fn timeout_and_idle_compression_helpers_unit() {
     // Pure timeout helpers for Reactor and Shard + cooperative idle compression helper (cross-platform!).
     let now = apack_core::time::TimestampMs::from_millis(1_000);
-    assert_eq!(reactor_wait_timeout(None, now, true, Duration::from_millis(50), false), Duration::from_secs(1));
-    assert_eq!(reactor_wait_timeout(None, now, false, Duration::from_millis(50), false), Duration::from_millis(50));
-    assert_eq!(
-        reactor_wait_timeout(
-            Some(apack_core::time::TimestampMs::from_millis(1_120)),
-            now,
-            true,
-            Duration::from_secs(5),
-            false
-        ),
-        Duration::from_millis(120)
-    );
-    assert_eq!(reactor_wait_timeout(None, now, true, Duration::from_secs(5), true), Duration::from_millis(25));
+    let ms = Duration::from_millis;
+    assert_eq!(reactor_wait_timeout(None, now, true, ms(50), None), None, "nothing is due: only an event wakes it");
+    assert_eq!(reactor_wait_timeout(None, now, false, ms(50), None), Some(ms(50)));
+    let timer = Some(apack_core::time::TimestampMs::from_millis(1_120));
+    assert_eq!(reactor_wait_timeout(timer, now, true, ms(50), None), Some(ms(120)));
+    assert_eq!(reactor_wait_timeout(timer, now, false, ms(50), Some(ms(70))), Some(ms(50)));
+    assert_eq!(reactor_wait_timeout(timer, now, false, ms(90), Some(ms(70))), Some(ms(70)));
 
     assert_eq!(resolve_scrollback_lines(0), 10_000);
     assert_eq!(resolve_scrollback_lines(500), 500);
 
     assert_eq!(
-        shard_session_wait_timeout(None, now, true, false, false, false, Duration::ZERO, Duration::from_secs(2)),
+        shard_session_wait_timeout(None, now, true, false, Duration::ZERO, Duration::from_secs(2)),
         Duration::from_millis(20)
     );
     assert_eq!(
-        shard_session_wait_timeout(None, now, false, true, false, false, Duration::ZERO, Duration::from_secs(2)),
-        Duration::from_millis(20)
-    );
-    assert_eq!(
-        shard_session_wait_timeout(None, now, false, false, true, false, Duration::ZERO, Duration::from_secs(2)),
-        Duration::from_millis(20)
-    );
-    assert_eq!(
-        shard_session_wait_timeout(
-            None,
-            now,
-            false,
-            false,
-            false,
-            true,
-            Duration::from_secs(5),
-            Duration::from_secs(2)
-        ),
+        shard_session_wait_timeout(None, now, false, true, Duration::from_secs(5), Duration::from_secs(2)),
         Duration::from_secs(5)
     );
     assert_eq!(
-        shard_session_wait_timeout(
-            None,
-            now,
-            false,
-            false,
-            false,
-            false,
-            Duration::from_millis(500),
-            Duration::from_secs(2)
-        ),
+        shard_session_wait_timeout(None, now, false, false, Duration::from_millis(500), Duration::from_secs(2)),
         Duration::from_millis(1_500)
     );
     assert_eq!(
-        shard_session_wait_timeout(
-            None,
-            now,
-            false,
-            false,
-            false,
-            false,
-            Duration::from_secs(2),
-            Duration::from_secs(2)
-        ),
+        shard_session_wait_timeout(None, now, false, false, Duration::from_secs(2), Duration::from_secs(2)),
         Duration::from_millis(5)
     );
     assert_eq!(
@@ -438,8 +397,6 @@ fn timeout_and_idle_compression_helpers_unit() {
             Some(apack_core::time::TimestampMs::from_millis(1_010)),
             now,
             true,
-            false,
-            false,
             false,
             Duration::ZERO,
             Duration::from_secs(2)
@@ -579,8 +536,8 @@ fn timeout_and_idle_compression_helpers_unit() {
     let mut seen = Vec::new();
     assert!(drain_events_bounded(&rx, 2, |v| seen.push(v)));
     assert_eq!(seen, vec![1, 2]);
-    assert_eq!(clamp_reactor_wait(Duration::from_secs(1), true), Duration::ZERO);
-    assert_eq!(clamp_reactor_wait(Duration::from_secs(1), false), Duration::from_secs(1));
+    assert_eq!(clamp_reactor_wait(None, true), Some(Duration::ZERO));
+    assert_eq!(clamp_reactor_wait(None, false), None);
     assert!(!drain_events_bounded(&rx, 2, |v| seen.push(v)));
     assert_eq!(seen, vec![1, 2, 3]);
 
@@ -702,7 +659,19 @@ fn shard_direct_handle_load_shutdown_drop_and_no_such_session() {
     assert_eq!(s1.session_load(), 0);
     assert_eq!(s1.telemetry(), (0, 0));
     let shards = [s0, s1];
-    assert_eq!(pick_least_loaded_shard(&shards), 1);
+    let sid = |n| SessionId::new(n).unwrap();
+    let on = |shard_idx| crate::transport_loop::StartingSession { shard_idx, teardowns: 0 };
+    let mut starting = std::collections::HashMap::new();
+    assert_eq!(pick_least_loaded_shard(&shards, &starting), 1);
+    // Sessions still starting count for the shard they were placed on, and for no other.
+    starting.insert(sid(100), on(1));
+    assert_eq!(pick_least_loaded_shard(&shards, &starting), 1);
+    starting.insert(sid(101), on(1));
+    starting.insert(sid(102), on(1));
+    assert_eq!(pick_least_loaded_shard(&shards, &starting), 0);
+    starting.insert(sid(103), on(0));
+    starting.insert(sid(104), on(0));
+    assert_eq!(pick_least_loaded_shard(&shards, &starting), 1);
     let [mut s0, s1] = shards;
 
     // Explicit ShardHandle::shutdown() must stop the shard thread BEFORE Drop!
@@ -730,10 +699,8 @@ fn shard_keyframe_seek_fallback_and_exit_status_unit() {
     assert_eq!(parse_exit_status(&ok0), (Some(0), None));
     let ok42 = portable_pty::ExitStatus::with_exit_code(42);
     assert_eq!(parse_exit_status(&ok42), (Some(42), None));
-    let sig = portable_pty::ExitStatus::with_signal("Terminated");
-    let (code, sig_name) = parse_exit_status(&sig);
-    assert_eq!(code, None);
-    assert!(sig_name.is_some());
+    let sig = portable_pty::ExitStatus::with_signal("SIGTERM");
+    assert_eq!(parse_exit_status(&sig), (None, Some(String::from("SIGTERM"))));
 
     // Capture keyframe with non-zero scrollback history, then restore via BOTH matching ABI
     // (lossless snapshot) AND mismatched ABI (visual text fallback with multiple + empty rows).
@@ -975,7 +942,7 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
         std::fs::create_dir_all(p).unwrap();
     }
     let held_attempts = AtomicUsize::new(0);
-    let mut held_listener: Option<interprocess::local_socket::Listener> = None;
+    let mut held_listener: Option<apack_os::transport::Listener> = None;
     let stream = crate::proxy::connect_or_autostart_with(&sock_held, true, Duration::from_secs(3), |path| {
         let n = held_attempts.fetch_add(1, Ordering::AcqRel);
         if n == 0 {
@@ -1117,6 +1084,9 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
         stdin_eof: false,
         reconnected: false,
         replaying: false,
+        fin_sent: false,
+        client_gone: false,
+        client_tail: Default::default(),
     });
     let saw_flag = AtomicBool::new(false);
     assert!(crate::proxy::mark_broker_byte_and_clear_replay(&saw_flag, &link_clr));
@@ -1133,7 +1103,7 @@ fn pr3_proxy_autostart_retries_held_exit_clean_exit_timeout_stderr_and_stdin_err
         std::fs::create_dir_all(p).unwrap();
     }
     let zero_attempts = AtomicUsize::new(0);
-    let mut zero_listener: Option<interprocess::local_socket::Listener> = None;
+    let mut zero_listener: Option<apack_os::transport::Listener> = None;
     let stream = crate::proxy::connect_or_autostart_with(&sock_zero, true, Duration::from_secs(3), |path| {
         let n = zero_attempts.fetch_add(1, Ordering::AcqRel);
         if n == 0 {

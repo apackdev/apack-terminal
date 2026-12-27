@@ -83,6 +83,24 @@ describe('drawRow & sessionTheme (v2 PackedRow)', () => {
     expect(hidden.glyphs.map((g) => g.text)).toEqual(['AB', 'CD'])
   })
 
+  it('draws an overline over the cells of a run, blank ones too, in the colour of its text', () => {
+    const over = PackedStyleFlag.OVERLINE
+    const r = packRow({
+      line: 0,
+      styles: [{}, { flags: over }, { fg: packedRgb(0x00ff00), flags: over | (1 << 2) }],
+      runs: [
+        { colStart: 0, colLen: 3, text: 'a b', styleIdx: 1 },
+        { colStart: 3, colLen: 1, text: 'c', styleIdx: 0 },
+        { colStart: 4, colLen: 1, text: 'd', styleIdx: 2 },
+      ],
+    })
+    expect(drawRow(r, theme).lines).toEqual([
+      { kind: 'overline', column: 0, cells: 3, color: theme.foreground },
+      { kind: 'single', column: 4, cells: 1, color: 0x00ff00 },
+      { kind: 'overline', column: 4, cells: 1, color: 0x00ff00 },
+    ])
+  })
+
   it('handles wide PER_CELL grapheme clusters without splitting and narrow non-BMP runs without breaking surrogate pairs', () => {
     const r = packRow({
       line: 0,

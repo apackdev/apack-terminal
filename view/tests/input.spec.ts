@@ -49,6 +49,36 @@ describe('Input & keyboard handling', () => {
     ])
   })
 
+  describe('the copy and paste shortcuts', () => {
+    /** Presses a key and says whether the view copied, the program was sent it, or it was left to the browser */
+    function pressed(mac: boolean, init: KeyboardEventInit): string {
+      const copied: string[] = []
+      const { view, source, key } = mountedView({ mac, onCopy: (text) => { copied.push(text) } })
+      source.send(frame({ size: { cols: 10, rows: 1 }, rows: [row(0, 'hello')] }))
+      view.selectAll()
+      const event = key('keydown', init)
+      const did = [...(copied.length > 0 ? ['copied'] : []), ...(source.keys.length > 0 ? ['sent'] : [])]
+      return did.join() || (event.defaultPrevented ? 'swallowed' : 'left')
+    }
+    const held = (mac: boolean) => (mac ? { metaKey: true } : { ctrlKey: true, shiftKey: true })
+
+    it.each([true, false])('are of the letter the key types, wherever a layout has it (mac: %s)', (mac) => {
+      // Dvorak has C where a US keyboard has I and V where it has the full stop, and types J and K with their keys.
+      expect(pressed(mac, { code: 'KeyC', key: mac ? 'c' : 'C', ...held(mac) })).toBe('copied')
+      expect(pressed(mac, { code: 'KeyI', key: mac ? 'c' : 'C', ...held(mac) })).toBe('copied')
+      expect(pressed(mac, { code: 'Period', key: mac ? 'v' : 'V', ...held(mac) })).toBe('left')
+      expect(pressed(mac, { code: 'KeyC', key: mac ? 'j' : 'J', ...held(mac) })).toBe(mac ? 'left' : 'sent')
+      expect(pressed(mac, { code: 'KeyV', key: mac ? 'k' : 'K', ...held(mac) })).toBe(mac ? 'left' : 'sent')
+      expect(pressed(mac, { code: 'KeyV', key: '.', ...held(mac) })).toBe(mac ? 'left' : 'sent')
+    })
+
+    it.each([true, false])('are of the key in its place where a layout types no Latin letters (mac: %s)', (mac) => {
+      expect(pressed(mac, { code: 'KeyC', key: 'с', ...held(mac) })).toBe('copied')
+      expect(pressed(mac, { code: 'KeyV', key: 'м', ...held(mac) })).toBe('left')
+      expect(pressed(mac, { code: 'KeyI', key: 'ш', ...held(mac) })).toBe(mac ? 'left' : 'sent')
+    })
+  })
+
   it('handles repeat/release, AltGr on Windows/Linux, and macOS optionIsAlt', () => {
     const { source, key } = mountedView({ mac: false })
     key('keydown', { code: 'KeyJ', key: 'j', repeat: true })

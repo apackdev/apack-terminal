@@ -10,15 +10,13 @@ use std::time::{Duration, Instant};
 use apack_core::broker::{CloseReason, StreamAttachmentId};
 use apack_core::flow::QueuedMessage;
 use apack_core::lease::ConnId;
-use apack_os::transport::{hang_up, let_go};
+use apack_os::transport::{Listener, hang_up, let_go};
 use apack_proto::messages::BrokerMsg;
 use apack_proto::types::{NonZeroStreamId, RequestId, StreamId};
+use interprocess::local_socket::Stream;
 use interprocess::local_socket::traits::Listener as _;
-use interprocess::local_socket::{Listener, Stream};
 
-use crate::transport_loop::{
-    ConnState, MAX_CONNECTIONS, ReactorState, can_accept_pre_auth_conn, drain_deadline_expired,
-};
+use crate::transport_loop::{ClosingDeadline, ConnState, MAX_CONNECTIONS, ReactorState, can_accept_pre_auth_conn};
 use crate::{fill_random, now_monotonic_ms};
 
 const WIN_CONN_READ_BUF_BYTES: usize = 32_768;
@@ -26,6 +24,10 @@ const WIN_CONN_READ_BUF_BYTES: usize = 32_768;
 /// Small per-connection in-flight window so backpressure stays inside `BrokerCore`'s 16 MiB
 /// priority-scheduled `OutboundQueue` and never blocks the single-threaded Control Reactor.
 const WIN_WRITE_WINDOW: usize = 8;
+
+/// Bytes a writer thread hands the pipe at once (`8 KiB`). A pipe write returns only when all of it was
+/// read, so this is how finely a closing connection's progress shows.
+const WIN_WRITE_PIECE: usize = 8_192;
 
 /// Bounded capacity for Windows transport events sent from pipe threads to the Control Reactor.
 pub(crate) const WIN_EVENT_CHANNEL_CAP: usize = 256;
@@ -58,6 +60,8 @@ pub(crate) struct WinConnHandle {
     pub(crate) tx: mpsc::SyncSender<WinWriteMsg>,
     pub(crate) pending_chunk: Option<Vec<u8>>,
     pub(crate) writer_done: Arc<AtomicBool>,
+    /// Set by the writer thread whenever the peer read a piece ([`WIN_WRITE_PIECE`]).
+    pub(crate) progressed: Arc<AtomicBool>,
     pub(crate) close_abrupt: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -67,7 +71,7 @@ pub(crate) struct DrainingWinConn {
     pub(crate) win: WinConnHandle,
     pub(crate) tail_chunks: VecDeque<Vec<u8>>,
     pub(crate) close_sent: bool,
-    pub(crate) deadline: Instant,
+    pub(crate) deadline: ClosingDeadline,
 }
 
 /// Returns `true` when a newly accepted Windows named-pipe connection satisfies shutdown,
@@ -132,17 +136,19 @@ pub(crate) fn abort_draining_win_conns(draining: &mut HashMap<ConnId, DrainingWi
 }
 
 /// Clamps the reactor wait duration to zero when a turn hit the Windows transport event cap.
-pub(crate) fn clamp_win_wait(wait_for: Duration, hit_cap: bool) -> Duration {
-    if hit_cap { Duration::ZERO } else { wait_for }
+pub(crate) fn clamp_win_wait(wait_for: Option<Duration>, hit_cap: bool) -> Option<Duration> {
+    if hit_cap { Some(Duration::ZERO) } else { wait_for }
 }
 
-/// Waits on the Windows reactor condvar until signalled or `wait_for` elapses.
-pub(crate) fn wait_for_win_wake(win_cond: &(Mutex<bool>, Condvar), wait_for: Duration) {
+/// Waits on the Windows reactor condvar until signalled or `wait_for` (`None`: for ever) elapses.
+pub(crate) fn wait_for_win_wake(win_cond: &(Mutex<bool>, Condvar), wait_for: Option<Duration>) {
     let (lock, cv) = win_cond;
     let mut woken = lock.lock().unwrap_or_else(|e| e.into_inner());
     if !*woken {
-        let (guard, _) = cv.wait_timeout(woken, wait_for).unwrap_or_else(|e| e.into_inner());
-        woken = guard;
+        woken = match wait_for {
+            Some(wait_for) => cv.wait_timeout(woken, wait_for).unwrap_or_else(|e| e.into_inner()).0,
+            None => cv.wait_while(woken, |woken| !*woken).unwrap_or_else(|e| e.into_inner()),
+        };
     }
     *woken = false;
 }
@@ -237,6 +243,8 @@ pub(crate) fn spawn_win_conn_io(
     let w_reader_done = Arc::clone(&reader_done);
     let writer_done = Arc::new(AtomicBool::new(false));
     let w_writer_done = Arc::clone(&writer_done);
+    let progressed = Arc::new(AtomicBool::new(false));
+    let w_progressed = Arc::clone(&progressed);
     let (wtx, wrx) = mpsc::sync_channel::<WinWriteMsg>(WIN_WRITE_WINDOW);
 
     let r_ev_tx = ev_tx.clone();
@@ -272,7 +280,10 @@ pub(crate) fn spawn_win_conn_io(
         while let Ok(msg) = wrx.recv() {
             match msg {
                 WinWriteMsg::Bytes(bytes) => {
-                    if writer.write_all(&bytes).is_err() {
+                    let written = bytes.chunks(WIN_WRITE_PIECE).try_for_each(|piece| {
+                        writer.write_all(piece).inspect(|()| w_progressed.store(true, Ordering::Release))
+                    });
+                    if written.is_err() {
                         let _ = ev_tx.send(WinTransportEvent::Closed(conn));
                         wake();
                         break;
@@ -312,6 +323,7 @@ pub(crate) fn spawn_win_conn_io(
         tx: wtx,
         pending_chunk: None,
         writer_done,
+        progressed,
         close_abrupt: Arc::new(move || {
             let _ = abrupt_tx.try_send(WinWriteMsg::CloseGraceful);
             let _ = hang_up(&hangup_stream);
@@ -348,6 +360,8 @@ impl ReactorState {
                         queued_frame_streams: HashMap::new(),
                         inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
                         inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                        inflight_shard_bytes: Arc::new(AtomicUsize::new(0)),
+                        inflight_input_bytes: Arc::new(AtomicUsize::new(0)),
                         pending_waits: Arc::new(AtomicUsize::new(0)),
                         fin_pending: Arc::new(AtomicBool::new(false)),
                     },
@@ -413,7 +427,7 @@ impl ReactorState {
                 win,
                 tail_chunks,
                 close_sent: false,
-                deadline: Instant::now() + self.graceful_drain_timeout,
+                deadline: ClosingDeadline::new(Instant::now(), self.graceful_drain_timeout),
             },
         );
         self.pump_draining_win(conn);
@@ -459,13 +473,12 @@ impl ReactorState {
         let now = Instant::now();
         let expired: Vec<ConnId> = self
             .draining_win
-            .iter()
+            .iter_mut()
             .filter_map(|(&conn, d)| {
-                if d.win.writer_done.load(Ordering::Acquire) || drain_deadline_expired(now, d.deadline) {
-                    Some(conn)
-                } else {
-                    None
+                if d.win.progressed.swap(false, Ordering::AcqRel) {
+                    d.deadline.progressed(now);
                 }
+                (d.win.writer_done.load(Ordering::Acquire) || d.deadline.expired(now)).then_some(conn)
             })
             .collect();
         for conn in expired {
@@ -560,6 +573,7 @@ mod tests {
 
     use crate::config::BrokerConfig;
     use crate::runtime::BrokerServer;
+    use crate::transport_loop::ClosingDeadline;
 
     /// `CTRL_CLOSE_EVENT` (`wincon.h`).
     const CTRL_CLOSE_EVENT: u32 = 2;
@@ -669,13 +683,14 @@ mod tests {
                         tx,
                         pending_chunk: None,
                         writer_done: Arc::new(AtomicBool::new(false)),
+                        progressed: Arc::new(AtomicBool::new(false)),
                         close_abrupt: Arc::new(move || {
                             closed_ref.fetch_add(1, Ordering::AcqRel);
                         }),
                     },
                     tail_chunks: VecDeque::new(),
                     close_sent: false,
-                    deadline: Instant::now() + Duration::from_secs(10),
+                    deadline: ClosingDeadline::new(Instant::now(), Duration::from_secs(10)),
                 },
             );
         }
@@ -683,6 +698,63 @@ mod tests {
         abort_draining_win_conns(&mut draining);
         assert!(draining.is_empty());
         assert_eq!(closed.load(Ordering::Acquire), 2);
+    }
+
+    /// A closing pipe is hung up on once its deadline passed without its peer reading a piece, or once its
+    /// writer is done, and not before.
+    #[test]
+    fn a_closing_pipe_gets_more_time_only_by_being_read() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+
+        use apack_core::lease::ConnId;
+
+        use super::{DrainingWinConn, WinConnHandle, WinTransportEvent, WinWriteMsg};
+        use crate::transport_loop::new_win_flush_test_reactor;
+
+        let (ev_tx, _ev_rx) = mpsc::sync_channel::<WinTransportEvent>(1);
+        let mut state = new_win_flush_test_reactor(ev_tx, Arc::new(|| {}));
+        let conn = ConnId::new(1).unwrap();
+        let idle_timeout = Duration::from_secs(60);
+        let hung_up = Arc::new(AtomicUsize::new(0));
+        let closing = |progressed: bool, writer_done: bool, deadline: ClosingDeadline| {
+            let (tx, _rx) = mpsc::sync_channel::<WinWriteMsg>(1);
+            let hung_up = Arc::clone(&hung_up);
+            DrainingWinConn {
+                win: WinConnHandle {
+                    tx,
+                    pending_chunk: None,
+                    writer_done: Arc::new(AtomicBool::new(writer_done)),
+                    progressed: Arc::new(AtomicBool::new(progressed)),
+                    close_abrupt: Arc::new(move || {
+                        hung_up.fetch_add(1, Ordering::AcqRel);
+                    }),
+                },
+                tail_chunks: VecDeque::new(),
+                close_sent: true,
+                deadline,
+            }
+        };
+        let fresh = ClosingDeadline::new(Instant::now(), idle_timeout);
+        let mut passed = fresh;
+        passed.at = Instant::now();
+        for (progressed, writer_done, deadline, stays, hang_ups) in [
+            (false, false, fresh, true, 0),
+            (true, false, passed, true, 0),
+            (false, false, passed, false, 1),
+            (false, true, fresh, false, 0),
+        ] {
+            hung_up.store(0, Ordering::Release);
+            state.draining_win.insert(conn, closing(progressed, writer_done, deadline));
+            state.reap_draining_win_conns();
+            assert_eq!(state.draining_win.contains_key(&conn), stays, "{progressed} {writer_done}");
+            assert_eq!(hung_up.load(Ordering::Acquire), hang_ups, "{progressed} {writer_done}");
+            if let Some(d) = state.draining_win.remove(&conn) {
+                assert!(!d.win.progressed.load(Ordering::Acquire), "progress counts once");
+                assert!(d.deadline.at > Instant::now());
+            }
+        }
     }
 
     #[test]
@@ -773,12 +845,15 @@ mod tests {
                     tx,
                     pending_chunk: None,
                     writer_done: Arc::new(AtomicBool::new(false)),
+                    progressed: Arc::new(AtomicBool::new(false)),
                     close_abrupt: Arc::new(|| {}),
                 },
                 stalled_frames: HashMap::new(),
                 queued_frame_streams: HashMap::new(),
                 inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
                 inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                inflight_shard_bytes: Arc::new(AtomicUsize::new(0)),
+                inflight_input_bytes: Arc::new(AtomicUsize::new(0)),
                 pending_waits: Arc::new(AtomicUsize::new(0)),
                 fin_pending: Arc::new(AtomicBool::new(false)),
             },

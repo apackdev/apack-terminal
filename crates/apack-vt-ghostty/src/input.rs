@@ -9,7 +9,6 @@ use crate::error::GhosttyError;
 const FOCUS_EVENTS_MODE: u16 = 1004;
 const BRACKETED_PASTE_MODE: u16 = 2004;
 const PASTE_END: &[u8] = b"\x1b[201~";
-const MOUSE_MODES: [u16; 8] = [9, 1000, 1002, 1003, 1005, 1006, 1015, 1016];
 const MAX_CELL_PIXELS: u32 = 1024;
 
 /// Owned `libghostty-vt` key & mouse encoders for a single session.
@@ -18,8 +17,9 @@ pub struct InputEncoders {
     key_event: sys::KeyEvent,
     mouse: sys::MouseEncoder,
     mouse_event: sys::MouseEvent,
-    mouse_modes: Option<[bool; MOUSE_MODES.len()]>,
     mouse_size: Option<[u32; 4]>,
+    /// Where the pointer was when a mouse event was last reported: a motion that stays in that cell is not.
+    last_reported: Option<sys::MousePosition>,
 }
 
 // SAFETY: handles are owned exclusively by one session and never shared across threads.
@@ -33,9 +33,10 @@ impl InputEncoders {
             key_event: std::ptr::null_mut(),
             mouse: std::ptr::null_mut(),
             mouse_event: std::ptr::null_mut(),
-            mouse_modes: None,
             mouse_size: None,
+            last_reported: None,
         };
+        let track = true;
         // SAFETY: each out-pointer is valid; any partial failure leaves remaining handles null
         // which `Drop` frees safely because `ghostty_*_free` accepts null pointers.
         unsafe {
@@ -54,6 +55,15 @@ impl InputEncoders {
             GhosttyError::check(
                 "ghostty_mouse_event_new",
                 sys::ghostty_mouse_event_new(std::ptr::null(), &raw mut enc.mouse_event),
+            )?;
+            // `TRACK_LAST_CELL` reads a `bool`, and outlasts taking the modes of a terminal.
+            GhosttyError::check(
+                "ghostty_mouse_encoder_set",
+                sys::ghostty_mouse_encoder_set(
+                    enc.mouse,
+                    sys::MouseEncoderOption::TRACK_LAST_CELL,
+                    (&raw const track).cast(),
+                ),
             )?;
         }
         Ok(enc)
@@ -105,10 +115,58 @@ impl InputEncoders {
         }
     }
 
-    /// Clears cached terminal mouse-mode & geometry snapshots (called after snapshot restore).
+    /// Forgets the pointer's last cell and the grid's geometry (called after snapshot restore).
     pub(crate) fn reset_cache(&mut self) {
-        self.mouse_modes = None;
         self.mouse_size = None;
+        self.last_reported = None;
+    }
+
+    /// Whether a program on `terminal` is told of clicks now. The library says only whether any tracking mode
+    /// is set, and resetting one of them stops tracking even with another set, so this tries a click.
+    pub(crate) fn reports_mouse(&mut self, terminal: sys::Terminal) -> bool {
+        let origin = sys::MousePosition { x: 0.0, y: 0.0 };
+        self.take_mouse_modes(terminal)
+            && !self.mouse_report(sys::MouseAction::PRESS, Some(sys::MouseButton::LEFT), 0, origin).is_empty()
+    }
+
+    /// Sets the mouse encoder to what `terminal` tracks and how it wants that written, and returns whether it
+    /// could. The last mode set or reset decides both, whatever the others are, so which modes are set does
+    /// not show a change. Forgets the last cell too.
+    fn take_mouse_modes(&mut self, terminal: sys::Terminal) -> bool {
+        // SAFETY: both handles are live for this call.
+        let taken = unsafe { sys::ghostty_mouse_encoder_set_from_terminal(self.mouse, terminal) };
+        taken == sys::Result::SUCCESS
+    }
+
+    /// What the mouse encoder reports of an event: nothing if the program did not ask for such events, or for
+    /// a motion inside the cell last reported.
+    fn mouse_report(
+        &mut self,
+        action: sys::MouseAction::Type,
+        button: Option<sys::MouseButton::Type>,
+        mods: u16,
+        position: sys::MousePosition,
+    ) -> Vec<u8> {
+        // SAFETY: the event handle is live and each setter takes its documented C type.
+        unsafe {
+            match button {
+                Some(b) => {
+                    let _ = sys::ghostty_mouse_event_set_button(self.mouse_event, b);
+                }
+                None => {
+                    let _ = sys::ghostty_mouse_event_clear_button(self.mouse_event);
+                }
+            }
+            let _ = sys::ghostty_mouse_event_set_action(self.mouse_event, action);
+            let _ = sys::ghostty_mouse_event_set_mods(self.mouse_event, mods);
+            let _ = sys::ghostty_mouse_event_set_position(self.mouse_event, position);
+        }
+        let (encoder, event) = (self.mouse, self.mouse_event);
+        sized("ghostty_mouse_encoder_encode", |buf, len, written| {
+            // SAFETY: `buf` is valid for `len` bytes and `written` is a valid out-pointer.
+            unsafe { sys::ghostty_mouse_encoder_encode(encoder, event, buf, len, written) }
+        })
+        .unwrap_or_default()
     }
 
     /// Encodes a structured pointer/wheel input against `terminal`'s active mouse modes using per-view `held_buttons`.
@@ -145,24 +203,8 @@ impl InputEncoders {
             }
         }
         let pressed = *held_buttons != 0;
-        let mut modes = [false; MOUSE_MODES.len()];
-        for (slot, mode) in modes.iter_mut().zip(MOUSE_MODES) {
-            *slot = query_mode(terminal, mode);
-        }
-        if self.mouse_modes != Some(modes) {
-            let track = true;
-            // SAFETY: handles are live; `TRACK_LAST_CELL` expects a `bool*`.
-            unsafe {
-                if sys::ghostty_mouse_encoder_set_from_terminal(self.mouse, terminal) != sys::Result::SUCCESS {
-                    return;
-                }
-                let _ = sys::ghostty_mouse_encoder_set(
-                    self.mouse,
-                    sys::MouseEncoderOption::TRACK_LAST_CELL,
-                    (&raw const track).cast(),
-                );
-            }
-            self.mouse_modes = Some(modes);
+        if !self.take_mouse_modes(terminal) {
+            return;
         }
         let measured = [screen_w, screen_h, cell_w, cell_h];
         if self.mouse_size != Some(measured) {
@@ -182,34 +224,28 @@ impl InputEncoders {
                 return;
             }
             self.mouse_size = Some(measured);
+            self.last_reported = None;
         }
 
-        // SAFETY: all handles are live and each option matches its documented C type.
-        unsafe {
-            match button {
-                Some(b) => {
-                    let _ = sys::ghostty_mouse_event_set_button(self.mouse_event, b);
-                }
-                None => {
-                    let _ = sys::ghostty_mouse_event_clear_button(self.mouse_event);
-                }
-            }
-            let _ = sys::ghostty_mouse_encoder_set(
+        // SAFETY: the encoder is live and `ANY_BUTTON_PRESSED` reads a `bool`.
+        let _ = unsafe {
+            sys::ghostty_mouse_encoder_set(
                 self.mouse,
                 sys::MouseEncoderOption::ANY_BUTTON_PRESSED,
                 (&raw const pressed).cast(),
-            );
-            let _ = sys::ghostty_mouse_event_set_action(self.mouse_event, action);
-            let _ = sys::ghostty_mouse_event_set_mods(self.mouse_event, u16::from(ev.modifiers));
-            let _ = sys::ghostty_mouse_event_set_position(self.mouse_event, position);
+            )
+        };
+        let mods = u16::from(ev.modifiers);
+        // Taking the modes made the encoder forget the last cell: the same motion there reminds it.
+        let motions_tracked = action == sys::MouseAction::MOTION
+            && self.last_reported.is_some_and(|last| !self.mouse_report(action, button, mods, last).is_empty());
+        let report = self.mouse_report(action, button, mods, position);
+        if !report.is_empty() {
+            self.last_reported = Some(position);
+        } else if !motions_tracked {
+            self.last_reported = None;
         }
-        let (encoder, event) = (self.mouse, self.mouse_event);
-        if let Ok(bytes) = sized("ghostty_mouse_encoder_encode", |buf, len, written| {
-            // SAFETY: `buf` is valid for `len` bytes and `written` is a valid out-pointer.
-            unsafe { sys::ghostty_mouse_encoder_encode(encoder, event, buf, len, written) }
-        }) {
-            out.extend_from_slice(&bytes);
-        }
+        out.extend_from_slice(&report);
     }
 }
 

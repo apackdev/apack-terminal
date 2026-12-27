@@ -11,8 +11,11 @@
 //!   payload/frame encode & decode functions synthesized from a declarative schema IR.
 //!
 //! A compile-time exhaustive guard (`_assert_exhaustive_apack_proto_coverage`) destructures and
-//! type-checks every `apack-proto` struct, enum, and message variant with zero wildcards so any
-//! schema drift in `apack-proto` fails `xtask` compilation until the codegen IR is updated.
+//! type-checks every `apack-proto` struct, enum, and message variant with zero wildcards, so a field,
+//! variant or type added, renamed or removed in `apack-proto` fails `xtask` compilation until the
+//! codegen IR is updated. It cannot see the order fields are encoded in or how wide they are: those are
+//! held by the golden vectors, which show every field with every value that could hide a swap
+//! (`golden_vectors_make_every_swap_visible`).
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -23,9 +26,10 @@ use apack_proto::types::{
     BlobHash, BlockedKind, CellPos, CellPx, CellSpan, CommandOutcome, CommandRecord, Confirmed, CursorShape,
     CursorState, ErrorCode, ForegroundProcess, FrameCredit, GridSize, ImageEncoding, ImagePiece, ImagePlacement,
     KeyAction, KeyInput, LeaseGraceMs, LeaseKind, MarksKey, MetricsSnapshot, NonZeroStreamId, PackedRow, PackedRun,
-    PackedStyle, PaletteOverrides, PasteOutcome, PointerAction, PointerInput, ProgressState, RequestId, ResizePolicy,
-    ResumeToken, Rgb, SessionId, SignalKind, SignalScope, SignalTarget, StatusRecord, StatusState, StreamId, SubFlags,
-    UnknownReason, ViewModes, ViewportHint, VouchedExitCode, WaitCondition, WaitOutcome, modifier,
+    PackedStyle, PaletteOverrides, PasteOutcome, PointerAction, PointerInput, ProgressState, RecordingState, RequestId,
+    ResizePolicy, ResumeToken, Rgb, SessionId, SignalKind, SignalScope, SignalTarget, StatusRecord, StatusState,
+    StreamId, SubFlags, TextCursor, UnknownReason, ViewModes, ViewportHint, VouchedExitCode, WaitCondition,
+    WaitOutcome, modifier,
 };
 
 const GENERATED_HEADER: &str = "\
@@ -835,6 +839,17 @@ fn simple_enums() -> Vec<SimpleEnum> {
             ],
         },
         SimpleEnum {
+            name: "RecordingState",
+            tag_bits: 8,
+            const_prefix: "RECORDING",
+            emit_codec: true,
+            variants: vec![
+                ("off", u16::from(RecordingState::Off as u8)),
+                ("active", u16::from(RecordingState::Active as u8)),
+                ("failed", u16::from(RecordingState::Failed as u8)),
+            ],
+        },
+        SimpleEnum {
             name: "CursorShape",
             tag_bits: 8,
             const_prefix: "CURSOR",
@@ -1063,12 +1078,18 @@ fn tagged_unions() -> Vec<TaggedUnionSchema> {
 fn emit_primitive_helpers(out: &mut String) {
     writeln!(
         out,
-        "const MARKS_KEY_LEN = {}\nconst RESUME_TOKEN_LEN = {}\nconst BLOB_HASH_LEN = {}\nconst CURSOR_ALL_FLAGS_MASK = {:#04x}\nconst VIEW_MODES_ALL_FLAGS_MASK = {:#04x}\nconst MODIFIER_ALL_MASK = {:#04x}\nconst POINTER_MAX_BUTTON = {}\nconst POINTER_BUTTON_NONE = {}\n",
+        "const MARKS_KEY_LEN = {}\nconst RESUME_TOKEN_LEN = {}\nconst BLOB_HASH_LEN = {}\nconst CURSOR_ALL_FLAGS_MASK = {:#04x}\nconst VIEW_MODES_ALL_FLAGS_MASK = {:#04x}\nconst CURSOR_FLAG_BLINKING = {:#04x}\nconst CURSOR_FLAG_HIDDEN = {:#04x}\nconst VIEW_MODE_ALT_SCREEN = {:#04x}\nconst VIEW_MODE_MOUSE = {:#04x}\nconst VIEW_MODE_REVERSE_VIDEO = {:#04x}\nconst VIEW_MODE_BRACKETED_PASTE = {:#04x}\nconst MODIFIER_ALL_MASK = {:#04x}\nconst POINTER_MAX_BUTTON = {}\nconst POINTER_BUTTON_NONE = {}\n",
         MarksKey::LEN,
         ResumeToken::LEN,
         BlobHash::LEN,
         CursorState::ALL_FLAGS_MASK,
         ViewModes::ALL_FLAGS_MASK,
+        CursorState::FLAG_BLINKING,
+        CursorState::FLAG_HIDDEN,
+        ViewModes::FLAG_ALT_SCREEN,
+        ViewModes::FLAG_MOUSE,
+        ViewModes::FLAG_REVERSE_VIDEO,
+        ViewModes::FLAG_BRACKETED_PASTE,
         modifier::ALL_MASK,
         PointerInput::MAX_BUTTON,
         PointerInput::BUTTON_NONE,
@@ -1209,7 +1230,7 @@ export function encodeCursorState(w: WireWriter, state: CursorState): void {
     w.u16(state.col)
     w.u16(state.row)
     encodeCursorShape(w, state.shape)
-    w.u8((state.blinking ? 1 : 0) | (state.hidden ? 2 : 0))
+    w.u8((state.blinking ? CURSOR_FLAG_BLINKING : 0) | (state.hidden ? CURSOR_FLAG_HIDDEN : 0))
   })
 }
 export function decodeCursorState(r: WireReader): CursorState {
@@ -1218,7 +1239,13 @@ export function decodeCursorState(r: WireReader): CursorState {
   const shape = decodeCursorShape(r)
   const flags = r.u8()
   if (flags > CURSOR_ALL_FLAGS_MASK) throw new WireError('InvalidValue', 'unknown CursorState flag bits')
-  return { col, row, shape, blinking: (flags & 1) !== 0, hidden: (flags & 2) !== 0 }
+  return {
+    col,
+    row,
+    shape,
+    blinking: (flags & CURSOR_FLAG_BLINKING) !== 0,
+    hidden: (flags & CURSOR_FLAG_HIDDEN) !== 0,
+  }
 }
 
 export interface ViewModes {
@@ -1238,16 +1265,21 @@ export function encodeViewModes(w: WireWriter, m: ViewModes): void {
   ) {
     throw new WireError('InvalidValue', 'ViewModes fields must be booleans')
   }
-  w.u8((m.altScreen ? 1 : 0) | (m.mouse ? 2 : 0) | (m.reverseVideo ? 4 : 0) | (m.bracketedPaste ? 8 : 0))
+  w.u8(
+    (m.altScreen ? VIEW_MODE_ALT_SCREEN : 0) |
+      (m.mouse ? VIEW_MODE_MOUSE : 0) |
+      (m.reverseVideo ? VIEW_MODE_REVERSE_VIDEO : 0) |
+      (m.bracketedPaste ? VIEW_MODE_BRACKETED_PASTE : 0),
+  )
 }
 export function decodeViewModes(r: WireReader): ViewModes {
   const bits = r.u8()
   if (bits > VIEW_MODES_ALL_FLAGS_MASK) throw new WireError('InvalidValue', 'unknown ViewModes flag bits')
   return {
-    altScreen: (bits & 1) !== 0,
-    mouse: (bits & 2) !== 0,
-    reverseVideo: (bits & 4) !== 0,
-    bracketedPaste: (bits & 8) !== 0,
+    altScreen: (bits & VIEW_MODE_ALT_SCREEN) !== 0,
+    mouse: (bits & VIEW_MODE_MOUSE) !== 0,
+    reverseVideo: (bits & VIEW_MODE_REVERSE_VIDEO) !== 0,
+    bracketedPaste: (bits & VIEW_MODE_BRACKETED_PASTE) !== 0,
   }
 }
 
@@ -1724,6 +1756,11 @@ fn domain_structs() -> Vec<StructSchema> {
             fields: vec![f("line", FieldCodec::VarU64), f("col", FieldCodec::U16)],
         },
         StructSchema {
+            name: "TextCursor",
+            exported_codec: true,
+            fields: vec![f("epoch", FieldCodec::VarU64), f_custom("pos", "CellPos", "encodeCellPos", "decodeCellPos")],
+        },
+        StructSchema {
             name: "CellSpan",
             exported_codec: true,
             fields: vec![
@@ -1967,7 +2004,7 @@ import {
 
     writeln!(
         out,
-        "export const PackedStyleFlag = {{\n  BOLD: {:#06x},\n  ITALIC: {:#06x},\n  UNDERLINE_MASK: {:#06x},\n  UNDERLINE_MAX: {:#06x},\n  STRIKETHROUGH: {:#06x},\n  BLINK: {:#06x},\n  INVERSE: {:#06x},\n  INVISIBLE: {:#06x},\n  FAINT: {:#06x},\n  ALL_MASK: {:#06x},\n}} as const\n",
+        "export const PackedStyleFlag = {{\n  BOLD: {:#06x},\n  ITALIC: {:#06x},\n  UNDERLINE_MASK: {:#06x},\n  UNDERLINE_MAX: {:#06x},\n  STRIKETHROUGH: {:#06x},\n  BLINK: {:#06x},\n  INVERSE: {:#06x},\n  INVISIBLE: {:#06x},\n  FAINT: {:#06x},\n  OVERLINE: {:#06x},\n  ALL_MASK: {:#06x},\n}} as const\n",
         PackedStyle::FLAG_BOLD,
         PackedStyle::FLAG_ITALIC,
         PackedStyle::FLAG_UNDERLINE_MASK,
@@ -1977,6 +2014,7 @@ import {
         PackedStyle::FLAG_INVERSE,
         PackedStyle::FLAG_INVISIBLE,
         PackedStyle::FLAG_FAINT,
+        PackedStyle::FLAG_OVERLINE,
         PackedStyle::ALL_FLAGS_MASK,
     )
     .unwrap();
@@ -2084,6 +2122,7 @@ fn message_structs() -> Vec<StructSchema> {
                 ),
                 f("createdMs", FieldCodec::VarU64),
                 f("droppedEvents", FieldCodec::VarU64),
+                f_custom("recording", "RecordingState", "encodeRecordingState", "decodeRecordingState"),
             ],
         },
         StructSchema {
@@ -2387,7 +2426,17 @@ fn client_msg_variants() -> Vec<MsgVariant> {
             const_name: "COMMAND_OUTPUT",
             kind: "commandOutput",
             tag: msg_type::COMMAND_OUTPUT,
-            fields: vec![f("commandId", FieldCodec::VarU64)],
+            fields: vec![
+                f("commandId", FieldCodec::VarU64),
+                f(
+                    "from",
+                    FieldCodec::Opt(Box::new(FieldCodec::Custom {
+                        ts_type: "TextCursor",
+                        encode_fn: "encodeTextCursor",
+                        decode_fn: "decodeTextCursor",
+                    })),
+                ),
+            ],
         },
         MsgVariant { const_name: "IMAGES", kind: "images", tag: msg_type::IMAGES, fields: vec![] },
         MsgVariant {
@@ -2602,7 +2651,17 @@ fn broker_msg_variants() -> Vec<MsgVariant> {
             const_name: "TEXT_REPLY",
             kind: "textReply",
             tag: msg_type::TEXT_REPLY,
-            fields: vec![f("text", FieldCodec::Str)],
+            fields: vec![
+                f("text", FieldCodec::Str),
+                f(
+                    "next",
+                    FieldCodec::Opt(Box::new(FieldCodec::Custom {
+                        ts_type: "CellPos",
+                        encode_fn: "encodeCellPos",
+                        decode_fn: "decodeCellPos",
+                    })),
+                ),
+            ],
         },
         MsgVariant {
             const_name: "SEARCH_MATCHES",
@@ -2676,7 +2735,17 @@ fn broker_msg_variants() -> Vec<MsgVariant> {
             const_name: "COMMAND_OUTPUT_REPLY",
             kind: "commandOutputReply",
             tag: msg_type::COMMAND_OUTPUT_REPLY,
-            fields: vec![f("text", FieldCodec::Opt(Box::new(FieldCodec::Str)))],
+            fields: vec![
+                f("text", FieldCodec::Opt(Box::new(FieldCodec::Str))),
+                f(
+                    "next",
+                    FieldCodec::Opt(Box::new(FieldCodec::Custom {
+                        ts_type: "TextCursor",
+                        encode_fn: "encodeTextCursor",
+                        decode_fn: "decodeTextCursor",
+                    })),
+                ),
+            ],
         },
         MsgVariant {
             const_name: "IMAGES_REPLY",
@@ -2823,6 +2892,12 @@ fn broker_msg_variants() -> Vec<MsgVariant> {
             tag: msg_type::STREAM_CLOSED,
             fields: vec![f("reason", FieldCodec::Str)],
         },
+        MsgVariant {
+            const_name: "RECORDING",
+            kind: "recording",
+            tag: msg_type::RECORDING,
+            fields: vec![f_custom("state", "RecordingState", "encodeRecordingState", "decodeRecordingState")],
+        },
     ]
 }
 
@@ -2923,6 +2998,7 @@ fn _assert_exhaustive_apack_proto_coverage(
     ec: ErrorCode,
     lk: LeaseKind,
     rp: ResizePolicy,
+    rs: RecordingState,
     cs: CursorShape,
     ie: ImageEncoding,
     st: StatusState,
@@ -3094,8 +3170,20 @@ fn _assert_exhaustive_apack_proto_coverage(
         image_files,
         kept,
     ));
-    let SessionSummary { id, size, alive, kept, rewound, title, cwd, pid, foreground, created_ms, dropped_events } =
-        sum;
+    let SessionSummary {
+        id,
+        size,
+        alive,
+        kept,
+        rewound,
+        title,
+        cwd,
+        pid,
+        foreground,
+        created_ms,
+        dropped_events,
+        recording,
+    } = sum;
     ty::<(
         SessionId,
         GridSize,
@@ -3108,7 +3196,8 @@ fn _assert_exhaustive_apack_proto_coverage(
         Option<ForegroundProcess>,
         u64,
         u64,
-    )>((id, size, alive, kept, rewound, title, cwd, pid, foreground, created_ms, dropped_events));
+        RecordingState,
+    )>((id, size, alive, kept, rewound, title, cwd, pid, foreground, created_ms, dropped_events, recording));
     let FrameUpdate {
         seq,
         epoch,
@@ -3197,6 +3286,9 @@ fn _assert_exhaustive_apack_proto_coverage(
     }
     match rp {
         ResizePolicy::LatestActive | ResizePolicy::MinFit | ResizePolicy::ExplicitOverride => {}
+    }
+    match rs {
+        RecordingState::Off | RecordingState::Active | RecordingState::Failed => {}
     }
     match cs {
         CursorShape::Block | CursorShape::Bar | CursorShape::Underline | CursorShape::Hollow => {}
@@ -3302,7 +3394,12 @@ fn _assert_exhaustive_apack_proto_coverage(
             ty::<(u64, CellSpan)>((epoch, span))
         }
         ClientMsg::SetSearch { query, case_sensitive } => ty::<(String, bool)>((query, case_sensitive)),
-        ClientMsg::CommandOutput { command_id } => ty::<u64>(command_id),
+        ClientMsg::CommandOutput { command_id, from } => {
+            ty::<(u64, Option<TextCursor>)>((command_id, from));
+            if let Some(TextCursor { epoch, pos }) = from {
+                ty::<(u64, CellPos)>((epoch, pos));
+            }
+        }
         ClientMsg::GetImageBlob { blob, offset, max_bytes } => ty::<(BlobHash, u32, u32)>((blob, offset, max_bytes)),
     }
     match b {
@@ -3344,8 +3441,8 @@ fn _assert_exhaustive_apack_proto_coverage(
         BrokerMsg::Rows { epoch, rows, truncated } => ty::<(u64, Vec<PackedRow>, bool)>((epoch, rows, truncated)),
         BrokerMsg::Pasted { outcome } => ty::<PasteOutcome>(outcome),
         BrokerMsg::SpanReply { span } => ty::<Option<CellSpan>>(span),
-        BrokerMsg::TextReply { text }
-        | BrokerMsg::Title { title: text }
+        BrokerMsg::TextReply { text, next } => ty::<(String, Option<CellPos>)>((text, next)),
+        BrokerMsg::Title { title: text }
         | BrokerMsg::CwdChanged { cwd: text }
         | BrokerMsg::Output { text }
         | BrokerMsg::StreamClosed { reason: text }
@@ -3357,7 +3454,7 @@ fn _assert_exhaustive_apack_proto_coverage(
             ty::<(u64, u64, u64, Vec<CellSpan>, bool)>((epoch, from_line, to_line, added, truncated))
         }
         BrokerMsg::CommandsReply { commands } => ty::<Vec<CommandRecord>>(commands),
-        BrokerMsg::CommandOutputReply { text } => ty::<Option<String>>(text),
+        BrokerMsg::CommandOutputReply { text, next } => ty::<(Option<String>, Option<TextCursor>)>((text, next)),
         BrokerMsg::ImagesReply { images_gen, placements } => ty::<(u64, Vec<ImagePlacement>)>((images_gen, placements)),
         BrokerMsg::ImageBlobChunk { blob, encoding, total_bytes, offset, data } => {
             ty::<(BlobHash, ImageEncoding, u32, u32, Vec<u8>)>((blob, encoding, total_bytes, offset, data))
@@ -3372,6 +3469,7 @@ fn _assert_exhaustive_apack_proto_coverage(
         }
         BrokerMsg::Throttled { waited_us } => ty::<u64>(waited_us),
         BrokerMsg::OutputDropped { bytes } => ty::<u64>(bytes),
+        BrokerMsg::Recording { state } => ty::<RecordingState>(state),
     }
 }
 
@@ -3498,7 +3596,7 @@ mod tests {
             ClientMsg::TextOfRect { epoch: 0, span },
             ClientMsg::SetSearch { query: String::new(), case_sensitive: false },
             ClientMsg::Commands,
-            ClientMsg::CommandOutput { command_id: 1 },
+            ClientMsg::CommandOutput { command_id: 1, from: None },
             ClientMsg::Images,
             ClientMsg::GetImageBlob { blob, offset: 0, max_bytes: 1 },
         ];
@@ -3553,11 +3651,11 @@ mod tests {
             BrokerMsg::Rows { epoch: 0, rows: vec![], truncated: false },
             BrokerMsg::Pasted { outcome: PasteOutcome::Pasted },
             BrokerMsg::SpanReply { span: None },
-            BrokerMsg::TextReply { text: String::new() },
+            BrokerMsg::TextReply { text: String::new(), next: None },
             BrokerMsg::SearchMatches { epoch: 0, matches: vec![], truncated: false },
             BrokerMsg::SearchDelta { epoch: 0, from_line: 0, to_line: 0, added: vec![], truncated: false },
             BrokerMsg::CommandsReply { commands: vec![] },
-            BrokerMsg::CommandOutputReply { text: None },
+            BrokerMsg::CommandOutputReply { text: None, next: None },
             BrokerMsg::ImagesReply { images_gen: 0, placements: vec![] },
             BrokerMsg::ImageBlobChunk { blob, encoding: ImageEncoding::Png, total_bytes: 0, offset: 0, data: vec![] },
             BrokerMsg::Title { title: String::new() },
@@ -3575,6 +3673,7 @@ mod tests {
             BrokerMsg::Throttled { waited_us: 0 },
             BrokerMsg::OutputDropped { bytes: 0 },
             BrokerMsg::StreamClosed { reason: String::new() },
+            BrokerMsg::Recording { state: RecordingState::Off },
         ];
         assert_eq!(all_broker.len(), broker_vs.len());
         for (msg, spec) in all_broker.iter().zip(broker_vs.iter()) {

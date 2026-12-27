@@ -103,7 +103,7 @@ jobs:
           fi
           cargo +nightly fetch --locked
           # Build the target binary once up front so cold compile time is not charged against
-          # `v2_snapshot`'s `FUZZ_SECONDS` deadline before the chunk loop starts.
+          # the `FUZZ_SECONDS` deadline before the loop starts.
           cargo +nightly fuzz build --target x86_64-unknown-linux-gnu "$TARGET"
           # The run grows corpus/; seeds/ is read as well (when present) and never written, so the seeds stay tracked.
           # Named explicitly: the prebuilt cargo-fuzz defaults to the musl target, which the sanitizer cannot use
@@ -111,26 +111,26 @@ jobs:
           if [ -d "seeds/$TARGET" ]; then
             seed_args+=("seeds/$TARGET")
           fi
-          # `v2_snapshot` grows ASan shadow memory ~19 KiB/input on Linux (plain builds stay flat; see
-          # `xtask/src/fuzz_smoke.rs`). Run it in bounded per-process chunks sharing one corpus so ASan's
-          # shadow memory resets between chunks instead of hitting libFuzzer's 2 GiB RSS limit.
-          if [ "$TARGET" = "v2_snapshot" ]; then
-            deadline=$((SECONDS + FUZZ_SECONDS))
-            while [ "$SECONDS" -lt "$deadline" ]; do
-              remaining=$((deadline - SECONDS))
-              cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "corpus/$TARGET" "${seed_args[@]}" -- \
-                -runs=20000 -max_total_time="$remaining"
-            done
-          else
+          # A target that builds a real engine per input grows ASan's own memory on Linux, ~19 KiB an input for
+          # `v2_snapshot` and ~1.5 KiB for `v2_vt` (plain builds stay flat; see `xtask/src/fuzz_smoke.rs`). Those run
+          # in bounded per-process chunks sharing one corpus, so that memory is given back between chunks instead of
+          # reaching libFuzzer's 2 GiB RSS limit. The others run as one process (`-runs=-1` is no bound).
+          case "$TARGET" in
+            v2_snapshot) runs=20000 ;;
+            v2_vt | v2_kitty_apc) runs=400000 ;;
+            *) runs=-1 ;;
+          esac
+          deadline=$((SECONDS + FUZZ_SECONDS))
+          while [ "$SECONDS" -lt "$deadline" ]; do
             cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "corpus/$TARGET" "${seed_args[@]}" -- \
-              -max_total_time="$FUZZ_SECONDS"
-          fi
+              -runs="$runs" -max_total_time="$((deadline - SECONDS))"
+          done
           # Compact the persistent corpus before uploading so redundant inputs do not grow unboundedly across nights.
           merged="$RUNNER_TEMP/corpus-merged"
           rm -rf "$merged"
           mkdir -p "$merged"
           merge_args=(-merge=1)
-          if [ "$TARGET" = "v2_snapshot" ]; then
+          if [ "$runs" != -1 ]; then
             merge_args+=(-rss_limit_mb=4096)
           fi
           if cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$TARGET" "$merged" "corpus/$TARGET" "${seed_args[@]}" -- "${merge_args[@]}"; then

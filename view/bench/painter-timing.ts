@@ -1,8 +1,10 @@
-// The painter under heavy output: a full-screen repaint of coloured text, every row changed on every frame, drawn
-// through the real canvas painter, timed per paint and per frame (sent to acknowledged).
+// A painter under heavy output: a full-screen repaint of coloured text, every row changed on every frame, drawn
+// through the real painter `painter=` names (`canvas` or `webgl2`), timed per paint and per frame (sent to
+// acknowledged). A paint's time is the page's own thread's: what the GPU does after it is in neither figure.
 import {
   CanvasPainter,
   TerminalView,
+  WebGL2AtlasPainter,
   packRow,
   xtermPalette,
   type Font,
@@ -17,6 +19,7 @@ const query = new URLSearchParams(location.search)
 const FRAMES = Number(query.get('frames') ?? 300)
 const COLUMNS = Number(query.get('columns') ?? 200)
 const ROWS = Number(query.get('rows') ?? 50)
+const PAINTER = query.get('painter') ?? 'canvas'
 const MINIMUM = query.get('minimumContrast') === null ? undefined : Number(query.get('minimumContrast'))
 const font: Font = { family: 'monospace', size: 14 }
 
@@ -69,13 +72,22 @@ class Heavy extends FakeSource {
   }
 }
 
-class Timed extends CanvasPainter {
-  readonly paints: number[] = []
-  override paint(scene: Parameters<CanvasPainter['paint']>[0]): void {
+const paintTimes: number[] = []
+
+function timed(painter: Painter): Painter {
+  const paint = painter.paint.bind(painter)
+  painter.paint = (scene) => {
     const started = performance.now()
-    super.paint(scene)
-    this.paints.push(performance.now() - started)
+    paint(scene)
+    paintTimes.push(performance.now() - started)
   }
+  return painter
+}
+
+function painterOf(fontOf: Font): Painter {
+  if (PAINTER === 'canvas') return new CanvasPainter(fontOf)
+  if (PAINTER === 'webgl2') return new WebGL2AtlasPainter(fontOf)
+  throw new Error(`painter=${PAINTER}: not canvas or webgl2`)
 }
 
 function percentile(values: number[], p: number): number {
@@ -87,12 +99,12 @@ function summary(values: number[]) {
   return { n: values.length, p50: percentile(values, 50), p95: percentile(values, 95), max: Math.max(...values) }
 }
 
-let painter: Timed | undefined
 const source = new Heavy()
 source.onDone = () => {
-  const paints = painter!.paints.slice(5)
+  const paints = paintTimes.slice(5)
   const frames = source.frameTimes.slice(5)
   const result = {
+    painter: PAINTER,
     columns: COLUMNS,
     rows: ROWS,
     frames: frames.length,
@@ -117,10 +129,7 @@ const view = new TerminalView(source, {
     selectionForeground: null,
     ...(MINIMUM === undefined ? {} : { minimumContrast: MINIMUM }),
   },
-  painter: (fontOf: Font): Painter => {
-    painter = new Timed(fontOf)
-    return painter
-  },
+  painter: (fontOf: Font): Painter => timed(painterOf(fontOf)),
   mac: true,
 })
 view.mount(document.getElementById('host')!)

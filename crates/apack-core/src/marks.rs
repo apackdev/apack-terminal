@@ -59,13 +59,14 @@ impl TrackedCommand {
 /// Side effect emitted when a shell marker advances session state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkEffect {
-    /// A new shell command started execution.
+    /// A new shell command started execution, or the text of the running one arrived after its start.
     CommandStarted(TrackedCommand),
     /// A shell command finished (vouched, unknown, or claimed).
     CommandFinished(TrackedCommand),
     /// Shell returned to an idle prompt (in keyed mode, emitted ONLY on vouched marks).
     PromptArrived,
-    /// Shell reported a working directory update (`OSC 633;P;Cwd=...` or vouched `633;V;F`).
+    /// Shell reported a working directory update: a vouched `633;V;F` in keyed mode, `OSC 633;P;Cwd=...` or
+    /// OSC 7 in claimed mode.
     CwdChanged(String),
 }
 
@@ -136,6 +137,7 @@ pub struct MarksTracker {
     last_seq: u64,
     refused: u64,
     commands: VecDeque<TrackedCommand>,
+    /// Where the shell last said it is. In keyed mode only a vouched finish says so.
     last_cwd: Option<String>,
 }
 
@@ -339,20 +341,28 @@ impl MarksTracker {
         self.last_cwd.as_deref()
     }
 
-    /// Records a working directory reported via OSC 7 (honoured in [`MarksMode::Claimed`] only).
+    /// Records a working directory reported via OSC 7. An empty one says the shell has none now. In
+    /// [`MarksMode::Keyed`] it is ignored: an embedder starts programs where the shell says it is, so a file
+    /// that a program prints must not choose the directory.
     ///
-    /// Returns `Some(accepted_cwd)` iff the update was accepted and changed the working directory.
+    /// Returns `Some(accepted_cwd)` iff the update was accepted and changed the working directory, empty when
+    /// there is none any more.
     pub fn on_cwd(&mut self, cwd: &str) -> Option<String> {
-        if matches!(self.state, ModeState::Claimed { .. }) && !cwd.is_empty() {
-            let accepted = truncate_utf8(cwd, MAX_EVENT_STRING_BYTES);
-            if self.last_cwd.as_deref() == Some(accepted.as_str()) {
-                return None;
-            }
-            self.last_cwd = Some(accepted.clone());
-            Some(accepted)
-        } else {
-            None
+        if matches!(self.state, ModeState::Keyed { .. }) {
+            return None;
         }
+        if cwd.is_empty() {
+            return self.last_cwd.take().map(|_| String::new());
+        }
+        self.set_cwd(truncate_utf8(cwd, MAX_EVENT_STRING_BYTES))
+    }
+
+    fn set_cwd(&mut self, cwd: String) -> Option<String> {
+        if cwd.is_empty() || self.last_cwd.as_ref() == Some(&cwd) {
+            return None;
+        }
+        self.last_cwd = Some(cwd.clone());
+        Some(cwd)
     }
 
     /// Handles a full terminal reset (RIS, `ESC c`).
@@ -386,7 +396,8 @@ impl MarksTracker {
     /// Feeds an `OSC 633;<payload>` sequence that arrived with the cursor `at` a place.
     ///
     /// Supported vouched forms in [`MarksMode::Keyed`]:
-    /// - `V;A;<seq>;<32-hex-key>` — prompt start (`seq > last_seq`)
+    /// - `V;A;<seq>;<32-hex-key>` — prompt start (`seq > last_seq`); a command still running ends with it,
+    ///   as [`UnknownReason::Superseded`], so a shell reports a command's finish before its next prompt
     /// - `V;S;<seq>;<32-hex-key>;<command>` — command start (`seq > last_seq`)
     /// - `V;F;<seq>;<32-hex-key>;<status>;<cwd>` — command finish (`seq == active.id`)
     ///
@@ -452,13 +463,14 @@ impl MarksTracker {
                     return false;
                 }
                 self.last_seq = seq;
-                if let ModeState::Keyed { active, pending_prompt, at_prompt, .. } = &mut self.state {
-                    *pending_prompt = at;
-                    if active.is_none() {
-                        *at_prompt = true;
-                        effects.push(MarkEffect::PromptArrived);
-                    }
-                }
+                let ModeState::Keyed { active, pending_prompt, at_prompt, .. } = &mut self.state else {
+                    unreachable!()
+                };
+                *pending_prompt = at;
+                *at_prompt = true;
+                let running = active.take();
+                self.supersede(running, at, now, effects);
+                effects.push(MarkEffect::PromptArrived);
                 true
             }
             "S" => {
@@ -469,21 +481,14 @@ impl MarksTracker {
                     return false;
                 }
                 self.last_seq = seq;
-                let (prev_idx, prompt) = match &mut self.state {
+                let (running, prompt) = match &mut self.state {
                     ModeState::Keyed { active, pending_prompt, at_prompt, .. } => {
                         *at_prompt = false;
-                        (active.take().map(|a| a.index), pending_prompt.take())
+                        (active.take(), pending_prompt.take())
                     }
                     ModeState::Claimed { .. } => unreachable!(),
                 };
-                if let Some(prev_idx) = prev_idx
-                    && let Some(prev) = self.commands.get_mut(prev_idx)
-                {
-                    prev.record.finished_ms = Some(now.as_millis());
-                    prev.end = at;
-                    prev.record.outcome = CommandOutcome::Unknown(UnknownReason::Superseded);
-                    effects.push(MarkEffect::CommandFinished(prev.clone()));
-                }
+                self.supersede(running, at, now, effects);
                 let id = self.alloc_id(Some(seq));
                 let decoded = truncate_utf8(&unescape_osc633(raw_cmd), MAX_EVENT_STRING_BYTES);
                 let command = (!decoded.is_empty()).then_some(decoded);
@@ -524,11 +529,8 @@ impl MarksTracker {
                     let decoded = truncate_utf8(&unescape_osc633(raw_cwd), MAX_EVENT_STRING_BYTES);
                     (!decoded.is_empty()).then_some(decoded)
                 };
-                if let Some(cwd) = new_cwd.clone()
-                    && self.last_cwd.as_deref() != Some(cwd.as_str())
-                {
-                    self.last_cwd = Some(cwd.clone());
-                    effects.push(MarkEffect::CwdChanged(cwd));
+                if let Some(cwd) = new_cwd.clone() {
+                    effects.extend(self.set_cwd(cwd).map(MarkEffect::CwdChanged));
                 }
                 if let Some(cmd) = self.commands.get_mut(idx) {
                     cmd.record.finished_ms = Some(now.as_millis());
@@ -546,9 +548,27 @@ impl MarksTracker {
         }
     }
 
+    /// Ends the keyed command that was `running` when the shell vouched for what only comes after it.
+    fn supersede(
+        &mut self,
+        running: Option<ActiveVouched>,
+        at: Option<AnchorId>,
+        now: WallMs,
+        effects: &mut Vec<MarkEffect>,
+    ) {
+        if let Some(running) = running
+            && let Some(cmd) = self.commands.get_mut(running.index)
+        {
+            cmd.record.finished_ms = Some(now.as_millis());
+            cmd.end = at;
+            cmd.record.outcome = CommandOutcome::Unknown(UnknownReason::Superseded);
+            effects.push(MarkEffect::CommandFinished(cmd.clone()));
+        }
+    }
+
     fn handle_claimed_mark(&mut self, payload: &str, at: Option<AnchorId>, now: WallMs, effects: &mut Vec<MarkEffect>) {
         // In keyed mode, completely ignore unvouched control marks so hostile PTY output cannot
-        // spoof prompts, command boundaries, or exit codes.
+        // spoof prompts, command boundaries, directories, or exit codes.
         if !matches!(self.state, ModeState::Claimed { .. }) {
             return;
         }
@@ -581,9 +601,17 @@ impl MarksTracker {
                 if let Some(cmd_text) = arg {
                     let trimmed = truncate_utf8(&unescape_osc633(cmd_text), MAX_EVENT_STRING_BYTES);
                     if !trimmed.is_empty()
-                        && let ModeState::Claimed { pending_command, .. } = &mut self.state
+                        && let ModeState::Claimed { active_index, pending_command, .. } = &mut self.state
                     {
-                        *pending_command = Some(trimmed);
+                        // A shell may name a command just after its start mark. Text that comes while a named
+                        // one runs is the next one's, from a shell that marks no ends.
+                        match active_index.and_then(|idx| self.commands.get_mut(idx)) {
+                            Some(running) if running.record.command.is_none() => {
+                                running.record.command = Some(trimmed);
+                                effects.push(MarkEffect::CommandStarted(running.clone()));
+                            }
+                            _ => *pending_command = Some(trimmed),
+                        }
                     }
                 }
             }
@@ -592,10 +620,7 @@ impl MarksTracker {
                     for prop in props.split(';') {
                         if let Some(cwd) = prop.strip_prefix("Cwd=") {
                             let decoded = truncate_utf8(&unescape_osc633(cwd), MAX_EVENT_STRING_BYTES);
-                            if !decoded.is_empty() && self.last_cwd.as_deref() != Some(decoded.as_str()) {
-                                self.last_cwd = Some(decoded.clone());
-                                effects.push(MarkEffect::CwdChanged(decoded));
-                            }
+                            effects.extend(self.set_cwd(decoded).map(MarkEffect::CwdChanged));
                         }
                     }
                 }
@@ -803,7 +828,7 @@ mod tests {
             "unkeyed D must clear pending_command before next C: {fx:?}"
         );
 
-        fx.clear();
+        tracker.on_osc633("D;0", at(2), WallMs::from_millis(4), &mut fx);
         tracker.on_osc633("E;before-exit", at(2), WallMs::from_millis(4), &mut fx);
         tracker.on_session_exit(WallMs::from_millis(5), &mut fx);
         fx.clear();
@@ -812,6 +837,97 @@ mod tests {
             matches!(fx.as_slice(), [MarkEffect::CommandStarted(c)] if c.record.command.is_none()),
             "on_session_exit must clear pending_command: {fx:?}"
         );
+    }
+
+    /// A shell may send a command's text just after its start: the running command takes it, once.
+    #[test]
+    fn command_text_after_the_start_mark_names_the_running_command() {
+        let mut t = MarksTracker::new(MarksMode::Claimed);
+        let mut fx = Vec::new();
+        t.on_osc633("C", at(1), WallMs::from_millis(1), &mut fx);
+        fx.clear();
+        t.on_osc633("E;", at(1), WallMs::from_millis(2), &mut fx);
+        assert!(fx.is_empty(), "an empty line names nothing: {fx:?}");
+        t.on_osc633("E;make%20all", at(1), WallMs::from_millis(2), &mut fx);
+        assert!(
+            matches!(fx.as_slice(), [MarkEffect::CommandStarted(c)]
+                if c.record.id == 1 && c.record.command.as_deref() == Some("make all")
+                    && c.record.outcome == CommandOutcome::Running),
+            "clients are told the running command's text: {fx:?}"
+        );
+
+        // Text that comes while a named command runs belongs to the next one
+        fx.clear();
+        t.on_osc633("E;ls", at(2), WallMs::from_millis(3), &mut fx);
+        assert!(fx.is_empty(), "{fx:?}");
+        t.on_osc633("C", at(3), WallMs::from_millis(4), &mut fx);
+        let commands: Vec<_> = t.commands(on_line).into_iter().map(|c| c.command).collect();
+        assert_eq!(commands, [Some("make all".into()), Some("ls".into())]);
+    }
+
+    fn keyed_mark(kind: &str, seq: u64, rest: &str) -> String {
+        alloc::format!("V;{kind};{seq};{KEY}{rest}")
+    }
+
+    /// Only the shell can vouch for a prompt, and it draws one only after the command it ran is over. How
+    /// that ended nothing vouches for.
+    #[test]
+    fn a_vouched_prompt_ends_the_command_still_running() {
+        let mut t = MarksTracker::new(MarksMode::Keyed(MarksKey::parse(KEY.as_bytes()).unwrap()));
+        let mut fx = Vec::new();
+        t.on_osc633(&keyed_mark("S", 5, ";exec zsh"), at(1), WallMs::from_millis(1), &mut fx);
+        fx.clear();
+
+        // A replayed prompt, one with another key and an unkeyed one end nothing
+        t.on_osc633(&keyed_mark("A", 5, ""), at(2), WallMs::from_millis(2), &mut fx);
+        t.on_osc633("V;A;6;fedcba9876543210fedcba9876543210", at(2), WallMs::from_millis(2), &mut fx);
+        t.on_osc633("A", at(2), WallMs::from_millis(2), &mut fx);
+        assert!(fx.is_empty(), "{fx:?}");
+        assert!(!t.is_idle());
+        assert_eq!((t.active_vouched_seq(), t.refused()), (Some(5), 2));
+
+        t.on_osc633(&keyed_mark("A", 6, ""), at(7), WallMs::from_millis(9), &mut fx);
+        let [MarkEffect::CommandFinished(ended), MarkEffect::PromptArrived] = fx.as_slice() else {
+            panic!("the command ends before the prompt arrives: {fx:?}")
+        };
+        assert_eq!(ended.record.outcome, CommandOutcome::Unknown(UnknownReason::Superseded));
+        assert_eq!((ended.record.id, ended.record.finished_ms, ended.end), (5, Some(9), at(7)));
+        assert!(t.is_idle());
+
+        // Its own finish comes too late to vouch for an exit, and the next command starts at this prompt
+        fx.clear();
+        t.on_osc633(&keyed_mark("F", 5, ";0;/tmp"), at(7), WallMs::from_millis(10), &mut fx);
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(t.refused(), 3);
+        t.on_osc633(&keyed_mark("S", 7, ";ls"), at(8), WallMs::from_millis(11), &mut fx);
+        assert!(matches!(fx.as_slice(), [MarkEffect::CommandStarted(c)] if c.prompt == at(7)), "{fx:?}");
+    }
+
+    /// An embedder starts programs where the shell says it is, so only what the shell vouched for counts: a file
+    /// printed with `cat` can claim any directory.
+    #[test]
+    fn a_keyed_session_takes_its_directory_only_from_a_vouched_finish() {
+        let mut t = MarksTracker::new(MarksMode::Keyed(MarksKey::parse(KEY.as_bytes()).unwrap()));
+        let mut fx = Vec::new();
+        let mut claim = |t: &mut MarksTracker| {
+            t.on_osc633("P;Cwd=/forged", at(0), WallMs::from_millis(1), &mut fx);
+            assert_eq!((t.on_cwd("/forged"), t.on_cwd("")), (None, None));
+            assert!(!t.on_reset(WallMs::from_millis(1), &mut fx));
+            assert!(core::mem::take(&mut fx).is_empty());
+        };
+        claim(&mut t);
+        assert_eq!(t.last_cwd(), None);
+
+        let mut fx = Vec::new();
+        t.on_osc633(&keyed_mark("S", 1, ";ls"), at(1), WallMs::from_millis(2), &mut fx);
+        claim(&mut t);
+        fx.clear();
+        t.on_osc633(&keyed_mark("F", 1, ";0;/repo"), at(2), WallMs::from_millis(3), &mut fx);
+        assert_eq!(fx[0], MarkEffect::CwdChanged("/repo".into()));
+        claim(&mut t);
+        assert_eq!(t.last_cwd(), Some("/repo"));
+        t.on_osc633(&keyed_mark("S", 2, ";cat log"), at(3), WallMs::from_millis(4), &mut fx);
+        assert_eq!(t.find_command(2).unwrap().record.cwd.as_deref(), Some("/repo"));
     }
 
     fn record(id: u64, outcome: CommandOutcome) -> CommandRecord {

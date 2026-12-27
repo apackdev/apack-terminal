@@ -27,16 +27,14 @@ pub fn survivors(listed: &str) -> Vec<&str> {
     listed.lines().map(str::trim).filter(|line| !line.is_empty()).collect()
 }
 
-/// One check: what it is called, the command it runs from the workspace root, and what it adds to the
-/// environment
+/// One check: what it is called, and the command it runs from the workspace root
 struct Step {
     name: &'static str,
     command: &'static [&'static str],
-    env: &'static [(&'static str, &'static str)],
 }
 
 const fn step(name: &'static str, command: &'static [&'static str]) -> Step {
-    Step { name, command, env: &[] }
+    Step { name, command }
 }
 
 /// As CI runs them (`.github/workflows/ci.yml`): the cheap checks, then the suites
@@ -95,7 +93,6 @@ fn run(root: &Path, step: &Step) -> Result<(), String> {
     let status = Command::new(executable)
         .args(args.iter().copied())
         .envs(defaults.iter().copied())
-        .envs(step.env.iter().copied())
         .current_dir(root)
         .status()
         .map_err(|e| format!("pre-push: {} didn't start: {e}", step.name))?;
@@ -106,11 +103,11 @@ fn run(root: &Path, step: &Step) -> Result<(), String> {
     Ok(())
 }
 
-/// The tracked files with changes not committed: what is checked has to be what is pushed, and the change's
-/// mutants are read from what is committed alone
+/// The files with changes not committed, a new one git was never told of among them: what is checked has to be what is
+/// pushed, and the change's mutants are read from what is committed alone
 fn uncommitted(root: &Path) -> Result<Vec<String>, String> {
     let output = Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=no"])
+        .args(["status", "--porcelain", "--untracked-files=normal"])
         .current_dir(root)
         .output()
         .map_err(|e| format!("git status: {e}"))?;
@@ -276,7 +273,29 @@ pub fn pre_push(root: &Path, args: &[String], checks: &[Check<'_>]) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{platform_default_env, resolve_program};
+    use super::{platform_default_env, resolve_program, uncommitted};
+    use std::process::Command;
+
+    #[test]
+    fn a_file_git_was_never_told_of_is_not_committed_and_an_ignored_one_is_no_change() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let ran = Command::new("git").args(args).current_dir(repo.path()).output().unwrap();
+            assert!(ran.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ran.stderr));
+        };
+        let write = |name: &str| std::fs::write(repo.path().join(name), "target\n").unwrap();
+        git(&["init", "--quiet"]);
+        write(".gitignore");
+        write("lib.rs");
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "--quiet", "--no-gpg-sign", "-m", "t"]);
+        write("target");
+        assert_eq!(uncommitted(repo.path()).unwrap(), Vec::<String>::new());
+        write("forgotten.rs");
+        assert_eq!(uncommitted(repo.path()).unwrap(), ["?? forgotten.rs"]);
+        std::fs::write(repo.path().join("lib.rs"), "changed\n").unwrap();
+        assert_eq!(uncommitted(repo.path()).unwrap(), [" M lib.rs", "?? forgotten.rs"]);
+    }
 
     #[test]
     fn resolve_program_maps_npm_to_npm_cmd_on_windows_only() {

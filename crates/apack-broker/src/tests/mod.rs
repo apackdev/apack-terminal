@@ -57,12 +57,12 @@ use crate::transport_loop::{
     prune_ended_session_frames, prune_pending_lists_for_conn, reactor_should_exit, reactor_wait_timeout,
     ready_stalled_attachments,
 };
-use crate::{abi_hash_for_features, engine_abi_hash, fill_random, now_unix_ms, read_retry_eintr};
+use crate::{GHOSTTY_VT_VERSION, abi_hash, engine_abi_hash, fill_random, now_unix_ms, read_retry_eintr};
 
 #[cfg(windows)]
 static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn unique_endpoint(dir: &std::path::Path, label: &str) -> String {
+pub(crate) fn unique_endpoint(dir: &std::path::Path, label: &str) -> String {
     #[cfg(unix)]
     {
         dir.join("p").join(format!("{label}.sock")).to_string_lossy().into_owned()

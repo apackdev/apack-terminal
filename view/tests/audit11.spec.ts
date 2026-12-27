@@ -259,6 +259,7 @@ describe('Audit-11 view pointer, input, paging, and wire parity', () => {
         const largePostHandshake = encodeBrokerFrame(CONTROL_STREAM_ID, 99, {
           kind: 'textReply',
           text: 'A'.repeat(MAX_HELLO_FRAME_PAYLOAD + 256),
+          next: null,
         })
         const combined = new Uint8Array(helloOk.length + largePostHandshake.length)
         combined.set(helloOk, 0)

@@ -1,0 +1,4 @@
+# cargo-deny's configuration for `.github/workflows/advisories.yml`, which reads its advisories alone: licenses are
+# `about.toml`'s and `cargo xtask check-notices`' to hold.
+[advisories]
+yanked = "deny"

@@ -1,7 +1,7 @@
 //! Bounded OSC 7501 program-status table with hierarchical clearing, ancestor `app` inheritance,
 //! identical-report deduplication, and asynchronous foreground-process verification.
 //!
-//! Parses untrusted `OSC 7501;<k=v;...>` sequences emitted by programs inside the PTY, enforces a
+//! Takes the reports the VT engine parsed out of what programs inside the PTY print (untrusted), enforces a
 //! hard [`MAX_STATUSES`] (`256`) LRU entry bound, and supports non-blocking foreground confirmation
 //! using pure sans-IO `argv[0]` + interpreter + alias matching.
 
@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use apack_proto::MAX_STATUSES;
-use apack_proto::types::{BlockedKind, Confirmed, StatusRecord, StatusState};
+use apack_proto::types::{Confirmed, StatusRecord, StatusState};
 
 use crate::time::WallMs;
 use crate::truncate_utf8;
@@ -26,7 +26,8 @@ const MAX_STATUS_DEPTH: usize = 32;
 pub const ALIASES: &[(&str, &[&str])] = &[("claude-code", &["claude"])];
 
 /// Script interpreters whose foreground identity is determined by their first non-flag script argument.
-pub const INTERPRETERS: &[&str] = &["node", "bun", "deno", "python", "python3"];
+/// Python's name may end in a version (`python3`, `python3.12`).
+pub const INTERPRETERS: &[&str] = &["node", "bun", "deno", "python"];
 
 /// Effect emitted when an OSC 7501 status sequence is ingested, cleared, or confirmed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,9 +73,9 @@ pub struct StatusTable {
 /// Determines whether a foreground process's `argv` matches a claimed OSC 7501 `app` name.
 ///
 /// Inspects only `argv[0]` (stripping leading `-` login-shell markers, path prefixes across `/`
-/// and `\`, and trailing `.exe`), or when `argv[0]` is a known interpreter (`node`, `bun`, `deno`,
-/// `python`, `python3`), the stem of the first non-flag script argument. Never scans arbitrary
-/// trailing arguments so `cat claude` cannot spoof `app=claude`.
+/// and `\`, and trailing `.exe`), or when `argv[0]` is one of [`INTERPRETERS`], the stem of the first
+/// non-flag script argument (after `run` for `bun` and `deno`). Never scans arbitrary trailing arguments
+/// so `cat claude` cannot spoof `app=claude`.
 pub fn confirm_foreground_app(app: &str, argv: Option<&[String]>) -> Confirmed {
     let app = app.trim();
     if app.is_empty() {
@@ -97,8 +98,9 @@ pub(crate) fn foreground_program_name(argv: &[String]) -> Option<String> {
     if run_as.is_empty() {
         return None;
     }
-    if INTERPRETERS.iter().any(|interpreter| interpreter.eq_ignore_ascii_case(run_as))
-        && let Some(script) = interpreter_script_arg(run_as, &argv[1..])
+    let unversioned = if is_python(run_as) { "python" } else { run_as };
+    if INTERPRETERS.iter().any(|interpreter| interpreter.eq_ignore_ascii_case(unversioned))
+        && let Some(script) = interpreter_script_arg(unversioned, &argv[1..])
     {
         let base = path_base(script);
         let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
@@ -109,14 +111,22 @@ pub(crate) fn foreground_program_name(argv: &[String]) -> Option<String> {
     Some(String::from(run_as))
 }
 
+/// `python`, alone or with a version: `python3`, `python3.12`.
+fn is_python(name: &str) -> bool {
+    name.split_at_checked("python".len()).is_some_and(|(stem, version)| {
+        stem.eq_ignore_ascii_case("python") && version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    })
+}
+
 /// Returns the first positional script (or Python `-m` module) argument passed to an interpreter,
-/// failing closed (`None`) on stdin (`-`), inline-eval flags, and unknown space-separated options
-/// so flag values or trailing arguments cannot spoof `app` confirmation.
+/// failing closed (`None`) on stdin (`-`), inline-eval flags, subcommands other than `run`, and unknown
+/// space-separated options so flag values or trailing arguments cannot spoof `app` confirmation.
 fn interpreter_script_arg<'a>(interpreter: &str, args: &'a [String]) -> Option<&'a str> {
-    let is_python = interpreter.eq_ignore_ascii_case("python") || interpreter.eq_ignore_ascii_case("python3");
+    let is_python = interpreter.eq_ignore_ascii_case("python");
     let is_bun = interpreter.eq_ignore_ascii_case("bun");
     let is_deno = interpreter.eq_ignore_ascii_case("deno");
     let is_node = !is_bun && !is_deno;
+    let mut is_subcommand_next = is_bun || is_deno;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let s = arg.as_str();
@@ -127,7 +137,12 @@ fn interpreter_script_arg<'a>(interpreter: &str, args: &'a [String]) -> Option<&
             return None;
         }
         if !s.starts_with('-') {
-            return Some(s);
+            if is_subcommand_next && s == "run" {
+                is_subcommand_next = false;
+                continue;
+            }
+            // Without `run`, a bare word is a subcommand (`deno test claude`) and only a file name is a script.
+            return (!is_subcommand_next || s.contains(['.', '/', '\\'])).then_some(s);
         }
         if is_python {
             if let Some(rest) = s.strip_prefix("--") {
@@ -180,6 +195,10 @@ fn interpreter_script_arg<'a>(interpreter: &str, args: &'a [String]) -> Option<&
                 if rest.starts_with("no-") || rest == "enable-source-maps" {
                     continue;
                 }
+                // Deno's permissions take a value only after `=`.
+                if is_deno && (rest.starts_with("allow-") || rest.starts_with("deny-")) {
+                    continue;
+                }
                 // Fail closed on unknown space-separated `--flag` so value-taking flags
                 // (e.g. `--diagnostic-dir /nonexistent/claude evil.js`) cannot spoof `app`.
                 return None;
@@ -207,6 +226,9 @@ fn interpreter_script_arg<'a>(interpreter: &str, args: &'a [String]) -> Option<&
                         break;
                     }
                     'b' if is_bun => {}
+                    // The same permissions (`-A`, `-RW`, `-N=example.com`)
+                    'A' | 'E' | 'I' | 'N' | 'R' | 'S' | 'W' if is_deno => {}
+                    '=' if is_deno => break,
                     _ => return None,
                 }
             }
@@ -231,64 +253,6 @@ fn strip_exe_suffix(name: &str) -> &str {
 /// Returns `true` when `id` is hierarchically beneath `of` (e.g., `"build/test"` is beneath `"build"`).
 fn beneath(id: &str, of: &str) -> bool {
     id.strip_prefix(of).is_some_and(|rest| rest.starts_with('/'))
-}
-
-/// Parses an `OSC 7501;<payload>` string into a structured [`ProgramStatusUpdate`].
-///
-/// Malformed payloads or unknown states return `None` safely (total parser).
-pub fn parse_osc7501(payload: &str) -> Option<ProgramStatusUpdate> {
-    let mut id = String::new();
-    let mut state: Option<Option<StatusState>> = None; // Some(None) => Clear
-    let mut kind = None;
-    let mut progress = None;
-    let mut app = None;
-    let mut title = None;
-    let mut message = None;
-
-    for pair in payload.split(';') {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
-        match k {
-            "id" => id = truncate_utf8(v, MAX_FIELD_BYTES),
-            "state" => {
-                state = match v {
-                    "idle" => Some(Some(StatusState::Idle)),
-                    "working" => Some(Some(StatusState::Working)),
-                    "blocked" => Some(Some(StatusState::Blocked)),
-                    "done" => Some(Some(StatusState::Done)),
-                    "error" => Some(Some(StatusState::Error)),
-                    "clear" => Some(None),
-                    _ => None,
-                };
-            }
-            "kind" => {
-                kind = match v {
-                    "permission" => Some(BlockedKind::Permission),
-                    "question" => Some(BlockedKind::Question),
-                    "auth" => Some(BlockedKind::Auth),
-                    _ => None,
-                };
-            }
-            "progress" => {
-                if let Ok(p) = v.parse::<u8>()
-                    && p <= 100
-                {
-                    progress = Some(p);
-                }
-            }
-            "app" => app = Some(truncate_utf8(v, MAX_FIELD_BYTES)),
-            "title" => title = Some(truncate_utf8(v, MAX_FIELD_BYTES)),
-            "message" => message = Some(truncate_utf8(v, MAX_FIELD_BYTES)),
-            _ => {}
-        }
-    }
-
-    let parsed_state = state?;
-    Some(match parsed_state {
-        None => ProgramStatusUpdate::Clear { id },
-        Some(state) => ProgramStatusUpdate::Set { id, state, kind, progress, app, title, message },
-    })
 }
 
 impl StatusTable {
@@ -353,23 +317,13 @@ impl StatusTable {
         self.records.values().map(|e| e.record.clone()).collect()
     }
 
-    /// Parses and ingests an `OSC 7501;<payload>` sequence.
-    ///
-    /// Malformed payloads or unknown states are ignored safely (total parser).
-    pub fn ingest(&mut self, payload: &str, now: WallMs, effects: &mut Vec<StatusEffect>) {
-        if let Some(update) = parse_osc7501(payload) {
-            self.ingest_update(update, now, effects);
-        }
-    }
-
-    /// Ingests an already-parsed [`ProgramStatusUpdate`] directly (immune to delimiter injection)
-    /// and immediately refreshes any inheriting descendants.
+    /// Ingests one [`ProgramStatusUpdate`] and immediately refreshes any inheriting descendants.
     pub fn ingest_update(&mut self, update: ProgramStatusUpdate, now: WallMs, effects: &mut Vec<StatusEffect>) {
         self.ingest_update_deferred(update, now, effects);
         self.flush_descendant_apps(effects);
     }
 
-    /// Ingests an already-parsed [`ProgramStatusUpdate`] while deferring descendant `app`
+    /// Ingests one [`ProgramStatusUpdate`] while deferring descendant `app`
     /// inheritance refreshes until [`Self::flush_descendant_apps`] is called once at the end of a
     /// VT feed batch (`O(1)` amortized per OSC instead of `O(MAX_STATUSES)` per OSC).
     pub fn ingest_update_deferred(
@@ -704,10 +658,40 @@ mod tests {
             (&["bun", "--env-file-if-exists", "evil.ts", "claude"], "bun"),
             (&["bun", "-cbunfig.toml", "-b", "claude.ts"], "claude"),
             (&["bun", "--cwd", "/tmp", "claude.ts"], "claude"),
+            (&["node", "-=x", "claude"], "node"),
+            (&["bun", "-b=x", "claude"], "bun"),
             (&["deno", "-r", "evil.ts", "claude"], "deno"),
             (&["deno", "-C", "evil.ts", "claude"], "deno"),
             (&["deno", "--env-file", "evil.ts", "claude"], "deno"),
             (&["deno", "--no-warnings", "claude.ts"], "claude"),
+            (&["deno", "run", "claude.ts"], "claude"),
+            (&["deno", "run", "-A", "--allow-net", "--deny-env", "/opt/claude.ts", "evil.ts"], "claude"),
+            (&["deno", "run", "-RW", "-N=example.com", "-EIS", "claude.ts"], "claude"),
+            (&["deno", "--no-check", "run", "claude"], "claude"),
+            (&["deno", "run", "run"], "run"),
+            (&["deno", "run", "--config", "claude.ts", "evil.ts"], "deno"),
+            (&["deno", "run", "-L", "claude", "evil.ts"], "deno"),
+            (&["deno", "run"], "deno"),
+            (&["deno", "test", "claude"], "deno"),
+            (&["deno", "task", "claude"], "deno"),
+            (&["bun", "run", "claude.ts"], "claude"),
+            (&["bun", "run", "claude"], "claude"),
+            (&["bun", "--cwd", "/tmp", "run", "bin/claude"], "claude"),
+            (&["bun", "bin/claude"], "claude"),
+            (&["bun", "bin\\claude"], "claude"),
+            (&["bun", "run", "-A", "claude.ts"], "bun"),
+            (&["bun", "run", "--allow-net", "claude.ts"], "bun"),
+            (&["bun", "x", "claude"], "bun"),
+            (&["bun", "claude"], "bun"),
+            (&["node", "run", "claude.js"], "run"),
+            (&["node", "-A", "claude.js"], "node"),
+            (&["python3.12", "claude.py"], "claude"),
+            (&["/usr/bin/Python3.13", "-m", "claude"], "claude"),
+            (&["python3.12", "-c", "claude"], "python3.12"),
+            (&["python", "run", "claude.py"], "run"),
+            (&["python3-config", "claude"], "python3-config"),
+            (&["pythonista", "claude"], "pythonista"),
+            (&["pytho\u{144}", "claude"], "pytho\u{144}"),
             (&["python3", "-", "claude"], "python3"),
             (&["python3", "-c", "claude"], "python3"),
             (&["python3", "-cimport os", "claude"], "python3"),

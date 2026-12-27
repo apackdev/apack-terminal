@@ -10,15 +10,25 @@ repeatable throughput/latency benchmarks.
 Because `apack-proto` and `apack-core` are `#![no_std]` + `alloc` with zero OS dependencies, `apack-sim`
 drives the entire broker state machine under a virtual clock (`SimWorld`):
 
-- **Arbitrary Byte-Chunk Invariance:** Wire frames, control RPCs, and marker streams are fed whole, 1 byte
-  at a time, and in seeded random chunk splits, asserting bit-identical state transitions.
-- **Slow-Consumer & Flood Chaos:** Simulates stalled views, credit-starved raw output subscribers, DEC 2026
-  sync holds hitting the `1 s` cap, and `yes`-style output floods, asserting bounded queues, zero silent drops,
-  and exact `FrameCredit` / `OutputCredit` / `Throttled` / `OutputDropped` accounting.
-- **Lease & Reconnect Lifecycle:** Tests `BrokerImmediate`, `BrokerGrace`, and per-session lease handoff,
-  expiry across virtual time advances, and concurrent disconnect races deterministically with zero real sleeps.
-- **Hostile-PTY Security Tests:** Verifies spoofed `OSC 633;V;...` marks with wrong keys or replayed sequence
-  numbers are rejected and counted without ever forging `VouchedExitCode` or `PromptArrived`.
+- **Arbitrary Byte-Chunk Invariance:** Wire frames and PTY output reach the broker in seeded random chunk
+  splits. The same PTY output fed to a session whole, 1 byte at a time and in random splits must leave the
+  same screen, commands, statuses, title, directory, refused-mark count and terminal replies.
+- **Slow-Consumer & Flood Chaos:** Simulates views that acknowledge late, raw output subscribers that withhold
+  credit, and DEC 2026 sync holds. Views must equal the terminal and get no more frames than they granted, a
+  search watch's matches must equal a fresh search, and a `Wait` must end the way its scenario says. Every raw
+  output byte is delivered in order or counted in `OutputDropped`, a `BACKPRESSURE_PTY` subscriber loses none,
+  and no paused PTY stays paused. After a flood of titles, commands and statuses past the event limits, a client
+  that builds its state from events has the session's own.
+- **Hostile-PTY Security Tests:** Prints unkeyed marks, and `OSC 633;V;...` marks with wrong keys or replayed
+  sequence numbers, both between commands and while a vouched command runs. They must be counted as refused,
+  and must not start or end a command, forge `VouchedExitCode` or wake a `WaitCondition::Idle`.
+- **Reproducibility:** The same seed must produce the same broker output, byte for byte.
+
+The simulator hands every message over at once and answers every foreground check with a match, and its `MockVt`
+does not reflow on a resize. What that leaves out is tested elsewhere: leases, reconnects and grace expiry, slow
+socket readers, outbound priorities and memory budgets in `crates/apack-core/src/tests.rs` under the same virtual
+time; attach and detach races between shards and the reactor in `crates/apack-broker`; reflow, and search across
+it, in `crates/apack-vt-ghostty`.
 
 ## 2. Rust → TypeScript Wire Codegen & Golden Vectors
 
@@ -48,18 +58,22 @@ deadlines so a lost wake or signal fails fast instead of hanging):
 
 - **`apack-proto`, `apack-core`, `apack-sim`:** Protocol framing, LEB128 canon, state machine, simulation.
 - **`apack-vt-ghostty`:** `libghostty-vt` row extraction, Unicode/grapheme/wide cells, Kitty inline images,
-  blocked file/SHM reads inside the VT core, `ImageStore` LRU eviction, snapshot export/import.
+  blocked file/SHM reads inside the VT core, `ImageStore` LRU eviction, snapshot export/import, and
+  snapshots cut to a keyframe's size.
 - **`apack-os`:** PTY/ConPTY spawn & resize, `KillTarget` invariants, POSIX process-group kill (`tree.rs`),
   Windows Job Objects (`tree_windows.rs`), socket `0o700`/`0o600` + peer UID checks (`transport.rs`), Windows
   SDDL pipe ACLs and owner SID verification (`security.rs`, `security_windows.rs`, `transport_windows.rs`),
   and off-shard Kitty named-source (`t=f` / `t=s`) security enforcement (`image_sources/`).
 - **`apack-wal`:** CRC32C framing, SHA-256 `SegmentFooter` authenticity & live-dir verification, `safe_fs`
   regular-file opens, dual-layer `KeyframeV2`, torn-tail crash recovery, $O(1)$ budget eviction, live blob
-  persistence/sweeping, symlink/foreign-directory refusal, zlib bomb caps, async worker flush barriers.
+  persistence/sweeping, symlink/foreign-directory refusal, zlib bomb caps, async worker flush barriers,
+  recovery from injected disk failures, and the bytes of a keyframe (`src/tests/keyframe_layout.hex`), which
+  change only together with `KEYFRAME_LAYOUT`.
 - **`apack-broker` & root `tests/cli.rs`:** End-to-end sharded broker, `StreamAttachmentId` isolation,
   phase-typed pre-Hello size caps, `SessionLifetime` (`Kept`/`LeaseBound`/`ConnBound`), transactional
   `Rewind`/`Seek` + WAL blob/marks/status hydration, cross-platform WAL rollover & idle compression, `serve`
-  single-instance locking & `-h`/`--help`, `proxy` detached autostart & `--no-autostart`, `inspect --json`,
+  single-instance locking & `-h`/`--help`, `proxy` detached autostart & `--no-autostart`, `proxy` ending with its
+  client and failing with its broker, `inspect --json`, printing to a closed pipe,
   lease grace expiry, Kitty `t=f`/`t=s` broker wiring (including Unix symlinks/FIFOs and Windows NTFS
   junction/UNC/named-pipe refusal), and real shell integration.
 - **View unit suite (`view/`):** Vitest suite covering `src/wire/*` (`wire-vectors.spec.ts`), `client.ts`,
@@ -87,13 +101,15 @@ docs-only skipping).
 Every pull request and push runs `cargo mutants --workspace --in-diff` across 8 Linux shards plus a dedicated
 Windows runner for `.cargo/windows-only` files (`.github/workflows/mutants.yml`):
 
-- **Zero surviving mutants:** Any missed mutant fails CI.
+- **Zero surviving mutants:** Any missed mutant fails the `mutants` workflow, which is apart from `ci-pass`: a branch
+  rule that is to keep a survivor out of `master` has to require its jobs too.
 - **Zero dead exclusions:** `cargo xtask check-exclusions` verifies every entry in `.cargo/mutants.toml`
   matches at least one real mutant and every file in `.cargo/windows-only` exists.
 - **`#[cfg]` mutant-hygiene gate (`cargo xtask check-cfg-hygiene`):** Enforced in `checks (Linux x64)` and
   `pre-push`. Fails if mutable `#[cfg(windows)]` / `#[cfg(not(unix))]` logic (Windows-only functions, `impl`
   blocks, inline modules, or conditional/arithmetic/match logic inside Windows-gated blocks) is placed outside
-  `.cargo/windows-only` files, preventing silent blind spots between the Linux and Windows mutation gates.
+  `.cargo/windows-only` files: `cargo mutants` ignores `cfg`, so the Linux shards would report its mutants as
+  missed, and no test there could kill one.
 - **Fast local Windows cross-check (`cargo xtask check-windows`):** Runs
   `cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings` locally on
   macOS/Linux (using an isolated metadata-only `ghostty-vt-rs-sys` stub under `target/windows-check` so no
@@ -108,16 +124,17 @@ Windows runner for `.cargo/windows-only` files (`.github/workflows/mutants.yml`)
 
 - **ASAN (`.github/workflows/ci.yml`, `AddressSanitizer (Linux x64)` gated by `ci-pass`):** Every code PR runs the workspace suite under
   `RUSTFLAGS=-Zsanitizer=address` on x86_64 Linux to verify the `libghostty-vt` FFI and OS boundaries.
-- **Committed Fuzz Seed Corpora (`fuzz/seeds/`):** Compact seed corpora committed for all six fuzz targets:
-  `v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`, `v2_marks`, and `v2_snapshot`. Every seed is deterministically
+- **Committed Fuzz Seed Corpora (`fuzz/seeds/`):** Compact seed corpora committed for all eight fuzz targets:
+  `v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`, `v2_marks`, `v2_snapshot`, `v2_broker_core`, and
+  `v2_session_status`. Every seed is deterministically
   replayed on stable Rust across Linux, macOS, and Windows via `tests/fuzz_corpus.rs` (part of
   `cargo nextest run --workspace`).
 - **PR Fuzz Smoke Check (`cargo xtask fuzz-smoke` / CI `fuzz-smoke (Linux x64)`):** Replays all committed
   seed corpora and runs a bounded nightly ASAN libFuzzer smoke pass across every target on every PR, failing
   on any crash, panic, sanitizer violation, or OOM.
 - **Nightly Fuzzing (`.github/workflows/fuzz.yml`):** Automatically discovers every `[[bin]]` target in
-  `fuzz/Cargo.toml` (`v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`, `v2_marks`, `v2_snapshot`) and fuzzes each
-  with libFuzzer + persisted corpora.
+  `fuzz/Cargo.toml` and fuzzes each with libFuzzer + persisted corpora. The targets that build a real engine per
+  input run in bounded chunks, since AddressSanitizer's own memory grows with every input.
 
 ## 6. Repeatable Performance & Flood Benchmarks (`cargo xtask bench`)
 

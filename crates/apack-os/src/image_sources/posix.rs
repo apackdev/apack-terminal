@@ -692,7 +692,7 @@ mod tests {
         let f5 = File::open(&path).expect("open 5");
         assert_eq!(read_mapped_range(OwnedFd::from(f5), 0..0).expect("empty aligned range"), Vec::<Vec<u8>>::new());
 
-        // `/dev/fd/<N>` duplicating an open regular-file fd MUST be refused by `path_reaches_refused`
+        // `/dev/fd/<N>` duplicating an open regular-file fd MUST be refused by `is_refused_prefix`
         // before `open()`, even though its post-open `fstat` device is the regular disk.
         let keep = File::open(&path).expect("keep regular fd");
         let dev_fd_path = format!("/dev/fd/{}", keep.as_raw_fd());

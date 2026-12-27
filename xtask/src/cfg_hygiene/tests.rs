@@ -188,6 +188,10 @@ fn rejects_mutable_logic_inside_windows_blocks_bitwise_ops_and_match_guards() {
         ),
         ("fn f(a: u32, b: u32) -> bool {\n    #[cfg(windows)]\n    { a == b }\n}\n", "comparison operator"),
         (
+            "fn f() {\n    #[cfg(windows)]\n    let _s = S { a: 1, ..Default::default() };\n}\n",
+            "struct literal with a `..base`",
+        ),
+        (
             "fn f(a: u32, b: u32) -> u32 {\n    #[cfg(windows)]\n    let n = a + b;\n    n\n}\n",
             "arithmetic/bitwise operator",
         ),

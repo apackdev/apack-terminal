@@ -11,9 +11,10 @@ use crate::types::{
     BlobHash, BlockedKind, CellPos, CellPx, CellSpan, CommandOutcome, CommandRecord, Confirmed, CursorShape,
     CursorState, ErrorCode, ForegroundProcess, FrameCredit, GridSize, ImageEncoding, ImagePiece, ImagePlacement,
     KeyAction, KeyInput, LeaseGraceMs, LeaseKind, MarksKey, MetricsSnapshot, NonZeroStreamId, PackedRow, PackedRun,
-    PackedStyle, PaletteOverrides, PasteOutcome, PointerAction, PointerInput, ProgressState, RequestId, ResizePolicy,
-    ResumeToken, Rgb, SessionId, SignalKind, SignalScope, SignalTarget, StatusRecord, StatusState, StreamId, SubFlags,
-    UnknownReason, ViewModes, ViewportHint, VouchedExitCode, WaitCondition, WaitOutcome,
+    PackedStyle, PaletteOverrides, PasteOutcome, PointerAction, PointerInput, ProgressState, RecordingState, RequestId,
+    ResizePolicy, ResumeToken, Rgb, SessionId, SignalKind, SignalScope, SignalTarget, StatusRecord, StatusState,
+    StreamId, SubFlags, TextCursor, UnknownReason, ViewModes, ViewportHint, VouchedExitCode, WaitCondition,
+    WaitOutcome,
 };
 use crate::{
     BULK_CHUNK_BYTES, FIN_FRAME, FRAME_HEADER_LEN, MAX_BLOB_BYTES, MAX_CLIENT_NAME_BYTES, MAX_FRAME_PAYLOAD,
@@ -193,7 +194,10 @@ fn all_client_messages() -> Vec<ClientMsg> {
         ClientMsg::TextOfRect { epoch: 4, span },
         ClientMsg::SetSearch { query: "error".to_owned(), case_sensitive: true },
         ClientMsg::Commands,
-        ClientMsg::CommandOutput { command_id: 42 },
+        ClientMsg::CommandOutput {
+            command_id: 42,
+            from: Some(TextCursor { epoch: 3, pos: CellPos { line: 9, col: 1 } }),
+        },
         ClientMsg::Images,
         ClientMsg::GetImageBlob { blob: sample_blob(3), offset: 65_536, max_bytes: 65_536 },
     ]
@@ -233,6 +237,7 @@ fn all_broker_messages() -> Vec<BrokerMsg> {
                 foreground: Some(fg.clone()),
                 created_ms: 1_700_000_000_000,
                 dropped_events: 7,
+                recording: RecordingState::Active,
             }],
         },
         BrokerMsg::Rewound { session: sid, duration_ms: 60_000, at_ms: 12_000 },
@@ -291,7 +296,7 @@ fn all_broker_messages() -> Vec<BrokerMsg> {
         BrokerMsg::Rows { epoch: 2, rows: vec![sample_row()], truncated: true },
         BrokerMsg::Pasted { outcome: PasteOutcome::Unsafe },
         BrokerMsg::SpanReply { span: Some(span) },
-        BrokerMsg::TextReply { text: "selected".to_owned() },
+        BrokerMsg::TextReply { text: "first page".to_owned(), next: Some(CellPos { line: 12, col: 5 }) },
         BrokerMsg::SearchMatches { epoch: 2, matches: vec![span], truncated: true },
         BrokerMsg::SearchDelta { epoch: 2, from_line: 10, to_line: 20, added: vec![delta_span], truncated: false },
         BrokerMsg::CommandsReply {
@@ -302,7 +307,11 @@ fn all_broker_messages() -> Vec<BrokerMsg> {
                 sample_command(CommandOutcome::Claimed(Some(127))),
             ],
         },
-        BrokerMsg::CommandOutputReply { text: Some("ok\n".to_owned()) },
+        BrokerMsg::CommandOutputReply {
+            text: Some("ok\n".to_owned()),
+            next: Some(TextCursor { epoch: 3, pos: CellPos { line: 9, col: 1 } }),
+        },
+        BrokerMsg::Recording { state: RecordingState::Failed },
         BrokerMsg::ImagesReply {
             images_gen: 5,
             placements: vec![ImagePlacement {
@@ -780,6 +789,25 @@ fn domain_invariants_reject_illegal_values() {
     assert_eq!(PackedRow::FLAG_WRAP_SPACER, 0x10);
     assert_eq!(PackedRow::ALL_FLAGS_MASK, 0x1F);
 
+    // PackedStyle: every bit is its own and inside the mask
+    assert_eq!(PackedStyle::FLAG_OVERLINE, 0x0400);
+    let style = |flags| PackedStyle { fg: 0, bg: 0, underline_color: 0, flags };
+    assert_eq!(style(PackedStyle::FLAG_OVERLINE).validate(), Ok(()));
+    assert_eq!(style(0x0800).validate(), Err(WireError::InvalidValue("invalid PackedStyle flags")));
+
+    // RecordingState: every value and no other
+    for (byte, state) in [(0, RecordingState::Off), (1, RecordingState::Active), (2, RecordingState::Failed)] {
+        assert_eq!(BrokerMsg::decode(msg_type::RECORDING, &[byte]), Ok(BrokerMsg::Recording { state }));
+        let mut w = Writer::new();
+        BrokerMsg::Recording { state }.encode(&mut w);
+        assert_eq!(w.as_slice(), &[byte]);
+    }
+    assert_eq!(
+        BrokerMsg::decode(msg_type::RECORDING, &[3]),
+        Err(WireError::InvalidTag { kind: "RecordingState", tag: 3 })
+    );
+    assert_eq!(RecordingState::default(), RecordingState::Off);
+
     // LeaseGraceMs, ResumeToken (redacted), and LeaseKind invariants
     assert!(LeaseGraceMs::new(0).is_none());
     assert_eq!(LeaseGraceMs::new(1).unwrap().get(), 1);
@@ -1141,7 +1169,7 @@ fn packed_row_style_piece_and_run_invariants() {
             Err(WireError::InvalidValue("invalid PackedStyle colour encoding"))
         );
     }
-    for bad_flags in [0x0400, 0x0018] {
+    for bad_flags in [0x0800, 0x0018] {
         let mut r = plain.clone();
         r.styles = vec![PackedStyle::default(), PackedStyle { flags: bad_flags, ..PackedStyle::default() }];
         let mut w = Writer::new();

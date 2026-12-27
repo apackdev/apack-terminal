@@ -16,9 +16,10 @@ use apack_proto::types::{
     BlobHash, BlockedKind, CellPos, CellPx, CellSpan, CommandOutcome, CommandRecord, Confirmed, CursorShape,
     CursorState, ErrorCode, ForegroundProcess, FrameCredit, GridSize, ImageEncoding, ImagePiece, ImagePlacement,
     KeyAction, KeyInput, LeaseGraceMs, LeaseKind, MarksKey, MetricsSnapshot, NonZeroStreamId, PackedRow, PackedRun,
-    PackedStyle, PaletteOverrides, PasteOutcome, PointerAction, PointerInput, ProgressState, RequestId, ResizePolicy,
-    ResumeToken, Rgb, SessionId, SignalKind, SignalScope, SignalTarget, StatusRecord, StatusState, StreamId, SubFlags,
-    UnknownReason, ViewModes, ViewportHint, VouchedExitCode, WaitCondition, WaitOutcome,
+    PackedStyle, PaletteOverrides, PasteOutcome, PointerAction, PointerInput, ProgressState, RecordingState, RequestId,
+    ResizePolicy, ResumeToken, Rgb, SessionId, SignalKind, SignalScope, SignalTarget, StatusRecord, StatusState,
+    StreamId, SubFlags, TextCursor, UnknownReason, ViewModes, ViewportHint, VouchedExitCode, WaitCondition,
+    WaitOutcome,
 };
 use apack_proto::{FIN_FRAME, PROTOCOL_VERSION};
 
@@ -134,7 +135,7 @@ fn sample_packed_row() -> PackedRow {
                 fg: 1 + 200,
                 bg: 0,
                 underline_color: 0,
-                flags: PackedStyle::FLAG_INVERSE | PackedStyle::FLAG_FAINT | (5 << 2), // dashed underline
+                flags: PackedStyle::FLAG_INVERSE | PackedStyle::FLAG_FAINT | PackedStyle::FLAG_OVERLINE | (5 << 2), // dashed underline
             },
         ],
         links: vec![String::new(), String::from("https://example.com/docs")],
@@ -439,7 +440,7 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
             name: Cow::Borrowed("command_output"),
             stream_id: s3,
             req_id: r(28),
-            msg: ClientMsg::CommandOutput { command_id: 12 },
+            msg: ClientMsg::CommandOutput { command_id: 12, from: None },
         },
         ClientVector { name: Cow::Borrowed("images"), stream_id: s3, req_id: r(29), msg: ClientMsg::Images },
         ClientVector {
@@ -535,6 +536,7 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
                     }),
                     created_ms: 1_700_000_000_000,
                     dropped_events: 12,
+                    recording: RecordingState::Active,
                 }],
             },
         },
@@ -648,7 +650,7 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             name: Cow::Borrowed("text_reply"),
             stream_id: s3,
             req_id: r(24),
-            msg: BrokerMsg::TextReply { text: String::from("Hi 世界🚀") },
+            msg: BrokerMsg::TextReply { text: String::from("Hi 世界🚀"), next: None },
         },
         BrokerVector {
             name: Cow::Borrowed("search_matches"),
@@ -708,7 +710,7 @@ fn build_base_broker_vectors() -> Vec<BrokerVector> {
             name: Cow::Borrowed("command_output_reply"),
             stream_id: s3,
             req_id: r(28),
-            msg: BrokerMsg::CommandOutputReply { text: Some(String::from("ok\n")) },
+            msg: BrokerMsg::CommandOutputReply { text: Some(String::from("ok\n")), next: None },
         },
         BrokerVector {
             name: Cow::Borrowed("images_reply"),
@@ -900,6 +902,58 @@ fn build_client_vectors() -> Vec<ClientVector> {
         },
     );
     add(&mut out, "rewind_latest".into(), ctl, ClientMsg::Rewind { record_dir: String::from("/tmp/rec"), at_ms: None });
+    add(
+        &mut out,
+        "attach_hidden_view".into(),
+        ctl,
+        ClientMsg::Attach {
+            session: sid,
+            stream_id: NonZeroStreamId::new(6).unwrap(),
+            flags: SubFlags::from_bits(SubFlags::VIEW).unwrap(),
+            initial_viewport: Some(ViewportHint {
+                size: GridSize::new(81, 25).unwrap(),
+                cell_px: CellPx { width: 7, height: 14 },
+                visible: false,
+                focused: false,
+            }),
+            initial_output_credit: 0,
+            initial_frame_credit: FrameCredit { max_frames: 1, max_bytes: 32_768 },
+        },
+    );
+    add(&mut out, "keep_off".into(), ctl, ClientMsg::Keep { session: sid, kept: false });
+    add(&mut out, "focus_lost".into(), s3, ClientMsg::Focus { focused: false });
+    add(
+        &mut out,
+        "viewport_hint_hidden".into(),
+        s3,
+        ClientMsg::ViewportHint(ViewportHint {
+            size: GridSize::new(82, 26).unwrap(),
+            cell_px: CellPx { width: 10, height: 20 },
+            visible: false,
+            focused: true,
+        }),
+    );
+    add(
+        &mut out,
+        "paste_unsafe".into(),
+        s3,
+        ClientMsg::Paste { text: String::from("make\nmake install\n"), allow_unsafe: true },
+    );
+    add(
+        &mut out,
+        "set_search_case".into(),
+        s3,
+        ClientMsg::SetSearch { query: String::from("Error"), case_sensitive: true },
+    );
+    add(
+        &mut out,
+        "command_output_next".into(),
+        s3,
+        ClientMsg::CommandOutput {
+            command_id: 12,
+            from: Some(TextCursor { epoch: 5, pos: CellPos { line: 61, col: 3 } }),
+        },
+    );
     for (name, resize_policy, restore_from) in [
         ("spawn_restore", ResizePolicy::LatestActive, Some(String::from("/tmp/rec/a"))),
         ("spawn_explicit", ResizePolicy::ExplicitOverride, None),
@@ -1012,6 +1066,7 @@ fn build_broker_vectors() -> Vec<BrokerVector> {
                     foreground: None,
                     created_ms: 1_600_000_000_000,
                     dropped_events: 0,
+                    recording: RecordingState::Failed,
                 },
                 SessionSummary {
                     id: SessionId::new(9).unwrap(),
@@ -1025,6 +1080,7 @@ fn build_broker_vectors() -> Vec<BrokerVector> {
                     foreground: Some(ForegroundProcess { pid: SignalTarget::new(5151).unwrap(), name: None }),
                     created_ms: 1_650_000_000_000,
                     dropped_events: 7,
+                    recording: RecordingState::Off,
                 },
             ],
         },
@@ -1069,11 +1125,14 @@ fn build_broker_vectors() -> Vec<BrokerVector> {
         let mut plain = f.clone();
         plain.seq += 1;
         plain.palette = None;
-        plain.modes = ViewModes { alt_screen: true, mouse: true, reverse_video: false, bracketed_paste: false };
-        plain.cursor = CursorState { shape: CursorShape::Underline, ..plain.cursor };
+        plain.modes = ViewModes { alt_screen: true, mouse: true, reverse_video: true, bracketed_paste: false };
+        plain.cursor = CursorState { shape: CursorShape::Underline, blinking: false, hidden: true, ..plain.cursor };
+        plain.full_sync = !plain.full_sync;
         add(&mut out, "frame_no_palette".into(), s3, BrokerMsg::Frame(plain));
         let mut partial = f.clone();
         partial.seq += 2;
+        partial.modes = ViewModes { alt_screen: false, mouse: false, reverse_video: true, bracketed_paste: true };
+        partial.cursor = CursorState { blinking: true, hidden: false, ..partial.cursor };
         partial.palette = Some(PaletteOverrides { fg: None, bg: None, cursor: None, palette: vec![] });
         partial.cursor = CursorState { shape: CursorShape::Hollow, ..partial.cursor };
         add(&mut out, "frame_palette_defaults".into(), s3, BrokerMsg::Frame(partial));
@@ -1104,7 +1163,54 @@ fn build_broker_vectors() -> Vec<BrokerVector> {
             ],
         },
     );
-    add(&mut out, "command_output_reply_none".into(), s3, BrokerMsg::CommandOutputReply { text: None });
+    add(&mut out, "command_output_reply_none".into(), s3, BrokerMsg::CommandOutputReply { text: None, next: None });
+    add(
+        &mut out,
+        "command_output_reply_page".into(),
+        s3,
+        BrokerMsg::CommandOutputReply {
+            text: Some(String::from("first page\n")),
+            next: Some(TextCursor { epoch: 5, pos: CellPos { line: 61, col: 3 } }),
+        },
+    );
+    add(
+        &mut out,
+        "text_reply_page".into(),
+        s3,
+        BrokerMsg::TextReply { text: String::from("page"), next: Some(CellPos { line: 77, col: 4 }) },
+    );
+    for state in [RecordingState::Off, RecordingState::Active, RecordingState::Failed] {
+        let name = format!("recording_{state:?}").to_lowercase();
+        add(&mut out, name, s3, BrokerMsg::Recording { state });
+    }
+    add(&mut out, "lease_ack_new".into(), ctl, BrokerMsg::LeaseAck { lease_id: 100, resumed: false });
+    add(&mut out, "owns_reply_no".into(), ctl, BrokerMsg::OwnsReply { owned: false });
+    add(
+        &mut out,
+        "hello_ok_no_auth".into(),
+        ctl,
+        BrokerMsg::HelloOk {
+            protocol_version: 2,
+            auth_required: false,
+            server_nonce: [0x55; 32],
+            word_delimiters: String::from(" "),
+            capabilities: 3,
+        },
+    );
+    add(&mut out, "rows_truncated".into(), s3, BrokerMsg::Rows { epoch: 6, rows: vec![], truncated: true });
+    add(&mut out, "rows_none".into(), s3, BrokerMsg::Rows { epoch: 6, rows: vec![], truncated: false });
+    add(
+        &mut out,
+        "search_matches_truncated".into(),
+        s3,
+        BrokerMsg::SearchMatches { epoch: 6, matches: vec![], truncated: true },
+    );
+    add(
+        &mut out,
+        "search_delta_complete".into(),
+        s3,
+        BrokerMsg::SearchDelta { epoch: 6, from_line: 1, to_line: 2, added: vec![], truncated: false },
+    );
     if let BrokerMsg::ImageBlobChunk { blob, total_bytes, offset, data, .. } = chunk {
         let msg = BrokerMsg::ImageBlobChunk { blob, encoding: ImageEncoding::ZstdRgba, total_bytes, offset, data };
         add(&mut out, "image_blob_chunk_zstd".into(), s3, msg);

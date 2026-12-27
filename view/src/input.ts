@@ -72,6 +72,15 @@ const DIRECT_INPUT_TYPES = new Set(['', 'insertText', 'insertCompositionText', '
 const NAMED_KEY_RE = /^[A-Z][A-Za-z0-9]+$/
 
 /**
+ * The letter a shortcut is pressed with: the one the key types, which on a layout like Dvorak is not the one it is
+ * named for. Where a layout types no Latin letters, it is the one in that place on a US keyboard.
+ */
+function shortcutLetter(event: KeyboardEvent): string {
+  if (/^[\x20-\x7e\p{Script=Latin}]$/u.test(event.key)) return event.key.toLowerCase()
+  return /^Key([A-Z])$/.exec(event.code)?.[1]?.toLowerCase() ?? ''
+}
+
+/**
  * Whether `event.key` is printable text typed by a key press — including multi-codepoint outputs
  * from non-Latin layouts (Arabic `لا`, Indic conjuncts `ज्ञ`/`क्ष`) and emoji/VS16 sequences —
  * while excluding W3C named keys and any string containing C0/C1 control characters.
@@ -272,14 +281,14 @@ export class Input {
     // edit the composition; `read` returns `null` so `compositionend` commits the final text naturally.
     // Copy and paste where the command key is not there to ask with: control and shift together
     if (!this.options.mac && event.ctrlKey && event.shiftKey && !event.altKey) {
-      if (event.code === 'KeyC') {
+      if (shortcutLetter(event) === 'c') {
         event.preventDefault()
         return this.options.copy()
       }
       // The browser's own paste follows, and brings the text with it
-      if (event.code === 'KeyV') return
+      if (shortcutLetter(event) === 'v') return
     }
-    if (this.options.mac && event.metaKey && !event.shiftKey && !event.altKey && !event.ctrlKey && event.code === 'KeyC') {
+    if (this.options.mac && event.metaKey && !event.shiftKey && !event.altKey && !event.ctrlKey && shortcutLetter(event) === 'c') {
       event.preventDefault()
       return this.options.copy()
     }

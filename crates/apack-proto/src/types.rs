@@ -389,7 +389,8 @@ pub enum ErrorCode {
     Pty = 7,
     /// Targeted PID does not belong to the session's process tree.
     OutsideSession = 8,
-    /// Operation is unsupported on this platform (e.g., POSIX signals on Windows).
+    /// Operation is unsupported on this platform (e.g., POSIX signals on Windows), or the recording it
+    /// needs is in a layout this version cannot read.
     Unsupported = 9,
     /// Broker or session resource budget was exceeded.
     ResourceLimit = 10,
@@ -649,6 +650,35 @@ impl ResizePolicy {
     }
 }
 
+/// Whether a session's output is reaching its recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum RecordingState {
+    /// The session is not recorded.
+    #[default]
+    Off = 0,
+    /// Output is being recorded.
+    Active = 1,
+    /// The session is recorded, but its recording cannot be written (a full disk, say): output is
+    /// missing from it until this is `Active` again.
+    Failed = 2,
+}
+
+impl RecordingState {
+    pub(crate) fn encode(self, w: &mut Writer) {
+        w.u8(self as u8);
+    }
+
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
+        match r.u8()? {
+            0 => Ok(Self::Off),
+            1 => Ok(Self::Active),
+            2 => Ok(Self::Failed),
+            other => Err(WireError::InvalidTag { kind: "RecordingState", tag: u16::from(other) }),
+        }
+    }
+}
+
 /// Declarative viewport geometry reported by a `SUB_VIEW` stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewportHint {
@@ -741,6 +771,10 @@ pub struct CursorState {
 }
 
 impl CursorState {
+    /// `blinking` flag bit.
+    pub const FLAG_BLINKING: u8 = 0x01;
+    /// `hidden` flag bit.
+    pub const FLAG_HIDDEN: u8 = 0x02;
     /// Mask of all defined cursor state flag bits (`blinking | hidden`).
     pub const ALL_FLAGS_MASK: u8 = 0x03;
 
@@ -751,10 +785,10 @@ impl CursorState {
         self.shape.encode(w);
         let mut flags = 0u8;
         if self.blinking {
-            flags += 1;
+            flags += Self::FLAG_BLINKING;
         }
         if self.hidden {
-            flags += 2;
+            flags += Self::FLAG_HIDDEN;
         }
         w.u8(flags);
     }
@@ -768,7 +802,7 @@ impl CursorState {
         if flags > Self::ALL_FLAGS_MASK {
             return Err(WireError::InvalidValue("unknown CursorState flag bits"));
         }
-        Ok(Self { col, row, shape, blinking: flags & 1 != 0, hidden: flags & 2 != 0 })
+        Ok(Self { col, row, shape, blinking: flags & Self::FLAG_BLINKING != 0, hidden: flags & Self::FLAG_HIDDEN != 0 })
     }
 }
 
@@ -837,6 +871,14 @@ pub struct ViewModes {
 }
 
 impl ViewModes {
+    /// `alt_screen` flag bit.
+    pub const FLAG_ALT_SCREEN: u8 = 0x01;
+    /// `mouse` flag bit.
+    pub const FLAG_MOUSE: u8 = 0x02;
+    /// `reverse_video` flag bit.
+    pub const FLAG_REVERSE_VIDEO: u8 = 0x04;
+    /// `bracketed_paste` flag bit.
+    pub const FLAG_BRACKETED_PASTE: u8 = 0x08;
     /// Mask of all defined view-mode flag bits.
     pub const ALL_FLAGS_MASK: u8 = 0x0F;
 
@@ -844,16 +886,16 @@ impl ViewModes {
     pub fn encode(self, w: &mut Writer) {
         let mut bits = 0u8;
         if self.alt_screen {
-            bits += 1;
+            bits += Self::FLAG_ALT_SCREEN;
         }
         if self.mouse {
-            bits += 2;
+            bits += Self::FLAG_MOUSE;
         }
         if self.reverse_video {
-            bits += 4;
+            bits += Self::FLAG_REVERSE_VIDEO;
         }
         if self.bracketed_paste {
-            bits += 8;
+            bits += Self::FLAG_BRACKETED_PASTE;
         }
         w.u8(bits);
     }
@@ -865,10 +907,10 @@ impl ViewModes {
             return Err(WireError::InvalidValue("unknown ViewModes flag bits"));
         }
         Ok(Self {
-            alt_screen: bits & 1 != 0,
-            mouse: bits & 2 != 0,
-            reverse_video: bits & 4 != 0,
-            bracketed_paste: bits & 8 != 0,
+            alt_screen: bits & Self::FLAG_ALT_SCREEN != 0,
+            mouse: bits & Self::FLAG_MOUSE != 0,
+            reverse_video: bits & Self::FLAG_REVERSE_VIDEO != 0,
+            bracketed_paste: bits & Self::FLAG_BRACKETED_PASTE != 0,
         })
     }
 }
@@ -1045,7 +1087,7 @@ pub struct PackedStyle {
     pub bg: u32,
     /// Packed underline colour.
     pub underline_color: u32,
-    /// Style attribute bitmask (bold, italic, underline, strikethrough, blink, inverse, invisible, faint).
+    /// Style attribute bitmask (bold, italic, underline, strikethrough, blink, inverse, invisible, faint, overline).
     pub flags: u32,
 }
 
@@ -1068,8 +1110,10 @@ impl PackedStyle {
     pub const FLAG_INVISIBLE: u32 = 0x0100;
     /// Faint/dim attribute bit.
     pub const FLAG_FAINT: u32 = 0x0200;
+    /// Overline attribute bit.
+    pub const FLAG_OVERLINE: u32 = 0x0400;
     /// Mask of all defined style attribute bits.
-    pub const ALL_FLAGS_MASK: u32 = 0x03FF;
+    pub const ALL_FLAGS_MASK: u32 = 0x07FF;
     /// Bit shift of the 3-bit underline field inside `flags`.
     pub const UNDERLINE_SHIFT: u32 = 2;
     /// Maximum encoded palette colour (`0` = default, `1..=256` = palette+1).
@@ -1330,6 +1374,26 @@ impl CellPos {
     }
 }
 
+/// A place in a session's text, with the epoch its line number belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextCursor {
+    /// Epoch of `pos`.
+    pub epoch: u64,
+    /// The cell.
+    pub pos: CellPos,
+}
+
+impl TextCursor {
+    pub(crate) fn encode(self, w: &mut Writer) {
+        w.var_u64(self.epoch);
+        self.pos.encode(w);
+    }
+
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
+        Ok(Self { epoch: r.var_u64()?, pos: CellPos::decode(r)? })
+    }
+}
+
 /// Inclusive cell range `[start, end]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellSpan {
@@ -1468,7 +1532,7 @@ pub struct CommandRecord {
     pub finished_ms: Option<u64>,
     /// How the command ended (or `Running`).
     pub outcome: CommandOutcome,
-    /// Optional line positions in the current view epoch: `(prompt_line, output_line, end_line)`.
+    /// Optional prompt line in the current view epoch.
     pub prompt_line: Option<u64>,
     /// Optional output start line in the current view epoch.
     pub output_line: Option<u64>,

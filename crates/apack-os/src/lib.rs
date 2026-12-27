@@ -15,14 +15,18 @@
 //!   owner verification, `CancelIoEx` hang-up / `assume_flushed` let-go), plus `writev` helpers.
 //! - [`pty`]: Cross-platform PTY spawning (`portable-pty`), non-blocking Unix master fd I/O, and
 //!   bounded-channel Windows ConPTY bridge with non-blocking drop.
+//! - [`descriptors`]: The broker's descriptor limit, and what of its descriptors a shell inherits.
 //! - [`pty_poller`]: POSIX sharded non-blocking PTY reactor (`epoll` + `eventfd` on Linux,
 //!   `poll(2)` + self-pipe on macOS/BSD — explicitly avoiding macOS `kqueue` `/dev/ptmx` quirks).
+//! - [`unread`]: Noticing, without writing, that nothing reads an output any more (Unix).
 //! - [`image_sources`]: Sandboxed, off-shard Kitty graphics named-file and shared-memory reader
 //!   with left-to-right symlink resolution, mount-device refusal, and per-session stuck-I/O circuit
 //!   breaker.
 
 #[cfg(windows)]
 mod conpty_windows;
+#[cfg(unix)]
+pub mod descriptors;
 pub mod image_sources;
 pub mod pty;
 #[cfg(unix)]
@@ -43,6 +47,8 @@ mod transport_windows;
 pub mod tree;
 #[cfg(windows)]
 mod tree_windows;
+#[cfg(unix)]
+pub mod unread;
 
 /// Returns the current process effective Unix user ID (`geteuid(2)`).
 #[cfg(unix)]
@@ -50,6 +56,15 @@ pub fn current_euid() -> u32 {
     // SAFETY: `geteuid` takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
 }
+
+/// Returns this machine's name as its shells report it, or an empty string if the system gives none.
+#[cfg(unix)]
+pub fn host_name() -> String {
+    sysinfo::System::host_name().unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub use pty_windows::host_name;
 
 use std::fmt;
 use std::io;
@@ -174,5 +189,17 @@ mod tests {
             let uid = std::fs::metadata(tmp.path()).expect("stat").uid();
             assert_eq!(current_euid(), uid);
         }
+    }
+
+    #[test]
+    fn host_name_is_the_one_shells_report() {
+        #[cfg(unix)]
+        let (program, args) = ("uname", ["-n"]);
+        #[cfg(windows)]
+        let (program, args) = ("cmd.exe", ["/C", "echo %COMPUTERNAME%"]);
+        let out = std::process::Command::new(program).args(args).output().expect("ask the system for its name");
+        let name = String::from_utf8(out.stdout).expect("UTF-8 name");
+        assert_eq!(host_name(), name.trim());
+        assert!(!host_name().is_empty());
     }
 }

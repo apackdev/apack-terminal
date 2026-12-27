@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { CanvasPainter, drawRow, type Scene, type Theme } from '../src/index.ts'
-import { recordingContext } from './_canvas.ts'
+import { CanvasPainter, PackedStyleFlag, drawRow, type Scene, type Theme } from '../src/index.ts'
+import { recordingContext, textDrawn } from './_canvas.ts'
 import { PALETTE, row } from './_support.ts'
 
 const theme: Theme = {
@@ -14,7 +14,7 @@ const theme: Theme = {
 }
 
 describe('CanvasPainter v2', () => {
-  it('batches printable ASCII runs into one fillText when font-advance probe passes, and falls back per-cell when proportional', () => {
+  it('batches printable ASCII runs into two fillText calls when font-advance probe passes, and falls back per-cell when proportional', () => {
     // 1. Uniform monospace font (measureText('MMMM') === 4 * cellWidth) -> batched!
     const mono = recordingContext(10)
     const painter = new CanvasPainter({ family: 'monospace', size: 14 }, mono.canvas, 1)
@@ -24,8 +24,9 @@ describe('CanvasPainter v2', () => {
     const r0 = drawRow(row(0, 'hello world'), theme)
     painter.paint({ theme, rows: [r0, null], offset: 0 })
     const texts = mono.drawn.filter((d) => d.kind === 'text')
-    expect(texts).toHaveLength(1)
-    expect(texts[0]).toMatchObject({ text: 'hello world', x: 0, y: 16 })
+    // No two characters that a font could join are drawn side by side
+    expect(texts.map((d) => d.text)).toEqual(['h l o w r d', ' e l   o l '])
+    expect(textDrawn(mono.drawn)).toEqual([{ text: 'hello world', x: 0, y: 16 }])
     // Zero whole-row clips!
     expect(texts[0]!.clips).toEqual([])
     painter.dispose()
@@ -98,7 +99,7 @@ describe('CanvasPainter v2', () => {
 
     // Newly exposed bottom row (line-8) and top clip-edge row (line-1, clearing scrolled-off descenders)
     // are repainted, while interior blitted lines (line-3, line-4) must NOT be redrawn!
-    const redrawnTexts = rec.drawn.filter((d) => d.kind === 'text').map((d) => d.text)
+    const redrawnTexts = textDrawn(rec.drawn).map((d) => d.text)
     expect(redrawnTexts).toContain('line-8')
     expect(redrawnTexts).toContain('line-1')
     expect(redrawnTexts).not.toContain('line-3')
@@ -114,7 +115,7 @@ describe('CanvasPainter v2', () => {
     const mutatedMid = [...rows.slice(2, 9), drawRow(row(9, 'line-9'), theme), drawRow(row(10, 'line-10'), theme)]
     mutatedMid[3] = drawRow(row(5, 'mid-updated'), theme)
     painter.paint({ theme, epoch: 2, rows: mutatedMid, offset: 0.5, scrollPosition: 2.5 })
-    const fracTexts = rec.drawn.filter((d) => d.kind === 'text').map((d) => d.text)
+    const fracTexts = textDrawn(rec.drawn).map((d) => d.text)
     expect(fracTexts).toContain('mid-updated')
     painter.dispose()
   })
@@ -161,7 +162,7 @@ describe('CanvasPainter v2', () => {
     next[5] = drawRow(row(5, 'changed'), theme)
     painter.paint({ theme, rows: next, offset: 0 })
 
-    const drawnTexts = rec.drawn.filter((d) => d.kind === 'text').map((d) => d.text)
+    const drawnTexts = textDrawn(rec.drawn).map((d) => d.text)
     expect(drawnTexts).toContain('changed')
     expect(drawnTexts).not.toContain('r0')
     expect(drawnTexts).not.toContain('r1')
@@ -212,6 +213,49 @@ describe('CanvasPainter v2', () => {
     painter.paint({ theme, epoch: 1, rows, offset: 0, scrollPosition: stepRows })
     expect(rec.drawn.filter((d) => d.kind === 'image')).toHaveLength(1)
 
+    painter.dispose()
+  })
+
+  it('draws a run that has no two characters side by side with one call', () => {
+    const rec = recordingContext(10)
+    const painter = new CanvasPainter({ family: 'monospace', size: 14 }, rec.canvas, 1)
+    painter.resize(10, 1, 1)
+    painter.paint({ theme, rows: [drawRow(row(0, 'a b c'), theme)], offset: 0 })
+    expect(rec.drawn.filter((d) => d.kind === 'text').map((d) => d.text)).toEqual(['a b c'])
+    painter.dispose()
+  })
+
+  it.each([1, 1.25, 1.5, 2])('draws rows, marks, images and the cursor on device pixels between two rows, at a ratio of %d', (ratio) => {
+    const rec = recordingContext(10)
+    const painter = new CanvasPainter({ family: 'monospace', size: 14 }, rec.canvas, ratio)
+    painter.resize(10, 2, ratio, 8)
+    const { cellHeight, baseline } = painter.metrics
+    const rows = [0, 1, 2].map((line) => drawRow(row(line, 'x', { styles: [{ bg: 0x01204060, flags: 0 }], style: 1 }), theme))
+    painter.paint({
+      theme, rows, offset: 0.37,
+      marks: [{ row: 1, color: 0x123456 }],
+      images: [{ picture: document.createElement('img'), x: 0, y: cellHeight, width: 5, height: 5, source: { x: 0, y: 0, width: 5, height: 5 }, above: true }],
+      cursor: { row: 1, column: 0, cells: 1, shape: 'underline' },
+    })
+    const shift = Math.round(0.37 * cellHeight * ratio) / ratio
+    expect(shift).not.toBe(0.37 * cellHeight)
+    const second = cellHeight - shift
+    const at = (y: number) => expect.closeTo(y, 9)
+    expect(rec.drawn.filter((d) => d.kind === 'text').map((d) => d.y)).toEqual([0, 1, 2].map((r) => at(r * cellHeight - shift + baseline)))
+    expect(rec.drawn.find((d) => d.color === 'rgb(18 52 86)')!.y).toEqual(at(second + 2))
+    expect(rec.drawn.filter((d) => d.color === 'rgb(32 64 96)').map((d) => d.y)).toEqual([0, 1, 2].map((r) => at(r * cellHeight - shift)))
+    expect(rec.drawn.find((d) => d.kind === 'image')!.y).toEqual(at(second))
+    expect(rec.drawn.at(-1)!.y).toEqual(at(second + cellHeight - 2))
+    painter.dispose()
+  })
+
+  it('draws an overline along the top of its cells', () => {
+    const rec = recordingContext(10)
+    const painter = new CanvasPainter({ family: 'monospace', size: 14 }, rec.canvas, 1)
+    painter.resize(10, 2, 1)
+    const over = row(1, 'abc', { styles: [{ flags: PackedStyleFlag.OVERLINE }], style: 1 })
+    painter.paint({ theme, rows: [null, drawRow(over, theme)], offset: 0 })
+    expect(rec.drawn.filter((d) => d.kind === 'stroke')).toMatchObject([{ x: 0, y: 20.5, width: 30 }])
     painter.dispose()
   })
 })

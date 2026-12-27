@@ -261,7 +261,8 @@ pub struct RawOutputDelta {
     pub emit_chunks: Vec<String>,
     /// Microseconds spent throttled if backpressure just released (`BrokerMsg::Throttled`).
     pub throttled_us: Option<u64>,
-    /// Explicitly accounted shed bytes in best-effort mode or on pending overflow (`BrokerMsg::OutputDropped`).
+    /// How many of the PTY's bytes were shed in best-effort mode or on pending overflow
+    /// (`BrokerMsg::OutputDropped`).
     pub dropped_bytes: u64,
     /// Current desired PTY pause state for this stream (`true` when backpressure is engaged).
     pub pty_paused: bool,
@@ -277,7 +278,9 @@ pub struct RawOutputFlow {
     backpressure_pty: bool,
     utf8_tail: [u8; 3],
     utf8_tail_len: usize,
-    pending_utf8: Vec<u8>,
+    /// Text waiting for credit, after `pending_sent` bytes of it that have been sent.
+    pub(crate) pending_utf8: String,
+    pending_sent: usize,
     pending_budget_charged: usize,
     throttled_since: Option<TimestampMs>,
     total_throttled_us: u64,
@@ -306,7 +309,8 @@ impl RawOutputFlow {
             backpressure_pty,
             utf8_tail: [0; 3],
             utf8_tail_len: 0,
-            pending_utf8: Vec::new(),
+            pending_utf8: String::new(),
+            pending_sent: 0,
             pending_budget_charged: 0,
             throttled_since: None,
             total_throttled_us: 0,
@@ -334,14 +338,15 @@ impl RawOutputFlow {
         self.total_throttled_us
     }
 
-    /// Bytes currently buffered in `pending_utf8` and charged to the connection's [`MemoryBudget`].
+    /// Unsent bytes currently buffered in `pending_utf8` and charged to the connection's [`MemoryBudget`].
     pub fn pending_bytes(&self) -> usize {
-        self.pending_utf8.len()
+        self.pending_utf8.len() - self.pending_sent
     }
 
     /// Releases all buffered `pending_utf8` bytes (and reserved framing overhead) back to `budget`.
     pub fn clear_pending(&mut self, budget: &mut MemoryBudget) {
         self.pending_utf8.clear();
+        self.pending_sent = 0;
         self.sync_pending_budget(budget);
     }
 
@@ -351,18 +356,14 @@ impl RawOutputFlow {
     /// strictly before `StreamClosed`.
     pub fn flush_on_exit(&mut self, budget: &mut MemoryBudget) -> Vec<String> {
         let mut chunks = Vec::new();
-        if !self.pending_utf8.is_empty() {
-            let buffered = core::mem::take(&mut self.pending_utf8);
-            self.sync_pending_budget(budget);
-            let text = String::from_utf8(buffered).unwrap_or_default();
-            let mut offset = 0usize;
-            while offset < text.len() {
-                // `max_chunk_bytes >= 4` guarantees at least one complete UTF-8 scalar fits.
-                let step = floor_char_boundary(&text[offset..], self.max_chunk_bytes);
-                chunks.push(String::from(&text[offset..offset + step]));
-                offset += step;
-            }
+        let mut text = &self.pending_utf8[self.pending_sent..];
+        while !text.is_empty() {
+            // `max_chunk_bytes >= 4` guarantees at least one complete UTF-8 scalar fits.
+            let (chunk, rest) = text.split_at(text.floor_char_boundary(self.max_chunk_bytes));
+            chunks.push(String::from(chunk));
+            text = rest;
         }
+        self.clear_pending(budget);
         if self.utf8_tail_len != 0 {
             if self.backpressure_pty || self.credit_bytes > 0 {
                 chunks.push(String::from("\u{FFFD}"));
@@ -384,7 +385,7 @@ impl RawOutputFlow {
         let mut delta = RawOutputDelta::default();
         self.drain_pending_chunks(&mut delta.emit_chunks, budget);
         if self.credit_bytes > 0
-            && self.pending_utf8.is_empty()
+            && self.pending_bytes() == 0
             && let Some(since) = self.throttled_since.take()
         {
             let waited_us = now.saturating_sub(since).saturating_mul(1_000);
@@ -414,12 +415,13 @@ impl RawOutputFlow {
             delta.pty_paused = self.is_pty_paused();
             return delta;
         }
+        let decoded_from = &combined[..combined.len() - self.utf8_tail_len];
 
         if self.backpressure_pty {
             // Drain directly against available credit first when pending is empty so available credit
             // is never prematurely truncated by `max_pending_bytes`.
             let mut offset = 0usize;
-            if self.pending_utf8.is_empty() {
+            if self.pending_bytes() == 0 {
                 while offset < decoded.len() && self.credit_bytes > 0 {
                     let take = self.take_chunk_len(&decoded[offset..]).get();
                     delta.emit_chunks.push(String::from(&decoded[offset..offset + take]));
@@ -427,7 +429,7 @@ impl RawOutputFlow {
                 }
             }
             let rest = &decoded[offset..];
-            let stream_room = self.max_pending_bytes.saturating_sub(self.pending_utf8.len());
+            let stream_room = self.max_pending_bytes.saturating_sub(self.pending_bytes());
             let emitted_wire = offset.saturating_add(delta.emit_chunks.len().saturating_mul(RAW_CHUNK_OVERHEAD_BYTES));
             let avail_budget = budget.pending_raw_room().saturating_sub(emitted_wire);
             let target_charge = self.pending_budget_charged.saturating_add(avail_budget);
@@ -437,14 +439,14 @@ impl RawOutputFlow {
             let rem = target_charge % block_cost;
             let max_total_raw =
                 full_blocks.saturating_mul(min_full_chunk).saturating_add(rem.saturating_sub(RAW_CHUNK_OVERHEAD_BYTES));
-            let room = stream_room.min(max_total_raw.saturating_sub(self.pending_utf8.len()));
-            let keep = floor_char_boundary(rest, room);
+            let room = stream_room.min(max_total_raw.saturating_sub(self.pending_bytes()));
+            let keep = rest.floor_char_boundary(room);
             if keep != 0 {
-                self.pending_utf8.extend_from_slice(&rest.as_bytes()[..keep]);
+                self.pending_utf8.push_str(&rest[..keep]);
                 self.sync_pending_budget(budget);
             }
-            delta.dropped_bytes = (rest.len() - keep) as u64;
-            if (!self.pending_utf8.is_empty() || self.credit_bytes == 0) && self.throttled_since.is_none() {
+            delta.dropped_bytes = raw_len_after(decoded_from, offset + keep);
+            if (self.pending_bytes() != 0 || self.credit_bytes == 0) && self.throttled_since.is_none() {
                 self.throttled_since = Some(now);
             }
         } else {
@@ -454,14 +456,14 @@ impl RawOutputFlow {
                 delta.emit_chunks.push(String::from(&decoded[offset..offset + take]));
                 offset += take;
             }
-            delta.dropped_bytes = (decoded.len() - offset) as u64;
+            delta.dropped_bytes = raw_len_after(decoded_from, offset);
         }
         delta.pty_paused = self.is_pty_paused();
         delta
     }
 
     fn sync_pending_budget(&mut self, budget: &mut MemoryBudget) {
-        let next = pending_budget_bytes(self.pending_utf8.len(), self.max_chunk_bytes);
+        let next = pending_budget_bytes(self.pending_bytes(), self.max_chunk_bytes);
         match next.cmp(&self.pending_budget_charged) {
             core::cmp::Ordering::Less => budget.release(self.pending_budget_charged - next),
             core::cmp::Ordering::Greater => {
@@ -475,13 +477,18 @@ impl RawOutputFlow {
     }
 
     fn drain_pending_chunks(&mut self, out: &mut Vec<String>, budget: &mut MemoryBudget) {
-        while !self.pending_utf8.is_empty() && self.credit_bytes > 0 {
-            let text = core::str::from_utf8(&self.pending_utf8).expect("pending_utf8 always holds valid UTF-8");
+        while self.pending_bytes() != 0 && self.credit_bytes > 0 {
+            let text = &self.pending_utf8[self.pending_sent..];
             let take = take_chunk_len(&mut self.credit_bytes, &mut self.credit_debt, self.max_chunk_bytes, text).get();
             out.push(String::from(&text[..take]));
-            self.pending_utf8.drain(..take);
-            self.sync_pending_budget(budget);
+            self.pending_sent += take;
         }
+        // Moving the rest to the front costs its length, so at least as much is sent between two moves.
+        if self.pending_sent >= self.pending_bytes() {
+            self.pending_utf8.drain(..self.pending_sent);
+            self.pending_sent = 0;
+        }
+        self.sync_pending_budget(budget);
     }
 
     fn take_chunk_len(&mut self, text: &str) -> NonZeroUsize {
@@ -496,7 +503,7 @@ impl RawOutputFlow {
 /// Caller guarantees `!text.is_empty()` and `*credit_bytes > 0`.
 fn take_chunk_len(credit_bytes: &mut u32, credit_debt: &mut u8, max_chunk_bytes: usize, text: &str) -> NonZeroUsize {
     let limit = (*credit_bytes as usize).min(max_chunk_bytes);
-    if let Some(take) = NonZeroUsize::new(floor_char_boundary(text, limit)) {
+    if let Some(take) = NonZeroUsize::new(text.floor_char_boundary(limit)) {
         *credit_bytes -= take.get() as u32;
         return take;
     }
@@ -537,16 +544,18 @@ fn decode_utf8_streaming(mut input: &[u8], tail: &mut [u8; 3], tail_len: &mut us
     out
 }
 
-/// Largest UTF-8 character boundary index `<= max_bytes` inside `s`.
-fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
-    if max_bytes >= s.len() {
-        return s.len();
+/// How many bytes of `input` come after those that the first `kept` bytes of its decoded text are from.
+fn raw_len_after(input: &[u8], mut kept: usize) -> u64 {
+    let mut after = input.len();
+    for chunk in input.utf8_chunks() {
+        let valid = chunk.valid().len();
+        if kept <= valid {
+            return (after - kept) as u64;
+        }
+        kept -= valid + char::REPLACEMENT_CHARACTER.len_utf8();
+        after -= valid + chunk.invalid().len();
     }
-    let mut i = max_bytes;
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
+    after as u64
 }
 
 /// Strict scheduling priority for non-conflatable outbound messages.

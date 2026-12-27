@@ -14,7 +14,7 @@ import {
   type Scene,
   type Theme,
 } from '../src/index.ts'
-import { recordingContext } from './_canvas.ts'
+import { recordingContext, textDrawn } from './_canvas.ts'
 import { installFrames, runFrames } from './_frames.ts'
 import { PALETTE, frame, packedRgb, row } from './_support.ts'
 import { mountedView } from './_view.ts'
@@ -515,7 +515,7 @@ describe('WebGL2AtlasPainter & createPainter', () => {
     expect(flat.canvas.style.width).toBe('106px')
     expect(cleared).toBe(1)
     painter.paint(scene)
-    expect(flat.drawn.filter((d) => d.kind === 'text').map((d) => [d.text, d.x])).toEqual([['hi', 6]])
+    expect(textDrawn(flat.drawn)).toMatchObject([{ text: 'hi', x: 6 }])
     expect(mock.drawCalls).toHaveLength(0)
 
     // What the view asks for meanwhile holds for both canvases.
@@ -573,7 +573,7 @@ describe('WebGL2AtlasPainter & createPainter', () => {
     withNextCanvas(flat.canvas, () => mock.canvas.dispatchEvent(new Event('webglcontextlost', { cancelable: true })))
     runFrames()
     expect(view.element.querySelector('canvas')).toBe(flat.canvas)
-    expect(flat.drawn.filter((d) => d.kind === 'text').map((d) => d.text)).toContain('shown')
+    expect(textDrawn(flat.drawn).map((d) => d.text)).toContain('shown')
   })
 
   it.each([1, 1.25, 1.5, 2])('starts every glyph on a device pixel beside a gutter at a pixel ratio of %d', (ratio) => {
@@ -696,5 +696,89 @@ describe('WebGL2AtlasPainter & createPainter', () => {
     // Calling releaseImage / whenCleared after dispose is a safe no-op
     painter.releaseImage('hash-c')
     painter.whenCleared(() => {})
+  })
+
+  it.each([1, 1.25, 1.5, 2])('shifts the grid by whole device pixels between two rows at a pixel ratio of %d', (ratio) => {
+    const mock = mockWebGL2Canvas()
+    const painter = new WebGL2AtlasPainter(
+      { family: 'monospace', size: 14 },
+      { canvas: mock.canvas, pixelRatio: ratio, scratchCanvas: () => makeScratchCanvas('white').canvas },
+    )
+    painter.resize(10, 2, ratio)
+    painter.paint({ theme, rows: [drawRow(row(0, 'a'), theme), null, null], offset: 0.37 })
+    const exact = 0.37 * painter.metrics.cellHeight
+    const shift = mock.uniforms.get('uOffsetPx') as number
+    expect(shift).not.toBe(exact)
+    expect(shift * ratio).toBeCloseTo(Math.round(exact * ratio), 9)
+    painter.dispose()
+  })
+
+  it('draws an overline along the top of its cells', () => {
+    const mock = mockWebGL2Canvas()
+    const painter = new WebGL2AtlasPainter(
+      { family: 'monospace', size: 14 },
+      { canvas: mock.canvas, pixelRatio: 1, scratchCanvas: () => makeScratchCanvas('white').canvas },
+    )
+    painter.resize(10, 2, 1)
+    const solids = () => mock.drawCalls.flatMap(({ count, instances }) =>
+      Array.from({ length: count }, (_, at) => Array.from(instances.slice(at * INSTANCE_FLOATS, (at + 1) * INSTANCE_FLOATS))),
+    ).map(([x, y, width, height]) => [x, y, width, height])
+    const over = row(1, 'abc', { styles: [{ flags: PackedStyleFlag.OVERLINE }], style: 1 })
+    painter.paint({ theme, rows: [null, drawRow(over, theme)], offset: 0 })
+    const { cellWidth, cellHeight } = painter.metrics
+    expect(solids()).toContainEqual([0, cellHeight, 3 * cellWidth, 1])
+    painter.dispose()
+  })
+
+  it('draws an image larger than a texture can be from one scaled down to fit', () => {
+    const mock = mockWebGL2Canvas({ maxTextureSize: 512 })
+    const uploaded: Array<{ width: number; height: number; of: unknown }> = []
+    const scaled = recordingContext(10)
+    const upload = mock.gl.texImage2D
+    mock.gl.texImage2D = (...args: unknown[]) => {
+      upload(...args)
+      if (args.length !== 6) return
+      const picture = args[5] as HTMLCanvasElement
+      uploaded.push({ width: picture.width, height: picture.height, of: picture })
+    }
+    const painter = new WebGL2AtlasPainter(
+      { family: 'monospace', size: 14 },
+      { canvas: mock.canvas, pixelRatio: 1, scratchCanvas: () => makeScratchCanvas('white').canvas },
+    )
+    painter.resize(10, 2, 1)
+    const image = (key: string, width: number, height: number) => {
+      const picture = document.createElement('canvas')
+      picture.width = width
+      picture.height = height
+      // The right half of it
+      const source = { x: width / 2, y: 0, width: width / 2, height }
+      return { key, picture, x: 0, y: 0, width: 20, height: 20, source, above: false }
+    }
+
+    const large = image('large', 2048, 1024)
+    withNextCanvas(scaled.canvas, () => painter.paint({ theme, rows: [null, null], offset: 0, images: [large] }))
+    expect(uploaded).toEqual([{ width: 512, height: 256, of: scaled.canvas }])
+    expect(scaled.drawn).toMatchObject([
+      { kind: 'image', picture: large.picture, source: [0, 0, 2048, 1024], x: 0, y: 0, width: 512, height: 256 },
+    ])
+    expect(painter.imageTextureBytes).toBe(512 * 256 * 4)
+    // What is drawn is still the part asked for, as a share of the picture
+    const drawn = mock.drawCalls.at(-1)!
+    expect(drawn.count).toBe(1)
+    expect(Array.from(drawn.instances.slice(4, 8))).toEqual([0.5, 0, 1, 1])
+    // The canvas gives its pixels back, and the texture serves the next paint
+    expect(scaled.canvas.width).toBe(0)
+    painter.paint({ theme, rows: [null, null], offset: 0, images: [large] })
+    expect(uploaded).toHaveLength(1)
+
+    // One that just fits is uploaded as it is, and a sliver keeps a pixel
+    const fits = image('fits', 512, 512)
+    painter.paint({ theme, rows: [null, null], offset: 0, images: [fits] })
+    expect(uploaded.at(-1)).toEqual({ width: 512, height: 512, of: fits.picture })
+    const sliver = recordingContext(10)
+    const thin = image('thin', 2048, 1)
+    withNextCanvas(sliver.canvas, () => painter.paint({ theme, rows: [null, null], offset: 0, images: [thin] }))
+    expect(uploaded.at(-1)).toEqual({ width: 512, height: 1, of: sliver.canvas })
+    painter.dispose()
   })
 })

@@ -50,10 +50,13 @@ fn mock_vt_one_byte_split_and_queries() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0], w);
 
-    // Search limit truncation
-    let mut lim = Vec::new();
-    assert!(whole.search_lines(0, 4, "o", true, 1, &mut lim));
-    assert_eq!(lim.len(), 1);
+    // Search limit truncation keeps the newest matches, oldest first, after what `lim` already held
+    let mut lim = vec![w];
+    assert!(!whole.search_lines(0, 4, "o", true, 4, &mut lim));
+    let all = lim.split_off(1);
+    assert_eq!(all.iter().map(|s| (s.start.line, s.start.col)).collect::<Vec<_>>(), [(0, 4), (0, 7), (1, 1), (1, 2)]);
+    assert!(whole.search_lines(0, 4, "o", true, 3, &mut lim));
+    assert_eq!(lim, [&[w][..], &all[1..]].concat());
 
     // Alt-screen bumps epoch, resize bumps epoch, scrollback compression steps to Done
     let ep0 = whole.meta().epoch;
@@ -120,6 +123,8 @@ fn deterministic_chaos_simulation_is_reproducible_and_upholds_all_oracles() {
     assert!(r1.rows_replies_verified > 0, "FetchRows must be exercised and verified in chaos");
     assert!(r1.program_statuses_seen > 0, "OSC 7501 ProgramStatus must be exercised in chaos");
     assert!(r1.pty_pause_toggles > 0, "BACKPRESSURE_PTY pause/resume must be exercised in chaos");
+    assert!(r1.raw_bytes_dropped > 0, "a best-effort reader without credit must be exercised in chaos");
+    assert!(r1.marks_refused > 0, "forged keyed marks must be exercised in chaos");
 
     // Run across multiple independent seeds
     for seed in [0u64, 1, 7, 42, 1337] {
@@ -128,6 +133,139 @@ fn deterministic_chaos_simulation_is_reproducible_and_upholds_all_oracles() {
         assert_ne!(rep.trace_hash, 0);
     }
     assert_ne!(Rng64::new(0).next_u64(), Rng64::new(1).next_u64());
+}
+
+/// How the reads cut a session's output, down to single bytes, makes no difference to what becomes of it.
+#[test]
+fn a_session_ends_up_the_same_however_its_output_is_cut() {
+    let key = "0123456789abcdef0123456789abcdef";
+    let mut output = String::new();
+    for n in 1..=20 {
+        output += &format!(
+            "\x1b]0;title {n}\x07\x1b]633;V;A;{};{key}\x07$ \x1b]633;V;S;{};{key};make%20{n}\x07\x1b]633;P;Cwd=/tmp/{n}\x07\
+             {}\r\n\x1b]633;V;F;7;ffffffffffffffffffffffffffffffff;0;/\x07\x1b]133;D;1\x1b\\\x1b]7501;state=working:progress={n}\x07\
+             \x1b]7501;id=job{}:state=blocked:kind=question:msg=T0s/\x1b\\\x1b[?2026h\x1b[?1049halt\x1b[T\x1b[?1049l\x1b[?2026l\x1b[6n\
+             \x1b]633;V;F;{};{key};{};/work/{n}\x07",
+            2 * n - 1,
+            2 * n,
+            "output ".repeat(n * 3),
+            n % 4,
+            2 * n,
+            n % 3,
+        );
+    }
+    output += "\x1b]633;V;S;99;";
+    output += key;
+    output += ";tail\x07still running\x1b]7501;state=working:title=VGFpbA==\x07\x1b]7501;id=job:state=done\x07";
+
+    let run = |mut cut: Box<dyn FnMut(usize) -> usize>| {
+        let mut session = SessionMachine::new(
+            SessionId::new(1).unwrap(),
+            MockVt::new(GridSize::new(30, 8).unwrap(), 50),
+            ResizePolicy::LatestActive,
+            MarksMode::Keyed(MarksKey::parse(key.as_bytes()).unwrap()),
+            CellPx::default(),
+        );
+        let mut rest = output.as_bytes();
+        while !rest.is_empty() {
+            let (read, later) = rest.split_at(cut(rest.len()));
+            session.on_pty_output(read, TimestampMs::from_millis(1), WallMs::from_millis(1), &mut Vec::new());
+            rest = later;
+        }
+        let mut replies = Vec::new();
+        session.peek_pty_write(usize::MAX, &mut replies);
+        let view = session.final_view().frames().to_vec();
+        let marks = (session.commands(), session.marks_last_seq(), session.marks_refused());
+        (view, marks, session.title().to_owned(), session.cwd().map(str::to_owned), session.active_statuses(), replies)
+    };
+    let whole = run(Box::new(|left| left));
+    let (_, (commands, last_seq, refused), title, cwd, statuses, replies) = &whole;
+    assert_eq!((commands.len(), *last_seq, *refused), (21, 99, 20));
+    assert_eq!((title.as_str(), cwd.as_deref()), ("title 20", Some("/work/20")));
+    assert_eq!((statuses.len(), replies.iter().filter(|&&b| b == b'R').count()), (2, 20));
+    assert_eq!(run(Box::new(|_| 1)), whole);
+    for seed in 1..=50 {
+        let mut rng = Rng64::new(seed);
+        assert_eq!(run(Box::new(move |left| left.min(1 + rng.gen_range(40)))), whole, "seed {seed}");
+    }
+}
+
+/// A flood goes past what a session tells its clients in one window. They have all of it once the next opens.
+#[test]
+fn a_client_ends_up_with_the_state_a_flood_left() {
+    let mut world = SimWorld::new(12);
+    let sid = SessionId::new(1).unwrap();
+    let conn = ConnId::new(1).unwrap();
+    world.add_session(sid, GridSize::new(80, 24).unwrap(), ResizePolicy::LatestActive, MarksMode::Claimed);
+    world.connect_client(conn);
+    world.send_client_msg(
+        conn,
+        StreamId::CONTROL,
+        RequestId::from_raw(1),
+        &ClientMsg::Attach {
+            session: sid,
+            stream_id: NonZeroStreamId::new(1).unwrap(),
+            flags: SubFlags::from_bits(SubFlags::EVENTS | SubFlags::RAW_OUTPUT).unwrap(),
+            initial_viewport: None,
+            initial_output_credit: 65_536,
+            initial_frame_credit: FrameCredit { max_frames: 0, max_bytes: 0 },
+        },
+    );
+    let long = "x".repeat(3_900);
+    for commands in [40, 300] {
+        // Commands past their number per window, and titles past its bytes
+        for n in 0..commands {
+            let status = if n % 7 == 0 { "clear" } else { "working:progress=50" };
+            world.feed_pty(
+                sid,
+                format!(
+                    "\x1b]133;C\x07\x1b]0;{n}{long}\x07\x1b]7;/dir/{n}\x07\x1b]7501;id=job{}:state={status}\x07\x1b]133;D;{n}\x07",
+                    n % 30
+                )
+                .as_bytes(),
+            );
+        }
+        for _ in 0..5 {
+            world.advance(apack_core::BURST_EVENT_WINDOW_MS);
+        }
+        world.assert_events_rebuild_the_sessions();
+        world.assert_raw_output_accounted_for();
+    }
+    world.feed_pty(sid, b"\x1b]7;\x07\x1b]133;C\x07");
+    world.assert_events_rebuild_the_sessions();
+}
+
+/// A reader with too little credit pauses the PTY. The session's end lifts that, and leaves nothing out.
+#[test]
+fn a_paused_reader_gets_the_last_output_of_a_session_that_ends() {
+    let mut world = SimWorld::new(5);
+    let sid = SessionId::new(1).unwrap();
+    let conn = ConnId::new(1).unwrap();
+    world.add_session(sid, GridSize::new(80, 24).unwrap(), ResizePolicy::LatestActive, MarksMode::Claimed);
+    world.connect_client(conn);
+    for (stream, backpressure) in [(1, SubFlags::BACKPRESSURE_PTY), (2, 0)] {
+        world.send_client_msg(
+            conn,
+            StreamId::CONTROL,
+            RequestId::from_raw(stream),
+            &ClientMsg::Attach {
+                session: sid,
+                stream_id: NonZeroStreamId::new(stream).unwrap(),
+                flags: SubFlags::from_bits(SubFlags::RAW_OUTPUT | backpressure).unwrap(),
+                initial_viewport: None,
+                initial_output_credit: 16,
+                initial_frame_credit: FrameCredit { max_frames: 0, max_bytes: 0 },
+            },
+        );
+    }
+    world.auto_output_credit = false;
+    let mut output = "last words, ça va? ".repeat(100).into_bytes();
+    output.extend(b"\xF0\x9F");
+    world.feed_pty(sid, &output);
+    assert_eq!(world.raw_readers_closed, 0);
+    world.exit_session(sid, Some(0), None);
+    assert_eq!(world.raw_readers_closed, 2);
+    world.assert_raw_output_accounted_for();
 }
 
 #[test]
@@ -298,8 +436,12 @@ fn session_machine_direct_rpcs_and_wait_outcomes() {
         &mut fx,
     );
     assert_eq!(sess.pty_write_len(), 4);
-    assert_eq!(sess.drain_pty_write(2), b"ab");
-    assert_eq!(sess.drain_pty_write(10), b"cd");
+    let mut written = Vec::new();
+    sess.peek_pty_write(2, &mut written);
+    assert_eq!(written, b"ab");
+    sess.consume_pty_write(2);
+    sess.peek_pty_write(10, &mut written);
+    assert_eq!(written, b"cd");
 
     // Paste unsafe gate
     fx.clear();
@@ -408,8 +550,8 @@ fn session_machine_direct_rpcs_and_wait_outcomes() {
         "final frame held under DEC 2026 sync hold must flush before Exited on !RAW_OUTPUT stream"
     );
 
-    // L13: Even when pacer credit is exhausted (`auto_ack = false`), `exit_session` flushes the
-    // final frame via `publish_final_frame` (non-droppable P2 Event lane) ahead of `Exited`.
+    // Even when pacer credit is exhausted (`auto_ack = false`), `exit_session` sends the final screen
+    // with `publish_final_view` (non-droppable P2 Event lane) ahead of `Exited`.
     let mut world2 = SimWorld::new(42);
     let sid2 = SessionId::new(2).unwrap();
     world2.add_session(sid2, GridSize::new(40, 6).unwrap(), ResizePolicy::LatestActive, MarksMode::Claimed);
@@ -436,7 +578,7 @@ fn session_machine_direct_rpcs_and_wait_outcomes() {
     let view2 = world2.client_view(conn2, st2).expect("client view2");
     assert!(
         view2.rows.iter().any(|r| r.contains("FINAL_WHILE_PACER_STALLED")),
-        "exit_session must route final frame through publish_final_frame even with 0 pacer credit"
+        "exit_session must send the final screen even with 0 pacer credit"
     );
 }
 
@@ -617,8 +759,8 @@ impl Shell {
     }
 
     fn output(&mut self, command_id: u64) -> Option<String> {
-        match self.ask(ClientMsg::CommandOutput { command_id }) {
-            BrokerMsg::CommandOutputReply { text } => text,
+        match self.ask(ClientMsg::CommandOutput { command_id, from: None }) {
+            BrokerMsg::CommandOutputReply { text, .. } => text,
             other => panic!("{other:?}"),
         }
     }

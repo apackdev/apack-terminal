@@ -4,6 +4,7 @@ import { sessionTheme, type Theme } from './draw.ts'
 import { ImageCache } from './images.ts'
 import { Input } from './input.ts'
 import { urls, type Detector } from './links.ts'
+import { columnAfter, localTextOf } from './local-query.ts'
 import { fontOf, type Font, type Painter } from './painter.ts'
 import { RowStore } from './row-store.ts'
 import { Selection } from './selection.ts'
@@ -12,8 +13,8 @@ import {
   type FrameUpdate, type PaletteOverrides, type SessionEvent, type TerminalSource,
 } from './source.ts'
 import { Viewport } from './viewport.ts'
-import { CommandFoldController } from './view-commands.ts'
-import { BlinkController, DisplayController, copySelection, createViewElements } from './view-display.ts'
+import { CommandFoldController, unendedLine } from './view-commands.ts'
+import { BlinkController, DisplayController, copySelection, copyWhenKnown, createViewElements } from './view-display.ts'
 import { PointerController } from './view-pointer.ts'
 import { ViewRenderer } from './view-render.ts'
 import { SearchController } from './view-search.ts'
@@ -182,6 +183,7 @@ export class TerminalView {
       copy: () => this.copy(),
       scrollBy: (rows) => this.scrollBy(rows),
       scrollToPosition: (position) => this.scrollToPosition(position),
+      load: (line) => this.renderer.load(line),
       schedule: () => this.schedule(),
     })
     this.blink = new BlinkController(
@@ -339,14 +341,55 @@ export class TerminalView {
 
   commandAt(line: number): CommandRecord | null { return this.commandFolds.commandAt(line) }
 
+  /** The whole rows `command` printed. A last line it did not end is not among them: the prompt is on its row. */
   outputOf(command: CommandRecord): CellSpan | null {
     return this.commandFolds.outputOf(command, this.frame !== null, this.store.firstActive, this.rows, this.columns)
   }
 
-  selectOutput(command: CommandRecord): boolean {
-    const span = this.outputOf(command)
-    if (span) this.selection.select(span)
-    return span !== null
+  /**
+   * Selects what `command` printed, answering whether it printed anything. Whole rows are selected at once, and a
+   * last line it did not end once the source has said how far that goes.
+   */
+  async selectOutput(command: CommandRecord): Promise<boolean> {
+    const rows = this.selectRows(command)
+    return this.selectUnendedLine(command, rows, command.endLine === null ? null : this.printedBy(command))
+  }
+
+  private selectRows(command: CommandRecord): CellSpan | null {
+    const rows = this.outputOf(command)
+    if (rows) this.selection.select(rows)
+    return rows
+  }
+
+  /** The text `command` printed, or `null` when the source has no way to say or no longer knows. */
+  private async printedBy(command: CommandRecord): Promise<string | null> {
+    try {
+      return (await this.source.commandOutput?.(command.id)) ?? null
+    } catch {
+      return null
+    }
+  }
+
+  private async selectUnendedLine(
+    command: CommandRecord,
+    rows: CellSpan | null,
+    printed: Promise<string | null> | null,
+  ): Promise<boolean> {
+    const { outputLine, endLine } = command
+    const { epoch } = this.store
+    const { version } = this.selection
+    const [output, lines] = await Promise.all([printed, rows ? this.selection.text().catch(() => null) : ''])
+    const rest = output === null || lines === null ? '' : unendedLine(output, lines)
+    if (rest === '' || outputLine === null || endLine === null) return rows !== null
+    const row = this.store.row(endLine)
+      ?? (await this.source.fetchRows(epoch, endLine, 1).catch(() => []))[0]
+    // The person has gone on to select something else, or the screen to be another.
+    if (!row || epoch !== this.store.epoch || version !== this.selection.version || this.disposed) return rows !== null
+    this.selection.select({
+      start: { line: outputLine, col: 0 },
+      end: { line: endLine, col: columnAfter(row, rest) - 1 },
+    })
+    return true
   }
 
   scrollToCommand(direction: -1 | 1): void {
@@ -370,7 +413,19 @@ export class TerminalView {
   }
 
   focus(): void { this.input.field.focus({ preventScroll: true }) }
-  async copyCommand(command: CommandRecord): Promise<boolean> { return this.selectOutput(command) ? this.copy() : false }
+  /** Selects what `command` printed and copies it, to its last character. */
+  async copyCommand(command: CommandRecord): Promise<boolean> {
+    const rows = this.selectRows(command)
+    if (!this.source.commandOutput) return rows !== null && this.copy()
+    const printed = this.printedBy(command)
+    void this.selectUnendedLine(command, rows, printed)
+    const held = rows ? localTextOf(this.store, rows) : null
+    return copyWhenKnown(
+      printed.then((output) => output ?? held ?? ''),
+      this.options.onCopy,
+      () => this.disposed || this.disposing,
+    )
+  }
   typeText(text: string): void {
     if (this.disposed || this.disposing) return
     const gen = this.listenGen
@@ -378,13 +433,21 @@ export class TerminalView {
     if (this.sameGeneration(gen)) this.typed()
   }
 
+  /**
+   * Pastes `text`, asking `confirmPaste` first when the broker calls it unsafe. Rejects when it cannot be sent, or
+   * is unsafe with nobody to ask; `onPasteError` is told only of pastes this view started from its own field.
+   */
   async paste(text: string): Promise<void> {
     if (this.disposed || this.disposing) return
     const gen = this.listenGen
     let outcome = await this.source.paste(text, false)
     if (!this.sameGeneration(gen)) return
-    if (outcome === 'unsafe' && (await this.options.confirmPaste?.(text))) {
-      if (!this.sameGeneration(gen)) return
+    if (outcome === 'unsafe') {
+      const { confirmPaste } = this.options
+      if (!confirmPaste) {
+        throw new Error('paste refused: the program could run part of it as commands, with no confirmPaste to ask')
+      }
+      if (!(await confirmPaste(text)) || !this.sameGeneration(gen)) return
       outcome = await this.source.paste(text, true)
     }
     if (this.sameGeneration(gen) && outcome === 'pasted') this.typed()
@@ -582,10 +645,15 @@ export class TerminalView {
     this.commandsSeq += 1
     this.commandFolds.cancelCommandsFetch()
     try {
-      this.flushAck()
+      // A view that is off the page has no say in the session's size, and wants no frames.
+      this.display.pushViewportHint(false)
     } finally {
-      // A synchronous ack can deliver a new epoch and start another search before it returns.
-      if (this.listenGen === gen) this.stopListening(gen)
+      try {
+        if (this.listenGen === gen) this.flushAck()
+      } finally {
+        // A synchronous ack can deliver a new epoch and start another search before it returns.
+        if (this.listenGen === gen) this.stopListening(gen)
+      }
     }
   }
 
@@ -626,6 +694,9 @@ export class TerminalView {
             ? event.reason
             : event.signal ?? (event.exitCode !== null ? `exited (${event.exitCode})` : undefined)
           this.completion = { reason }
+          this.store.finalize()
+          this.blink.resetCursor()
+          this.schedule()
           this.finalizeCommands()
           return this.resumeEnded(gen, event)
         }
@@ -743,7 +814,7 @@ export class TerminalView {
 
   private cursorBlinks(): boolean {
     const cursor = this.frame?.cursor
-    return cursor !== undefined && !cursor.hidden && cursor.blinking
+    return !this.ended && cursor !== undefined && !cursor.hidden && cursor.blinking
   }
 
   private typed(): void {

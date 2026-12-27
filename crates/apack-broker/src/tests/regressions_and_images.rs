@@ -154,7 +154,7 @@ fn review_regressions_env_grace_pipelined_fin_teardown_spawn_and_seek_cell_px() 
     let mut saw_busy = false;
     for _ in 0..4 {
         match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(ReactorEvent::SpawnOrRewindFailed) => saw_failed = true,
+            Ok(ReactorEvent::SpawnOrRewindFailed { .. }) => saw_failed = true,
             Ok(ReactorEvent::SendMsg { msg: BrokerMsg::Error { code: ErrorCode::Busy, .. }, .. }) => saw_busy = true,
             _ => {}
         }
@@ -196,9 +196,7 @@ fn review_regressions_env_grace_pipelined_fin_teardown_spawn_and_seek_cell_px() 
     assert!(machine.vt().meta().epoch > prev_epoch);
 
     // 5. Pure transport/shard helper truth tables
-    use crate::transport_loop::{
-        all_sessions_drained, drain_deadline_expired, should_fast_poll, should_graceful_drain_unix,
-    };
+    use crate::transport_loop::{ClosingDeadline, MAX_CLOSING_TIME, all_sessions_drained, should_graceful_drain_unix};
     assert!(all_sessions_drained(true, 0));
     assert!(!all_sessions_drained(false, 0));
     assert!(!all_sessions_drained(true, 1));
@@ -206,14 +204,20 @@ fn review_regressions_env_grace_pipelined_fin_teardown_spawn_and_seek_cell_px() 
     assert!(should_graceful_drain_unix(apack_core::broker::CloseReason::SlowReader, 1, false));
     assert!(should_graceful_drain_unix(apack_core::broker::CloseReason::SlowReader, 0, true));
     assert!(!should_graceful_drain_unix(apack_core::broker::CloseReason::SlowReader, 0, false));
-    assert!(should_fast_poll(true, false));
-    assert!(should_fast_poll(false, true));
-    assert!(!should_fast_poll(false, false));
+    // A closing connection is given up on once its peer has read nothing for the timeout, and at the
+    // latest `MAX_CLOSING_TIME` after the close however steadily it reads.
     let t0 = std::time::Instant::now();
-    let t1 = t0 + Duration::from_millis(10);
-    assert!(!drain_deadline_expired(t0, t1));
-    assert!(drain_deadline_expired(t1, t1));
-    assert!(drain_deadline_expired(t1, t0));
+    let ms = Duration::from_millis;
+    let mut closing = ClosingDeadline::new(t0, ms(10));
+    assert!(!closing.expired(t0 + ms(9)));
+    assert!(closing.expired(t0 + ms(10)));
+    closing.progressed(t0 + ms(9));
+    assert!(!closing.expired(t0 + ms(18)));
+    assert!(closing.expired(t0 + ms(19)));
+    closing.progressed(t0 + MAX_CLOSING_TIME - ms(4));
+    assert!(!closing.expired(t0 + MAX_CLOSING_TIME - ms(1)));
+    assert!(closing.expired(t0 + MAX_CLOSING_TIME));
+    assert_eq!(ClosingDeadline::new(t0, MAX_CLOSING_TIME * 2).at, t0 + MAX_CLOSING_TIME);
     #[cfg(unix)]
     {
         // Exhaustive truth table for `unix_pty_write_broken_after_poll` + `unix_pty_interest`:
@@ -252,7 +256,7 @@ fn review_regressions_env_grace_pipelined_fin_teardown_spawn_and_seek_cell_px() 
     }
 
     // 6. Unix non-blocking draining_unix (has_draining_conns keeps broker alive, poll_draining_unix
-    //    delivers all replies, reap_draining_conns forcibly hangs up stalled peer after 500ms)
+    //    delivers all replies, reap_draining_conns forcibly hangs up a peer that has read nothing for the timeout)
     //    AND close_conn_transport on server shutdown unblocks an open idle peer before session exit!
     #[cfg(unix)]
     {
@@ -350,6 +354,37 @@ fn review_regressions_env_grace_pipelined_fin_teardown_spawn_and_seek_cell_px() 
         stalled.read_to_end(&mut discard).unwrap();
         assert!(discard.len() < all_replies.len());
         srv_reap.shutdown().unwrap();
+
+        // 6b-2. A peer that keeps reading gets all of it, although that takes several times the timeout.
+        let dir_slow = tempdir().unwrap();
+        let ep_slow = unique_endpoint(dir_slow.path(), "unix-drain-slow");
+        let mut cfg_slow = BrokerConfig::for_socket(&ep_slow);
+        cfg_slow.shard_count = 1;
+        cfg_slow.graceful_drain_timeout = Duration::from_millis(250);
+        let mut srv_slow = BrokerServer::bind(cfg_slow).unwrap().spawn().unwrap();
+        let mut slow = apack_os::transport::connect_local_stream(srv_slow.socket_path()).unwrap();
+        do_hello(&mut slow);
+        slow.write_all(&batch).unwrap();
+        slow.flush().unwrap();
+        let (mut got, t_slow) = (0usize, std::time::Instant::now());
+        let mut piece = vec![0u8; all_replies.len() / 20];
+        loop {
+            let mut filled = 0;
+            while filled < piece.len() {
+                match slow.read(&mut piece[filled..]).unwrap() {
+                    0 => break,
+                    n => filled += n,
+                }
+            }
+            got += filled;
+            if filled < piece.len() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(got, all_replies.len(), "cut off after {:?}", t_slow.elapsed());
+        assert!(t_slow.elapsed() > Duration::from_millis(750), "slower than the timeout: {:?}", t_slow.elapsed());
+        srv_slow.shutdown().unwrap();
 
         // 6c. Spawn a HUP-ignoring session so `srv.shutdown()` takes ~600ms to escalate SIGKILL,
         //     and verify an open idle peer receives immediate EOF (< 400ms) from `close_conn_transport`!

@@ -57,8 +57,14 @@ apack-terminal version
 
 With no `--socket` named, the broker binds the user's private runtime path (`$XDG_RUNTIME_DIR/apack-terminal/broker.sock`
 or `~/.apack-terminal/broker.sock` on Unix; `\\.\pipe\apack-terminal-<SID>` on Windows). Shared directories
-writable by other users (such as `/tmp`) are refused. Running `apack-terminal` with no arguments exits with
-code `2` and prints usage to stderr.
+writable by other users (such as `/tmp`) are refused.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Done. `proxy`: its client ended the connection, or no longer reads |
+| `1` | Failed, with the reason on stderr. `serve`: also a recording that was still being written out 2 s after the rest had stopped; `proxy`: the broker could not be reached, or closed the connection first; `inspect`: also a broker that has not answered for 10 s |
+| `2` | The arguments or the environment are wrong; with no arguments, the usage is printed to stderr |
+| `3` | `serve`: another broker already holds the socket |
 
 ## Status & Building
 

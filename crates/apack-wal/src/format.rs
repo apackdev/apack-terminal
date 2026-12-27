@@ -4,7 +4,7 @@
 //! All framing is little-endian, bounds-checked, and protected by trailing Castagnoli CRC32C
 //! checksums, with sealed segment footers committing the SHA-256 digest of all preceding records.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 
 use apack_proto::codec::{Reader, WireError, Writer};
 use apack_proto::types::{
@@ -47,6 +47,11 @@ pub const SEGMENT_FOOTER_LEN: usize = 72;
 /// Maximum on-disk payload bytes of a single WAL record (`16 MiB`).
 pub const MAX_RECORD_PAYLOAD: usize = 16 << 20;
 
+/// Most records of a segment, the keyframe included (`262_144`): the bytes of a segment file bound
+/// what they hold, not how many there are, and each takes a [`TimedRecord`] once read. Twice as
+/// many as a segment ever gets before a new one is asked for.
+pub const MAX_SEGMENT_RECORDS: u32 = 1 << 18;
+
 /// Maximum uncompressed bytes allowed when inflating a zlib-compressed `KeyframeV2` (`32 MiB`).
 pub const MAX_KEYFRAME_UNCOMPRESSED: usize = 32 << 20;
 
@@ -64,6 +69,14 @@ pub const MAX_VISUAL_IMAGES: usize = 4_096;
 
 /// Maximum size of an optional `libghostty-vt` binary checkpoint (`8 MiB`).
 pub const MAX_ENGINE_SNAPSHOT_BYTES: usize = 8 << 20;
+
+/// Most images an [`EngineCheckpoint`] may name the blobs of.
+pub const MAX_CHECKPOINT_BLOBS: usize = 16_384;
+
+/// Layout of a keyframe's payload, its first two bytes. Raised by every change to what
+/// [`KeyframeV2`] encodes, the wire types in it included: a keyframe of another layout is refused
+/// with [`WalError::UnsupportedLayout`] instead of being misread or taken for a torn one.
+pub const KEYFRAME_LAYOUT: u16 = 1;
 
 /// Record flag bit indicating payload is zlib-compressed.
 pub const RECORD_FLAG_ZLIB: u8 = 0x01;
@@ -222,12 +235,17 @@ pub struct VisualKeyframe {
     pub modes: ViewModes,
     /// Dynamic OSC 4/10/11/12 palette overrides.
     pub palette: PaletteOverrides,
-    /// Primary screen rows (up to [`MAX_KEYFRAME_HISTORY_ROWS`] history + active viewport).
+    /// Primary screen rows (up to [`MAX_KEYFRAME_HISTORY_ROWS`] history + active viewport), whether
+    /// or not it is the screen in use.
     pub primary_rows: Vec<PackedRow>,
     /// Alternate screen rows (empty when alternate screen is unused).
     pub alt_rows: Vec<PackedRow>,
     /// Active anchored image placements referencing content-addressed `blobs/`.
     pub images: Vec<ImagePlacement>,
+    /// While the alternate screen is in use, the cursor of the primary one behind it.
+    pub primary_cursor: Option<CursorState>,
+    /// While the alternate screen is in use, the image placements of the primary one behind it.
+    pub primary_images: Vec<ImagePlacement>,
     /// Active shell-integration vouching key, if any.
     pub marks_key: Option<MarksKey>,
     /// Last accepted monotonic vouched mark sequence number.
@@ -262,6 +280,8 @@ impl VisualKeyframe {
             primary_rows,
             alt_rows,
             images,
+            primary_cursor: _,
+            primary_images,
             marks_key: _,
             marks_last_seq: _,
             marks_active_vouched_seq: _,
@@ -279,6 +299,7 @@ impl VisualKeyframe {
             check_payload_limit(total_links, apack_proto::MAX_TOTAL_PACKED_LINKS, "total packed links")?;
         }
         check_payload_limit(images.len(), MAX_VISUAL_IMAGES, "visual images")?;
+        check_payload_limit(primary_images.len(), MAX_VISUAL_IMAGES, "visual primary_images")?;
         if let Some(cwd) = last_cwd {
             check_payload_limit(cwd.len(), apack_proto::MAX_STRING_BYTES, "visual last_cwd")?;
         }
@@ -307,6 +328,8 @@ impl VisualKeyframe {
             primary_rows,
             alt_rows,
             images,
+            primary_cursor: _,
+            primary_images,
             marks_key: _,
             marks_last_seq: _,
             marks_active_vouched_seq: _,
@@ -337,6 +360,7 @@ impl VisualKeyframe {
             }
         }
         degraded |= clamp_front(images, MAX_VISUAL_IMAGES);
+        degraded |= clamp_front(primary_images, MAX_VISUAL_IMAGES);
         if let Some(cwd) = last_cwd {
             degraded |= truncate_utf8_to_max(cwd, apack_proto::MAX_STRING_BYTES);
         }
@@ -363,6 +387,8 @@ impl VisualKeyframe {
             primary_rows,
             alt_rows,
             images,
+            primary_cursor: _,
+            primary_images,
             marks_key: _,
             marks_last_seq: _,
             marks_active_vouched_seq: _,
@@ -380,7 +406,7 @@ impl VisualKeyframe {
                 .saturating_add(row.pieces.len().saturating_mul(48))
                 .saturating_add(32);
         }
-        total = total.saturating_add(images.len().saturating_mul(64));
+        total = total.saturating_add(images.len().saturating_add(primary_images.len()).saturating_mul(64));
         if let Some(cwd) = last_cwd {
             total = total.saturating_add(cwd.len());
         }
@@ -403,6 +429,8 @@ impl VisualKeyframe {
         w.slice(&self.primary_rows, |w, row| row.encode(w));
         w.slice(&self.alt_rows, |w, row| row.encode(w));
         w.slice(&self.images, |w, img| img.encode(w));
+        w.opt(self.primary_cursor.as_ref(), |w, cursor| cursor.encode(w));
+        w.slice(&self.primary_images, |w, img| img.encode(w));
         w.opt(self.marks_key.as_ref(), |w, key| key.encode(w));
         w.var_u64(self.marks_last_seq);
         w.opt(self.marks_active_vouched_seq.as_ref(), |w, seq| w.var_u64(*seq));
@@ -423,6 +451,8 @@ impl VisualKeyframe {
             PackedRow::decode_vec_bounded(r, MAX_VISUAL_PRIMARY_ROWS, "visual primary_rows", &mut remaining_links)?;
         let alt_rows = PackedRow::decode_vec_bounded(r, MAX_VISUAL_ALT_ROWS, "visual alt_rows", &mut remaining_links)?;
         let images = r.vec_bounded(MAX_VISUAL_IMAGES, "visual images", ImagePlacement::decode)?;
+        let primary_cursor = r.opt(CursorState::decode)?;
+        let primary_images = r.vec_bounded(MAX_VISUAL_IMAGES, "visual primary_images", ImagePlacement::decode)?;
         let marks_key = r.opt(MarksKey::decode)?;
         let marks_last_seq = r.var_u64()?;
         let marks_active_vouched_seq = r.opt(Reader::var_u64)?;
@@ -439,6 +469,8 @@ impl VisualKeyframe {
             primary_rows,
             alt_rows,
             images,
+            primary_cursor,
+            primary_images,
             marks_key,
             marks_last_seq,
             marks_active_vouched_seq,
@@ -454,20 +486,25 @@ impl VisualKeyframe {
 pub struct EngineCheckpoint {
     /// 32-byte ABI identifier for the `libghostty-vt` build that produced `snapshot_bytes`.
     pub engine_abi_hash: [u8; 32],
-    /// Raw bounded binary snapshot produced by `GhosttyEngine::export_snapshot`.
+    /// Raw bounded binary snapshot produced by `GhosttyEngine::export_keyframe`.
     pub snapshot_bytes: Vec<u8>,
+    /// Images whose pixels `snapshot_bytes` leaves out, by the blob in `blobs/` that has them, those
+    /// of the screen in use first.
+    pub blobs: Vec<BlobHash>,
 }
 
 impl EngineCheckpoint {
     fn encode(&self, w: &mut Writer) {
         w.raw(&self.engine_abi_hash);
         w.bytes(&self.snapshot_bytes);
+        w.slice(&self.blobs, |w, blob| blob.encode(w));
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
         let engine_abi_hash = r.fixed::<32>()?;
         let snapshot_bytes = r.bytes_bounded(MAX_ENGINE_SNAPSHOT_BYTES, "engine checkpoint")?.to_vec();
-        Ok(Self { engine_abi_hash, snapshot_bytes })
+        let blobs = r.vec_bounded(MAX_CHECKPOINT_BLOBS, "engine checkpoint blobs", BlobHash::decode)?;
+        Ok(Self { engine_abi_hash, snapshot_bytes, blobs })
     }
 }
 
@@ -509,19 +546,23 @@ impl KeyframeV2 {
         self.engine.as_ref().filter(|e| e.engine_abi_hash == *expected_abi).map(|e| e.snapshot_bytes.as_slice())
     }
 
-    /// Collects the deduplicated set of all [`BlobHash`]es referenced by this keyframe's image
-    /// placements and Unicode placeholder row pieces.
-    pub fn referenced_blobs(&self) -> BTreeSet<BlobHash> {
-        let mut blobs = BTreeSet::new();
-        for img in &self.visual.images {
-            blobs.insert(img.blob);
-        }
-        for row in self.visual.primary_rows.iter().chain(self.visual.alt_rows.iter()) {
-            for piece in &row.pieces {
-                blobs.insert(piece.blob);
-            }
-        }
-        blobs
+    /// Every image blob this keyframe references, each once, the ones a restore needs most first:
+    /// those the engine checkpoint has no pixels of, then those only a restore from [`Self::visual`]
+    /// needs, the screen in use before the primary one behind it.
+    pub fn referenced_blobs(&self) -> Vec<BlobHash> {
+        let visual = &self.visual;
+        let pieces = |rows: &[PackedRow]| -> Vec<BlobHash> {
+            rows.iter().flat_map(|row| row.pieces.iter().map(|piece| piece.blob)).collect()
+        };
+        let checkpoint = self.engine.iter().flat_map(|engine| engine.blobs.iter().copied());
+        let mut seen = HashSet::new();
+        checkpoint
+            .chain(visual.images.iter().map(|image| image.blob))
+            .chain(pieces(&visual.alt_rows))
+            .chain(pieces(&visual.primary_rows))
+            .chain(visual.primary_images.iter().map(|image| image.blob))
+            .filter(|&blob| seen.insert(blob))
+            .collect()
     }
 
     /// Validates all decode-side count and size bounds before serialization.
@@ -529,12 +570,14 @@ impl KeyframeV2 {
         self.visual.validate_bounds()?;
         if let Some(engine) = &self.engine {
             check_payload_limit(engine.snapshot_bytes.len(), MAX_ENGINE_SNAPSHOT_BYTES, "engine checkpoint")?;
+            check_payload_limit(engine.blobs.len(), MAX_CHECKPOINT_BLOBS, "engine checkpoint blobs")?;
         }
         Ok(())
     }
 
     pub(crate) fn encode_uncompressed(&self) -> Vec<u8> {
         let mut w = Writer::new();
+        w.u16(KEYFRAME_LAYOUT);
         self.visual.encode(&mut w);
         w.opt(self.engine.as_ref(), |w, eng| eng.encode(w));
         w.into_bytes()
@@ -544,7 +587,8 @@ impl KeyframeV2 {
     pub fn estimated_memory_bytes(&self) -> usize {
         let mut total = self.visual.estimated_memory_bytes();
         if let Some(engine) = &self.engine {
-            total = total.saturating_add(engine.snapshot_bytes.len().saturating_add(32));
+            let blobs = engine.blobs.len().saturating_mul(BlobHash::LEN);
+            total = total.saturating_add(engine.snapshot_bytes.len()).saturating_add(blobs).saturating_add(32);
         }
         total
     }
@@ -572,7 +616,7 @@ impl KeyframeV2 {
     /// 2. Trim oldest primary scrollback rows above the active viewport.
     /// 3. Drop optional `libghostty-vt` binary checkpoint (`engine = None`, preserving visual fallback).
     /// 4. Trim oldest viewport rows (`primary_rows` / `alt_rows`).
-    /// 5. Trim oldest `images` / `commands`.
+    /// 5. Trim oldest `primary_images` / `images` / `commands`.
     ///
     /// Returns `true` if any fields were degraded.
     pub fn degrade_to_limits(&mut self, max_uncompressed: usize, max_compressed: usize) -> bool {
@@ -581,6 +625,9 @@ impl KeyframeV2 {
         if self.engine.as_ref().is_some_and(|e| is_oversized_engine_snapshot(e.snapshot_bytes.len())) {
             self.engine = None;
             degraded = true;
+        }
+        if let Some(engine) = &mut self.engine {
+            degraded |= clamp_front(&mut engine.blobs, MAX_CHECKPOINT_BLOBS);
         }
 
         let mut fits = self.fits_limits(max_uncompressed, max_compressed);
@@ -620,10 +667,16 @@ impl KeyframeV2 {
         trim_rows(!active_alt);
         trim_rows(active_alt);
         // 5. Trim oldest image placements / commands / `last_cwd` as a last resort.
-        while !fits && !self.visual.images.is_empty() {
-            let drop_n = self.visual.images.len().div_ceil(2);
-            self.visual.images.drain(..drop_n);
-            fits = self.fits_limits(max_uncompressed, max_compressed);
+        for behind in [true, false] {
+            while !fits {
+                let images = if behind { &mut self.visual.primary_images } else { &mut self.visual.images };
+                if images.is_empty() {
+                    break;
+                }
+                let drop_n = images.len().div_ceil(2);
+                images.drain(..drop_n);
+                fits = self.fits_limits(max_uncompressed, max_compressed);
+            }
         }
         while !fits && !self.visual.commands.is_empty() {
             let drop_n = self.visual.commands.len().div_ceil(2);
@@ -638,6 +691,9 @@ impl KeyframeV2 {
 
     fn decode_uncompressed(bytes: &[u8]) -> Result<Self, WalError> {
         let mut r = Reader::new(bytes);
+        if r.u16()? != KEYFRAME_LAYOUT {
+            return Err(WalError::UnsupportedLayout);
+        }
         let visual = VisualKeyframe::decode(&mut r)?;
         let engine = r.opt(EngineCheckpoint::decode)?;
         r.finish()?;
@@ -783,19 +839,24 @@ pub struct SegmentScan {
     pub footer: Option<SegmentFooter>,
     /// `true` iff trailing bytes after `valid_records_end` were truncated, corrupt, or invalid.
     pub had_torn_tail: bool,
+    /// `true` iff what follows `valid_records_end` is a whole record (its CRC32C holds) that this
+    /// build cannot read: written by a build with another layout, not torn by a crash.
+    pub unsupported: bool,
 }
 
 /// Scans a raw segment byte buffer sequentially, validating every record's CRC32C, payload,
 /// monotonic timestamps, single-keyframe-at-index-0 invariant, and optional trailing footer.
 ///
 /// Rejects any second `KeyframeV2` after record 0 (neutralizing multi-keyframe zlib amplification
-/// bombs) and stops cleanly at `valid_records_end` if a torn tail or corruption is encountered.
+/// bombs) and stops cleanly at `valid_records_end` if a torn tail or corruption is encountered, or
+/// more than [`MAX_SEGMENT_RECORDS`] records.
 pub fn scan_segment(bytes: &[u8]) -> SegmentScan {
     let mut records: Vec<TimedRecord> = Vec::new();
     let mut rest = bytes;
     let mut keyframe_end = 0;
     let mut footer = None;
     let mut had_torn_tail = false;
+    let mut unsupported = false;
 
     while !rest.is_empty() {
         let valid_so_far = bytes.len() - rest.len();
@@ -814,12 +875,17 @@ pub fn scan_segment(bytes: &[u8]) -> SegmentScan {
             }
             break;
         }
+        if records.len() == MAX_SEGMENT_RECORDS as usize {
+            had_torn_tail = true;
+            break;
+        }
         // Only record 0 may be a KeyframeV2 (rejects multi-keyframe zlib amplification bombs BEFORE inflating!).
         let allow_keyframe = records.is_empty();
         match decode_one_record_checked(rest, allow_keyframe) {
             Ok((timed, consumed)) => {
                 if records.is_empty() && !matches!(timed.record, WalRecord::Keyframe(_)) {
                     had_torn_tail = true;
+                    unsupported = true;
                     break;
                 }
                 if records.last().is_some_and(|prev| timed.at_ms < prev.at_ms) {
@@ -832,20 +898,42 @@ pub fn scan_segment(bytes: &[u8]) -> SegmentScan {
                 records.push(timed);
                 rest = &rest[consumed..];
             }
-            Err(_) => {
+            Err(err) => {
                 had_torn_tail = true;
+                // A second keyframe is one this build reads, and refuses where it is.
+                unsupported = !matches!(err, WalError::CorruptSegment(_)) && whole_record_len(rest).is_ok();
                 break;
             }
         }
     }
 
     let valid_records_end = bytes.len() - rest.len();
-    SegmentScan { records, keyframe_end, valid_records_end, footer, had_torn_tail }
+    SegmentScan { records, keyframe_end, valid_records_end, footer, had_torn_tail, unsupported }
 }
 
 /// Decodes one framed record from the beginning of `bytes`, returning `(record, bytes_consumed)`.
 pub fn decode_one_record(bytes: &[u8]) -> Result<(TimedRecord, usize), WalError> {
     decode_one_record_checked(bytes, true)
+}
+
+/// The framed length of the record at the beginning of `bytes`, once all of it is there and its
+/// CRC32C holds.
+fn whole_record_len(bytes: &[u8]) -> Result<usize, WalError> {
+    if bytes.len() < MIN_RECORD_LEN {
+        return Err(WalError::InvalidFormat("truncated record header"));
+    }
+    let payload_len = u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes")) as usize;
+    check_payload_limit(payload_len, MAX_RECORD_PAYLOAD, "WAL record payload")?;
+    let body_end = RECORD_HEADER_LEN + payload_len;
+    let total = body_end + RECORD_TRAILER_LEN;
+    if bytes.len() < total {
+        return Err(WalError::InvalidFormat("truncated record payload"));
+    }
+    let expected_crc = u32::from_le_bytes(bytes[body_end..total].try_into().expect("4 bytes"));
+    if crc32c(&bytes[0..body_end]) != expected_crc {
+        return Err(WalError::ChecksumMismatch("WAL record"));
+    }
+    Ok(total)
 }
 
 fn decode_one_record_checked(bytes: &[u8], allow_keyframe: bool) -> Result<(TimedRecord, usize), WalError> {
@@ -868,21 +956,8 @@ fn decode_one_record_checked(bytes: &[u8], allow_keyframe: bool) -> Result<(Time
     if at_ms > MAX_WAL_TIMESTAMP_MS {
         return Err(WalError::InvalidFormat("record timestamp past MAX_WAL_TIMESTAMP_MS"));
     }
-    let payload_len = u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes")) as usize;
-    check_payload_limit(payload_len, MAX_RECORD_PAYLOAD, "WAL record payload")?;
-    let total = RECORD_HEADER_LEN
-        .checked_add(payload_len)
-        .and_then(|n| n.checked_add(RECORD_TRAILER_LEN))
-        .ok_or(WalError::LimitExceeded("WAL record frame"))?;
-    if bytes.len() < total {
-        return Err(WalError::InvalidFormat("truncated record payload"));
-    }
-    let body_end = RECORD_HEADER_LEN + payload_len;
-    let expected_crc = u32::from_le_bytes(bytes[body_end..total].try_into().expect("4 bytes"));
-    if crc32c(&bytes[0..body_end]) != expected_crc {
-        return Err(WalError::ChecksumMismatch("WAL record"));
-    }
-    let payload = &bytes[RECORD_HEADER_LEN..body_end];
+    let total = whole_record_len(bytes)?;
+    let payload = &bytes[RECORD_HEADER_LEN..total - RECORD_TRAILER_LEN];
     let record = decode_record_payload(kind, flags, payload)?;
     Ok((TimedRecord { at_ms, record }, total))
 }

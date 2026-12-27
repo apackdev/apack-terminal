@@ -62,7 +62,10 @@ fn parse_args() -> BenchArgs {
             other if !other.starts_with('-') && filter.is_none() => {
                 filter = Some(other.to_owned());
             }
-            _ => {}
+            other => {
+                eprintln!("v2_bench: unknown argument `{other}` (--filter <substr>, --quick, --json)");
+                std::process::exit(2);
+            }
         }
     }
     BenchArgs { filter, quick, json }
@@ -774,6 +777,8 @@ fn capture_keyframe(engine: &GhosttyEngine, size: GridSize, cell_px: CellPx) -> 
         primary_rows,
         alt_rows: vec![],
         images: engine.images(),
+        primary_cursor: None,
+        primary_images: vec![],
         marks_key: None,
         marks_last_seq: 0,
         marks_active_vouched_seq: None,
@@ -781,10 +786,13 @@ fn capture_keyframe(engine: &GhosttyEngine, size: GridSize, cell_px: CellPx) -> 
         last_cwd: None,
         commands: vec![],
     };
-    let snapshot_bytes =
-        engine.export_snapshot(apack_wal::MAX_ENGINE_SNAPSHOT_BYTES).expect("GhosttyEngine::export_snapshot");
-    let engine_checkpoint = Some(EngineCheckpoint { engine_abi_hash: apack_broker::engine_abi_hash(), snapshot_bytes });
-    KeyframeV2 { visual, engine: engine_checkpoint }
+    let export = engine.export_keyframe(apack_wal::MAX_ENGINE_SNAPSHOT_BYTES);
+    let engine = Some(EngineCheckpoint {
+        engine_abi_hash: apack_broker::engine_abi_hash(),
+        snapshot_bytes: export.snapshot.expect("GhosttyEngine::export_keyframe"),
+        blobs: export.blobs,
+    });
+    KeyframeV2 { visual, engine }
 }
 
 fn bench_wal_stream_rollover_seek(quick: bool) -> WalBenchResult {
@@ -822,18 +830,16 @@ fn bench_wal_stream_rollover_seek(quick: bool) -> WalBenchResult {
     let mut rollover_us = Vec::new();
     let mut pure_write_dur = Duration::ZERO;
 
-    for i in 0..records {
+    for _ in 0..records {
         at_ms += 10;
         let tw0 = Instant::now();
         let hint = writer.record_output(at_ms, &chunk, true).expect("record_output");
         pure_write_dur += tw0.elapsed();
 
+        // What is recorded is what the terminal holds, as in a session, so each keyframe carries the history so far.
+        engine.feed(&chunk, &mut events);
+        events.clear();
         if hint == RolloverHint::NeedKeyframe {
-            // Feed realistic screen content into the VT engine before capturing the dual-layer keyframe.
-            engine.feed(&chunk, &mut events);
-            let line = format!("segment boundary tick={i}\r\n");
-            engine.feed(line.as_bytes(), &mut events);
-            events.clear();
             let tr0 = Instant::now();
             let kf = capture_keyframe(&engine, size, cell_px);
             assert!(kf.engine.is_some(), "expected dual-layer EngineCheckpoint");
@@ -1265,6 +1271,10 @@ fn main() {
         json_entries.push(format!("\"proxy_rtt_overhead\":[{}]", arr.join(",")));
     }
 
+    if json_entries.is_empty() {
+        eprintln!("v2_bench: --filter {:?} names no benchmark", args.filter.as_deref().unwrap_or(""));
+        std::process::exit(2);
+    }
     if args.json {
         println!("JSON={{{}}}", json_entries.join(","));
     }

@@ -3,7 +3,8 @@
 //! A `uses:` naming a tag or a branch runs whatever that ref points at when the job starts, which its
 //! owner (or whoever takes over the repository) can move. So every action is named by a full commit SHA,
 //! with the tag it was resolved from in a trailing comment for whoever updates it, and every container
-//! image by its digest. A local action (`./...`) is this repository's own code and needs neither.
+//! image by its digest. A local action (`./.github/...`) is this repository's own code and needs neither, being
+//! checked itself; one elsewhere in the repository would not be, so it is refused.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
@@ -380,7 +381,14 @@ fn directive_kind_for_key(key: &str) -> DirectiveKind {
 fn check_uses_parts(at: &str, raw_value: &str, comment: &str, found: &mut Vec<String>) {
     let value_owned = unquote_yaml_scalar(raw_value);
     let value = value_owned.trim();
-    if value.is_empty() || value.starts_with("./") {
+    if value.is_empty() {
+        return;
+    }
+    if let Some(local) = value.strip_prefix("./") {
+        let checked = DIRS.iter().any(|dir| local.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/')));
+        if !checked || local.split('/').any(|part| part == "..") {
+            found.push(format!("{at}: `{value}` is outside {}, the only directories checked", DIRS.join(" and ")));
+        }
         return;
     }
     if let Some(image) = value.strip_prefix("docker://") {
@@ -404,10 +412,12 @@ fn check_image_ref(at: &str, raw_value: &str, found: &mut Vec<String>) {
     let trimmed = code.trim().trim_matches(|c| c == ',' || c == '}' || c == ']');
     let unquoted = unquote_yaml_scalar(trimmed);
     let value = unquoted.trim();
-    if value.is_empty() || value.starts_with("${{") || value.starts_with('$') {
+    if value.is_empty() {
         return;
     }
-    if !pinned_image(value) {
+    if value.starts_with('$') {
+        found.push(format!("{at}: image `{value}` is known only when the job runs; name it here by its digest"));
+    } else if !pinned_image(value) {
         found.push(format!("{at}: image `{value}` names no digest"));
     }
 }
@@ -2435,6 +2445,18 @@ mod tests {
     }
 
     #[test]
+    fn a_local_action_is_one_that_is_checked_itself() {
+        for checked in ["./.github/actions/x", "./.github/workflows/reused.yml"] {
+            assert_eq!(violations("w.yml", &format!("- uses: {checked}\n")), Vec::<String>::new());
+        }
+        for elsewhere in ["./tools/x", "./.github/actionsx/y", "./.github/actions/../../tools/x", "./"] {
+            let v = violations("w.yml", &format!("- uses: {elsewhere}\n"));
+            assert_eq!(v.len(), 1, "{elsewhere}: {v:#?}");
+            assert!(v[0].contains("outside .github/workflows and .github/actions"), "{v:#?}");
+        }
+    }
+
+    #[test]
     fn images_need_a_digest() {
         let digest = "a".repeat(64);
         let good =
@@ -2456,6 +2478,19 @@ container: ubuntu:22.04
 ";
         let v = violations("w.yml", tricky);
         assert_eq!(v.len(), 7, "all 7 unpinned forms must be caught: {v:#?}");
+
+        // An image named elsewhere, in a matrix or a variable, has no digest to check here.
+        let named_elsewhere = "\
+strategy:
+  matrix:
+    image: [ubuntu:24.04, debian:12]
+container: ${{ matrix.image }}
+container:
+  image: ${{ matrix.image }}
+  run: docker run --rm \"$IMAGE\" sh
+";
+        let v = violations("w.yml", named_elsewhere);
+        assert_eq!(v.iter().filter(|line| line.contains("known only when the job runs")).count(), 3, "{v:#?}");
 
         // Backslash-newline shell continuation for `docker run`.
         let cont_good = format!("  run: |\n    docker run --rm -e FOO \\\n      ubuntu@sha256:{digest} sh\n");
@@ -2514,9 +2549,10 @@ container: ubuntu:22.04
             "flow-mode `run:` line must not bypass `check_flow_entries`"
         );
         assert_eq!(
-            violations("w.yml", "steps: [\n  {\n    uses: ./local }, { uses: actions/checkout@v4 }\n]\n").len(),
+            violations("w.yml", "steps: [\n  {\n    uses: ./.github/actions/x }, { uses: actions/checkout@v4 }\n]\n")
+                .len(),
             1,
-            "flow-mode `uses: ./local` must not bypass sibling flow entries on the same line"
+            "flow-mode local `uses:` must not bypass sibling flow entries on the same line"
         );
         assert_eq!(
             violations(

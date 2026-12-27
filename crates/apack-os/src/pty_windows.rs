@@ -20,6 +20,11 @@ use crate::OsError;
 pub use crate::conpty_windows::prepare_conpty_host;
 use crate::pty::{PtyMaster, to_pty_size};
 
+/// Returns this machine's name as its shells report it, or an empty string if the system gives none.
+pub fn host_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
 /// Read chunk size for the ConPTY reader thread (64 KiB, matching Unix shard reads).
 pub const READ_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -175,7 +180,8 @@ pub struct ConPtyBridge {
 
 impl ConPtyBridge {
     /// Wraps a spawned [`PtyMaster`] in bounded reader/writer threads, invoking `on_ready`
-    /// whenever a new [`ConPtyOutput`] item is pushed or input queue space frees up.
+    /// whenever a new [`ConPtyOutput`] item is pushed, input queue space frees up, or input can no
+    /// longer be written: whatever a [`Self::write`] that was refused waits for.
     pub fn start(master: PtyMaster, on_ready: impl Fn() + Send + Sync + 'static) -> Result<Self, OsError> {
         Self::start_returning_master(master, on_ready).map_err(|(_, err)| err)
     }
@@ -253,6 +259,7 @@ impl ConPtyBridge {
                 writer_wake();
                 if writer.write_all(&chunk).is_err() {
                     writer_input.mark_broken();
+                    writer_wake();
                     break;
                 }
             }
@@ -516,6 +523,47 @@ mod tests {
             let _ = ptx.send(q_bg.pop());
         });
         assert_eq!(prx.recv_timeout(Duration::from_millis(500)).expect("closed pop must not block"), None);
+    }
+
+    /// A shard whose input was refused for want of space sleeps until it is woken, so it is woken for space
+    /// and for a pipe that broke.
+    #[test]
+    fn the_shard_is_woken_when_input_was_taken_and_when_it_could_not_be_written() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        struct BrokenMaster;
+        impl MasterPty for BrokenMaster {
+            fn resize(&self, _size: portable_pty::PtySize) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn get_size(&self) -> anyhow::Result<portable_pty::PtySize> {
+                Ok(portable_pty::PtySize::default())
+            }
+            fn try_clone_reader(&self) -> anyhow::Result<Box<dyn Read + Send>> {
+                Ok(Box::new(io::empty()))
+            }
+            fn take_writer(&self) -> anyhow::Result<Box<dyn Write + Send>> {
+                Ok(Box::new(Broken))
+            }
+        }
+        let (tx, wakes) = mpsc::channel();
+        let bridge = ConPtyBridge::start(PtyMaster { master: Box::new(BrokenMaster) }, move || {
+            let _ = tx.send(());
+        })
+        .expect("start bridge");
+        wakes.recv_timeout(Duration::from_secs(5)).expect("woken for the end of the output");
+        bridge.write(b"x".to_vec()).expect("queued");
+        wakes.recv_timeout(Duration::from_secs(5)).expect("woken for the space");
+        wakes.recv_timeout(Duration::from_secs(5)).expect("woken for the pipe that broke");
+        let refused = bridge.write(b"y".to_vec()).expect_err("the pipe is broken by then");
+        assert!(matches!(refused, OsError::Io { source, .. } if source.kind() == io::ErrorKind::BrokenPipe));
     }
 
     #[test]

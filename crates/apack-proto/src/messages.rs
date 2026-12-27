@@ -13,9 +13,9 @@ use crate::frame::{DecodedFrame, FrameHeader, encode_frame};
 use crate::types::{
     BlobHash, CellPos, CellPx, CellSpan, CommandRecord, CursorShape, CursorState, ErrorCode, ForegroundProcess,
     FrameCredit, GridSize, ImageEncoding, ImagePlacement, KeyInput, LeaseKind, MarksKey, MetricsSnapshot,
-    NonZeroStreamId, PackedRow, PaletteOverrides, PasteOutcome, PointerInput, ProgressState, RequestId, ResizePolicy,
-    SessionId, SignalKind, SignalScope, SignalTarget, StatusRecord, StreamId, SubFlags, ViewModes, ViewportHint,
-    WaitCondition, WaitOutcome,
+    NonZeroStreamId, PackedRow, PaletteOverrides, PasteOutcome, PointerInput, ProgressState, RecordingState, RequestId,
+    ResizePolicy, SessionId, SignalKind, SignalScope, SignalTarget, StatusRecord, StreamId, SubFlags, TextCursor,
+    ViewModes, ViewportHint, WaitCondition, WaitOutcome,
 };
 use crate::{
     BULK_CHUNK_BYTES, MAX_CLIENT_NAME_BYTES, MAX_COMMANDS, MAX_ROWS_PER_FETCH, MAX_SEARCH_MATCHES, MAX_STATUSES,
@@ -109,6 +109,7 @@ pub mod msg_type {
     pub const THROTTLED: u16 = 0x0321;
     pub const OUTPUT_DROPPED: u16 = 0x0322;
     pub const STREAM_CLOSED: u16 = 0x0323;
+    pub const RECORDING: u16 = 0x0324;
 }
 
 /// Specification for spawning a new live terminal session.
@@ -116,7 +117,8 @@ pub mod msg_type {
 pub struct SpawnSpec {
     /// Program and arguments (empty = default login shell).
     pub argv: Vec<String>,
-    /// Optional working directory.
+    /// Where the program starts, the home directory by default. If it is not there, an `argv` that names a
+    /// program is refused, and the default login shell starts in the home directory instead.
     pub cwd: Option<String>,
     /// Additional environment variable overrides `(key, value)`.
     pub env: Vec<(String, String)>,
@@ -212,6 +214,8 @@ pub struct SessionSummary {
     /// Bursty push events (`Bell`, `Notification`, `Clipboard`) the session dropped for exceeding
     /// its per-window rate limit.
     pub dropped_events: u64,
+    /// Whether the session's output is reaching its recording.
+    pub recording: RecordingState,
 }
 
 impl SessionSummary {
@@ -227,6 +231,7 @@ impl SessionSummary {
         w.opt(self.foreground.as_ref(), |w, f| f.encode(w));
         w.var_u64(self.created_ms);
         w.var_u64(self.dropped_events);
+        self.recording.encode(w);
     }
 
     fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
@@ -242,6 +247,7 @@ impl SessionSummary {
             foreground: r.opt(ForegroundProcess::decode)?,
             created_ms: r.var_u64()?,
             dropped_events: r.var_u64()?,
+            recording: RecordingState::decode(r)?,
         })
     }
 }
@@ -338,7 +344,8 @@ pub enum ClientMsg {
         /// Short client identification string for diagnostics.
         client_name: String,
     },
-    /// Client's HMAC-SHA256 authentication proof computed over `client_nonce || server_nonce`.
+    /// Client's HMAC-SHA256 authentication proof computed over
+    /// `"apack-v2-client" || client_nonce || server_nonce`.
     AuthProof {
         /// 32-byte HMAC-SHA256 digest.
         hmac: [u8; 32],
@@ -355,7 +362,8 @@ pub enum ClientMsg {
     },
     /// Spawn a new live session.
     Spawn(Box<SpawnSpec>),
-    /// Terminate a live session immediately.
+    /// End a live session: `SIGHUP` to everything in its process tree, then `SIGKILL` to what is
+    /// left once the grace has run out. On Windows the whole tree is ended at once.
     Kill {
         /// Target session.
         session: SessionId,
@@ -513,14 +521,15 @@ pub enum ClientMsg {
         /// Any line within the wrapped logical line.
         line: u64,
     },
-    /// Extract plain text across an inclusive cell span.
+    /// Extract plain text across an inclusive cell span. A long one is answered in pages
+    /// ([`BrokerMsg::TextReply`]'s `next`).
     TextOf {
         /// Expected epoch.
         epoch: u64,
         /// Inclusive selection span.
         span: CellSpan,
     },
-    /// Extract rectangular block text across an inclusive cell span.
+    /// Extract rectangular block text across an inclusive cell span, in pages like `TextOf`.
     TextOfRect {
         /// Expected epoch.
         epoch: u64,
@@ -536,10 +545,12 @@ pub enum ClientMsg {
     },
     /// Request the session's bounded command ring.
     Commands,
-    /// Fetch recorded text output for a command ID.
+    /// Fetch recorded text output for a command ID, in pages.
     CommandOutput {
         /// Command identifier from `CommandRecord.id`.
         command_id: u64,
+        /// Where to go on from: the last reply's `next`. `None` starts at the output's beginning.
+        from: Option<TextCursor>,
     },
     /// Request active image placements for the session.
     Images,
@@ -700,7 +711,10 @@ impl ClientMsg {
                 w.str(query);
                 w.bool(*case_sensitive);
             }
-            Self::CommandOutput { command_id } => w.var_u64(*command_id),
+            Self::CommandOutput { command_id, from } => {
+                w.var_u64(*command_id);
+                w.opt(from.as_ref(), |w, at| at.encode(w));
+            }
             Self::GetImageBlob { blob, offset, max_bytes } => {
                 blob.encode(w);
                 w.var_u32(*offset);
@@ -783,7 +797,9 @@ impl ClientMsg {
                 case_sensitive: r.bool()?,
             },
             msg_type::COMMANDS => Self::Commands,
-            msg_type::COMMAND_OUTPUT => Self::CommandOutput { command_id: r.var_u64()? },
+            msg_type::COMMAND_OUTPUT => {
+                Self::CommandOutput { command_id: r.var_u64()?, from: r.opt(TextCursor::decode)? }
+            }
             msg_type::IMAGES => Self::Images,
             msg_type::GET_IMAGE_BLOB => {
                 let blob = BlobHash::decode(&mut r)?;
@@ -824,7 +840,8 @@ pub enum BrokerMsg {
         /// Capability bitmask advertised by the broker.
         capabilities: u32,
     },
-    /// Mutual-auth confirmation carrying the server's HMAC proof over `server_nonce || client_nonce`.
+    /// Mutual-auth confirmation carrying the server's HMAC proof over
+    /// `"apack-v2-server" || server_nonce || client_nonce`.
     AuthOk {
         /// 32-byte server HMAC-SHA256 digest.
         server_hmac: [u8; 32],
@@ -929,8 +946,12 @@ pub enum BrokerMsg {
     },
     /// Reply to `TextOf` or `TextOfRect`.
     TextReply {
-        /// Extracted UTF-8 text.
+        /// Extracted UTF-8 text: the whole span's, or its first page.
         text: String,
+        /// The first cell not in `text` when the span's text is more than one reply holds. Asking
+        /// again for the rest of the span (from here for `TextOf`, from this line for `TextOfRect`)
+        /// gives the next page. The pages one after another are the whole text, line breaks included.
+        next: Option<CellPos>,
     },
     /// Full match set sent after `SetSearch` or an epoch reset.
     SearchMatches {
@@ -962,8 +983,10 @@ pub enum BrokerMsg {
     },
     /// Reply to `CommandOutput`.
     CommandOutputReply {
-        /// Command output text, or `None` if evicted or unknown.
+        /// Command output text (the whole output, or its next page), or `None` if evicted or unknown.
         text: Option<String>,
+        /// Where the next page starts, when there is more output than one reply holds.
+        next: Option<TextCursor>,
     },
     /// Reply to `Images`.
     ImagesReply {
@@ -1035,9 +1058,10 @@ pub enum BrokerMsg {
         exit_code: Option<i32>,
         /// Signal name, if terminated by a signal.
         signal: Option<String>,
-        /// Processes of the session still running when a hang-up ended it (`nohup`, `disown`,
-        /// `setsid` jobs and anything else that outlived its terminal), at most
-        /// [`crate::MAX_EXIT_SURVIVORS`]. Empty for a `Kill` and for a shell that exited by itself.
+        /// Processes of the session still running when it was ended: after a hang-up, `nohup` and
+        /// `setsid` jobs and anything else that outlived its terminal by ignoring `SIGHUP`; after a
+        /// `Kill` too, what the broker cannot kill, such as a program running as another user. At most
+        /// [`crate::MAX_EXIT_SURVIVORS`], and empty for a shell that exited by itself.
         survivors: Vec<SignalTarget>,
     },
     /// Coalesced valid UTF-8 raw output chunk (`SUB_RAW_OUTPUT`).
@@ -1054,6 +1078,11 @@ pub enum BrokerMsg {
     OutputDropped {
         /// Number of bytes shed since the previous report.
         bytes: u64,
+    },
+    /// The session's recording stopped being written, or is being written again.
+    Recording {
+        /// The new state.
+        state: RecordingState,
     },
     /// Broker closed an attached stream (session killed/exited or detached).
     StreamClosed {
@@ -1105,6 +1134,7 @@ impl BrokerMsg {
             Self::Throttled { .. } => msg_type::THROTTLED,
             Self::OutputDropped { .. } => msg_type::OUTPUT_DROPPED,
             Self::StreamClosed { .. } => msg_type::STREAM_CLOSED,
+            Self::Recording { .. } => msg_type::RECORDING,
         }
     }
 
@@ -1169,7 +1199,10 @@ impl BrokerMsg {
             }
             Self::Pasted { outcome } => outcome.encode(w),
             Self::SpanReply { span } => w.opt(span.as_ref(), |w, s| s.encode(w)),
-            Self::TextReply { text } => w.str(text),
+            Self::TextReply { text, next } => {
+                w.str(text);
+                w.opt(next.as_ref(), |w, at| at.encode(w));
+            }
             Self::SearchMatches { epoch, matches, truncated } => {
                 w.var_u64(*epoch);
                 w.slice(matches, |w, s| s.encode(w));
@@ -1183,7 +1216,10 @@ impl BrokerMsg {
                 w.bool(*truncated);
             }
             Self::CommandsReply { commands } => w.slice(commands, |w, c| c.encode(w)),
-            Self::CommandOutputReply { text } => w.opt(text.as_ref(), |w, s| w.str(s)),
+            Self::CommandOutputReply { text, next } => {
+                w.opt(text.as_ref(), |w, s| w.str(s));
+                w.opt(next.as_ref(), |w, at| at.encode(w));
+            }
             Self::ImagesReply { images_gen, placements } => {
                 w.var_u64(*images_gen);
                 w.slice(placements, |w, p| p.encode(w));
@@ -1221,6 +1257,7 @@ impl BrokerMsg {
             Self::Throttled { waited_us } => w.var_u64(*waited_us),
             Self::OutputDropped { bytes } => w.var_u64(*bytes),
             Self::StreamClosed { reason } => w.str(reason),
+            Self::Recording { state } => state.encode(w),
         }
     }
 
@@ -1289,7 +1326,7 @@ impl BrokerMsg {
             }
             msg_type::PASTED => Self::Pasted { outcome: PasteOutcome::decode(&mut r)? },
             msg_type::SPAN_REPLY => Self::SpanReply { span: r.opt(CellSpan::decode)? },
-            msg_type::TEXT_REPLY => Self::TextReply { text: r.str()? },
+            msg_type::TEXT_REPLY => Self::TextReply { text: r.str()?, next: r.opt(CellPos::decode)? },
             msg_type::SEARCH_MATCHES => Self::SearchMatches {
                 epoch: r.var_u64()?,
                 matches: r.vec_bounded(MAX_SEARCH_MATCHES, "search matches", CellSpan::decode)?,
@@ -1313,7 +1350,9 @@ impl BrokerMsg {
             msg_type::COMMANDS_REPLY => {
                 Self::CommandsReply { commands: r.vec_bounded(MAX_COMMANDS, "commands", CommandRecord::decode)? }
             }
-            msg_type::COMMAND_OUTPUT_REPLY => Self::CommandOutputReply { text: r.opt(Reader::str)? },
+            msg_type::COMMAND_OUTPUT_REPLY => {
+                Self::CommandOutputReply { text: r.opt(Reader::str)?, next: r.opt(TextCursor::decode)? }
+            }
             msg_type::IMAGES_REPLY => Self::ImagesReply {
                 images_gen: r.var_u64()?,
                 placements: r.vec_bounded(crate::MAX_IMAGES_REPLY, "image placements", ImagePlacement::decode)?,
@@ -1365,6 +1404,7 @@ impl BrokerMsg {
             msg_type::THROTTLED => Self::Throttled { waited_us: r.var_u64()? },
             msg_type::OUTPUT_DROPPED => Self::OutputDropped { bytes: r.var_u64()? },
             msg_type::STREAM_CLOSED => Self::StreamClosed { reason: r.str()? },
+            msg_type::RECORDING => Self::Recording { state: RecordingState::decode(&mut r)? },
             other => return Err(WireError::InvalidTag { kind: "BrokerMsg", tag: other }),
         };
         r.finish()?;

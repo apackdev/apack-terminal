@@ -6,6 +6,7 @@ import {
   decodeClientMsg, encodeBrokerFrame, packRow, type BrokerMsg, type ByteStream, type CellSpan, type ClientMsg,
   type FrameUpdate, type RawOutputEvent, type ViewOptions,
 } from '../src/index.ts'
+import { MAX_SEARCH_MATCHES } from '../src/wire/constants.ts'
 import { installFrames } from './_frames.ts'
 import { FakeSource } from './_source.ts'
 import { frame, row } from './_support.ts'
@@ -111,6 +112,21 @@ describe('search: the pushes of the installed watch, in wire order', () => {
     expect(colors()).toEqual([normal, current, current, normal])
     view.findNext()
     expect(colors()).toEqual([current, current, normal, normal])
+  })
+
+  it('starts at the newest of more matches than are sent, from a result that lists the oldest first', async () => {
+    const current = 0x333333
+    const { source, view, painted } = mountedView({ theme: { ...theme, currentMatchBackground: current } })
+    const last = MAX_SEARCH_MATCHES
+    source.send(frame({ seq: 1, firstActiveLine: last - 1, scrollbackLines: last - 1, rows: [row(last - 1, 'aa'), row(last, 'aa')] }))
+    const matches = Array.from({ length: MAX_SEARCH_MATCHES }, (_, i) => span(i + 1, 0, 2))
+    source.searchResult = { epoch: 1, matches, truncated: true }
+    const isCurrent = () => painted().rows.slice(0, 2).map((r) => r!.backgrounds.some((run) => run.color === current))
+    expect(await view.find('aa')).toBe(MAX_SEARCH_MATCHES)
+    expect(view.found).toEqual({ current: 1, total: MAX_SEARCH_MATCHES, more: true })
+    expect(isCurrent()).toEqual([false, true])
+    view.findNext()
+    expect(isCurrent()).toEqual([true, false])
   })
 
   for (const together of [false, true]) {
@@ -249,7 +265,7 @@ describe('search: resync when pushes may have been missed', () => {
       matches: query === 'needle' ? [span(0, 0, 6), span(0, 7, 6)] : [span(0, 0, 13)],
     })
     const pending = view.find('needle')
-    source.pushEvent({ kind: 'exited', exitCode: 0, signal: null })
+    source.pushEvent({ kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     view.unmount()
     await pending
     expect(totals).toEqual([])
@@ -282,7 +298,7 @@ describe('search: resync when pushes may have been missed', () => {
       return setSearch(query, matchCase)
     }
     const pending = view.find('invalid')
-    const exit = () => source.pushEvent({ kind: 'exited', exitCode: 0, signal: null })
+    const exit = () => source.pushEvent({ kind: 'exited', exitCode: 0, signal: null, survivors: [] })
     if (session === 'ended') exit()
     view.unmount()
     await pending

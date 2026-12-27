@@ -1,12 +1,12 @@
 import { type Clock } from './clock.ts'
 import { modifiersOf } from './input.ts'
-import { linkAt, linkRuns, type Detector, type Link, type LinkRun } from './links.ts'
+import { findLink, linkRuns, type Detector, type Link, type LinkRun } from './links.ts'
 import { integerCellPx, type Painter } from './painter.ts'
 import { type RowStore } from './row-store.ts'
 import { type Granularity, type Selection } from './selection.ts'
 import { type CellPos, type FrameUpdate, type PackedRow, type PointerInput, type TerminalSource } from './source.ts'
 import { type Viewport } from './viewport.ts'
-import { sanitizeTitle, type LinkPreview } from './view-types.ts'
+import { previewOf, type LinkPreview } from './view-types.ts'
 
 const DRAG_LINES_PER_SECOND = 15
 const CLICK_AGAIN_MS = 500
@@ -28,8 +28,11 @@ export interface PaintedView {
   readonly lines: readonly number[]
   /** The viewport's fractional row offset when drawn */
   readonly offset: number
-  /** Each drawn line's row, by line; a fold header is not a row */
-  readonly rows: ReadonlyMap<number, PackedRow>
+  /**
+   * Each drawn line's row, by line, and those its wrapped lines go on into off the screen or in a fold, `null` for
+   * one that is blank or not there. A fold header is not a row, nor is one that is not loaded.
+   */
+  readonly rows: ReadonlyMap<number, PackedRow | null>
   /** Terminal column count when drawn (prevents pre-paint resize from bypassing B4 padding) */
   readonly columns: number
   /** Terminal row count when drawn */
@@ -55,7 +58,13 @@ interface Pressed {
   readonly pointerId: number
   readonly button: number
   readonly reporting: boolean
+  /** The cell pressed, whose line is of `epoch` */
   readonly at: CellPos
+  readonly epoch: number
+  /** Where on the page it was pressed, and how far the grid was shifted up then */
+  readonly point: Point
+  readonly offset: number
+  /** Whether the pointer has left the cell of the screen it was pressed on, which output scrolling by does not do */
   moved: boolean
   readonly block: boolean
   /** The painted link under the press, which the release must still be over to open it */
@@ -99,7 +108,16 @@ export interface PointerHost {
   copy(): Promise<boolean>
   scrollBy(rows: number): void
   scrollToPosition(position: number): void
+  /** Asks for the history row at `line`, and paints once it is there. */
+  load(line: number): void
   schedule(): void
+}
+
+/** Whether two reports to the program are of one cell and button, so the second says nothing new. */
+function sameReport(a: PointerInput, b: PointerInput): boolean {
+  const column = ({ xPx, cellPx }: PointerInput) => Math.floor(xPx / cellPx.width)
+  const row = ({ yPx, cellPx }: PointerInput) => Math.floor(yPx / cellPx.height)
+  return a.button === b.button && column(a) === column(b) && row(a) === row(b)
 }
 
 /**
@@ -118,7 +136,8 @@ export class PointerController {
   private hoverVer = 0
   private pressed: Pressed | null = null
   private lastPress: { time: number; clientX: number; clientY: number; button: number; count: number } | null = null
-  private reported: { col: number; row: number; button: number } | null = null
+  /** The last press or move the program was told of, until a release */
+  private reported: PointerInput | null = null
   private dragScroll: { point: Point; frame: number; at: number | null } | null = null
   private wheelOwed = 0
   /** Focus and input sends can synchronously unmount and remount this view. */
@@ -147,7 +166,7 @@ export class PointerController {
 
   updateLinkPreviewTitle(): void {
     if (this.hovered) {
-      this.host.element.title = this.previews(this.hovered.link) ? sanitizeTitle(this.hovered.link.target) : ''
+      this.host.element.title = this.previews(this.hovered.link) ? previewOf(this.hovered.link.target) : ''
     }
   }
 
@@ -179,18 +198,10 @@ export class PointerController {
     this.resetHover()
     this.thumbRelease?.()
     const pressed = this.pressed
+    const last = this.reported
     this.pressed = null
-    if (pressed?.reporting) {
-      this.reported = null
-      this.host.source.sendPointer({
-        action: 'release',
-        button: pressed.button,
-        modifiers: 0,
-        xPx: 0,
-        yPx: 0,
-        cellPx: integerCellPx(this.host.painter.metrics),
-      })
-    }
+    this.reported = null
+    if (pressed?.reporting && last) this.host.source.sendPointer({ ...last, action: 'release', modifiers: 0 })
   }
 
   stopDragScroll(): void {
@@ -282,16 +293,27 @@ export class PointerController {
     }
   }
 
-  private positionOf(point: Point): CellPos {
+  /** The cell of the screen nearest to `point`, with the grid shifted up by `offset` of a row. */
+  private cellAt(point: Point, offset: number): { row: number; col: number } {
     const { cellWidth, cellHeight } = this.host.painter.metrics
     const { x, y } = this.pointIn(point)
-    const { lines } = this.host.layout()
-    const row = Math.floor(y / cellHeight + this.host.viewport.offset)
-    const line = lines.length > 0 ? lines[Math.max(0, Math.min(row, lines.length - 1))]! : this.host.store.firstActive
+    const lastRow = Math.ceil(this.host.rows() + offset) - 1
     return {
-      line,
-      col: Math.max(0, Math.min(Math.floor(x / cellWidth), Math.max(0, this.host.columns() - 1))),
+      row: Math.max(0, Math.min(Math.floor(y / cellHeight + offset), lastRow)),
+      col: Math.max(0, Math.min(Math.floor(x / cellWidth), this.host.columns() - 1)),
     }
+  }
+
+  private positionOf(point: Point): CellPos {
+    const { row, col } = this.cellAt(point, this.host.viewport.offset)
+    return { line: this.host.layout().lines[row] ?? this.host.store.firstActive, col }
+  }
+
+  /** Whether `point` is over another cell of the screen than the one pressed. */
+  private leftCell(pressed: Pressed, point: Point): boolean {
+    const from = this.cellAt(pressed.point, pressed.offset)
+    const to = this.cellAt(point, pressed.offset)
+    return from.row !== to.row || from.col !== to.col
   }
 
   private beyond(point: Point): number {
@@ -335,11 +357,8 @@ export class PointerController {
 
   private reportMove(event: MouseEvent, button: number): void {
     const input = this.pointerInput(event, 'motion', button)
-    const col = Math.floor(input.xPx / input.cellPx.width)
-    const row = Math.floor(input.yPx / input.cellPx.height)
-    const last = this.reported
-    if (last && last.col === col && last.row === row && last.button === button) return
-    this.reported = { col, row, button }
+    if (this.reported && sameReport(this.reported, input)) return
+    this.reported = input
     this.host.source.sendPointer(input)
   }
 
@@ -386,12 +405,17 @@ export class PointerController {
     const validButton = event.button >= 0 && event.button <= 2
     const reporting =
       validButton && this.host.frame()?.modes.mouse === true && !event.shiftKey && this.host.viewport.following
-    if (!reporting && event.button !== 0) return
+    // On a Mac, Control-click asks for the menu, which may take the release so that none comes here.
+    const forMenu = this.host.mac && event.ctrlKey && !event.metaKey
+    if (!reporting && (event.button !== 0 || forMenu)) return
     this.pressed = {
       pointerId: event.pointerId,
       button: event.button,
       reporting,
       at,
+      epoch: this.host.store.epoch,
+      point: { clientX: event.clientX, clientY: event.clientY },
+      offset: this.host.viewport.offset,
       moved: false,
       block: event.altKey,
       downKey: this.paintedHoverAt(event)?.key ?? null,
@@ -402,13 +426,8 @@ export class PointerController {
       // Synthetic pointer events in unit tests or detached elements do not register active browser pointer IDs.
     }
     if (reporting) {
-      const input = this.pointerInput(event, 'press', event.button)
-      this.reported = {
-        col: Math.floor(input.xPx / input.cellPx.width),
-        row: Math.floor(input.yPx / input.cellPx.height),
-        button: event.button,
-      }
-      this.host.source.sendPointer(input)
+      this.reported = this.pointerInput(event, 'press', event.button)
+      this.host.source.sendPointer(this.reported)
       return
     }
     const mouseOverride = this.host.frame()?.modes.mouse === true && this.host.viewport.following
@@ -424,8 +443,14 @@ export class PointerController {
   }
 
   private readonly pointerMove = (event: PointerEvent) => {
+    if (this.pressed && event.pointerId !== this.pressed.pointerId) return
+    if (this.pressed && event.buttons === 0) {
+      // The release went to something else, such as a menu: nothing is held any more.
+      const generation = this.generation
+      this.released(event)
+      if (this.generation !== generation) return
+    }
     const pressed = this.pressed
-    if (pressed && event.pointerId !== pressed.pointerId) return
     this.lastClientPos = { clientX: event.clientX, clientY: event.clientY }
     if (pressed?.reporting) {
       this.reportMove(event, pressed.button)
@@ -434,16 +459,17 @@ export class PointerController {
     if (!pressed && this.host.frame()?.modes.mouse && !event.shiftKey && this.host.viewport.following) {
       this.reportMove(event, 255)
     }
-    const at = this.positionOf(event)
-    if (pressed?.button === 0) {
-      if (!pressed.moved && (at.line !== pressed.at.line || at.col !== pressed.at.col)) {
+    if (pressed) {
+      if (!pressed.moved && this.leftCell(pressed, event)) {
         pressed.moved = true
         if (!this.host.selection.span) {
-          this.host.selection.begin(pressed.at, 'cell', pressed.block ? 'block' : 'linear')
+          // A new epoch has numbered the lines anew, so the drag starts at what is now where it was pressed.
+          const from = pressed.epoch === this.host.store.epoch ? pressed.at : this.positionOf(pressed.point)
+          this.host.selection.begin(from, 'cell', pressed.block ? 'block' : 'linear')
         }
       }
       if (pressed.moved) {
-        this.host.selection.extendTo(at)
+        this.host.selection.extendTo(this.positionOf(event))
         this.dragScrollTo(event)
       }
       return
@@ -545,7 +571,10 @@ export class PointerController {
     return { line: painted.lines[row]!, col }
   }
 
-  /** The link drawn under `point` in the last painted frame, resolved from painted rows alone. */
+  /**
+   * The link drawn under `point` in the last painted frame, resolved from the rows of that paint alone. One that
+   * goes on into a row that is not loaded is no link yet: the row is asked for.
+   */
   private paintedHoverAt(point: Point): Hover | null {
     const at = this.paintedPositionOf(point)
     const painted = this.painted
@@ -554,8 +583,9 @@ export class PointerController {
     if (!at || !painted || !rows || !row) return null
     const rowAt = (line: number) => rows.get(line)
     const cols = painted.columns
-    const link = linkAt(row, at.col, this.host.detectors, rowAt, cols)
-    if (!link) return null
+    const link = findLink(row, at.col, this.host.detectors, rowAt, cols)
+    if (typeof link === 'number') this.host.load(link)
+    if (link === null || typeof link === 'number') return null
     const runs = linkRuns(link, row, at.col, rowAt, cols)
     return { key: linkKey(link, runs), link, runs }
   }
@@ -605,7 +635,7 @@ export class PointerController {
     this.hovered = hover
     this.hoverVer += 1
     this.host.element.style.cursor = hover ? 'pointer' : 'text'
-    this.host.element.title = hover && this.previews(hover.link) ? sanitizeTitle(hover.link.target) : ''
+    this.host.element.title = hover && this.previews(hover.link) ? previewOf(hover.link.target) : ''
     if (scheduleIfChanged) this.host.schedule()
     return true
   }

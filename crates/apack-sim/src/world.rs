@@ -2,10 +2,11 @@
 //!
 //! Runs completely in-memory over virtual [`TimestampMs`], verifying wire round-trip totality,
 //! differential view-replication fidelity (rows, cursor, modes, scrollback, first_active_line,
-//! images_gen), exact keyed-mark forgery & replay immunity, `SearchWatch` ground-truth parity
-//! across resizes/alt-screen/eviction, DEC 2026 hold bounds, and waiter termination continuously.
+//! images_gen), every raw output byte delivered or reported dropped, session state rebuilt from events,
+//! exact keyed-mark forgery & replay immunity, `SearchWatch` ground-truth parity across
+//! resizes/alt-screen/eviction, DEC 2026 hold bounds, and the outcome of every wait.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use apack_core::auth::{AuthConfig, AuthSecret, compute_client_proof};
 use apack_core::broker::{BrokerAction, BrokerCore, CloseReason};
@@ -17,11 +18,11 @@ use apack_core::vt::VtEngine;
 use apack_proto::frame::FrameDecoder;
 use apack_proto::messages::{BrokerMsg, ClientMsg, FrameUpdate, decode_broker_frame};
 use apack_proto::types::{
-    CellPx, CellSpan, CommandOutcome, CursorShape, CursorState, FrameCredit, GridSize, MarksKey, NonZeroStreamId,
-    RequestId, ResizePolicy, SessionId, StreamId, SubFlags, ViewModes, ViewportHint, VouchedExitCode, WaitCondition,
-    WaitOutcome,
+    CellPx, CellSpan, CommandOutcome, CommandRecord, CursorShape, CursorState, FrameCredit, GridSize, MarksKey,
+    NonZeroStreamId, RequestId, ResizePolicy, SessionId, StatusRecord, StreamId, SubFlags, ViewModes, ViewportHint,
+    VouchedExitCode, WaitCondition, WaitOutcome,
 };
-use apack_proto::{MAX_SEARCH_MATCHES, PROTOCOL_VERSION};
+use apack_proto::{MAX_COMMANDS, MAX_SEARCH_MATCHES, PROTOCOL_VERSION};
 
 use crate::mock_vt::MockVt;
 
@@ -182,6 +183,76 @@ impl ClientSearchModel {
     }
 }
 
+/// What a `SUB_RAW_OUTPUT` client was sent of a session's output, checked against all there was to send.
+#[derive(Debug, Clone, Default)]
+struct RawReader {
+    /// Everything the session printed since the client attached.
+    printed: Vec<u8>,
+    /// How much of it the client has, or was told it lost.
+    told_of: usize,
+    /// How much of it the client was told it lost.
+    dropped: usize,
+    backpressure: bool,
+}
+
+impl RawReader {
+    /// Takes in `text`, which must be what the session printed next.
+    fn receive(&mut self, text: &str) {
+        for ch in text.chars() {
+            let next = &self.printed[self.told_of..];
+            let mut utf8 = [0; 4];
+            let ch = ch.encode_utf8(&mut utf8);
+            self.told_of += if next.starts_with(ch.as_bytes()) {
+                ch.len()
+            } else {
+                let invalid =
+                    next.utf8_chunks().next().filter(|c| c.valid().is_empty()).map_or(0, |c| c.invalid().len());
+                assert!(ch == "\u{FFFD}" && invalid > 0, "{ch:?} where {:?} was printed", &next[..next.len().min(8)]);
+                invalid
+            };
+        }
+    }
+
+    fn assert_told_of_everything(&self) {
+        let left = &self.printed[self.told_of..];
+        assert!(left.is_empty(), "a raw reader never heard of its last {} bytes: {left:?}", left.len());
+    }
+
+    fn told_dropped(&mut self, bytes: u64) {
+        assert!(!self.backpressure, "a paused PTY has nothing to drop");
+        self.dropped += bytes as usize;
+        self.told_of += bytes as usize;
+        assert!(self.told_of <= self.printed.len(), "more dropped than was printed");
+    }
+}
+
+/// A session's state as a `SUB_EVENTS` client puts it together from what it is sent.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct EventsModel {
+    title: String,
+    cwd: Option<String>,
+    statuses: BTreeMap<String, StatusRecord>,
+    commands: BTreeMap<u64, CommandRecord>,
+}
+
+impl EventsModel {
+    fn of(session: &SessionMachine<MockVt>) -> Self {
+        let mut model = Self { title: session.title().into(), cwd: session.cwd().map(Into::into), ..Self::default() };
+        model.statuses.extend(session.active_statuses().into_iter().map(|status| (status.id.clone(), status)));
+        session.commands().into_iter().for_each(|command| model.heard_of(command));
+        model
+    }
+
+    fn heard_of(&mut self, command: CommandRecord) {
+        // Its lines are where its text is now, which no event follows.
+        let placeless = CommandRecord { prompt_line: None, output_line: None, end_line: None, ..command };
+        self.commands.insert(placeless.id, placeless);
+        if self.commands.len() > MAX_COMMANDS {
+            self.commands.pop_first();
+        }
+    }
+}
+
 /// Summary statistics and deterministic digest returned by [`SimWorld::run_chaos`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimReport {
@@ -201,7 +272,11 @@ pub struct SimReport {
     pub program_statuses_seen: u64,
     /// Total `BACKPRESSURE_PTY` pause/resume transitions observed.
     pub pty_pause_toggles: u64,
-    /// Deterministic FNV-1a digest of observed broker messages for exact-reproducibility checks.
+    /// Raw output bytes best-effort readers were told they lost.
+    pub raw_bytes_dropped: usize,
+    /// Forged or replayed keyed marks the session refused.
+    pub marks_refused: u64,
+    /// Deterministic FNV-1a digest of every byte the broker sent, for exact-reproducibility checks.
     pub trace_hash: u64,
 }
 
@@ -220,9 +295,20 @@ pub struct SimWorld {
     views: BTreeMap<StreamKey, ClientViewModel>,
     searches: BTreeMap<StreamKey, ClientSearchModel>,
     pending_acks: BTreeMap<StreamKey, u64>,
+    /// How many more frames each view has granted since its last ack, or since it attached.
+    frames_granted: BTreeMap<StreamKey, u16>,
     auto_ack: bool,
-    auto_output_credit: bool,
+    pub(crate) auto_output_credit: bool,
     pending_output_credits: BTreeMap<StreamKey, u32>,
+    raw_readers: BTreeMap<StreamKey, RawReader>,
+    /// Raw readers whose session ended after they had heard of everything it printed.
+    pub(crate) raw_readers_closed: usize,
+    events_models: BTreeMap<StreamKey, EventsModel>,
+    /// How each `Wait` still unanswered must end.
+    expected_waits: BTreeMap<(ConnId, RequestId), WaitOutcome>,
+    /// What each session's program has printed that the broker has not read, for as long as it is in `paused`.
+    unread_pty: BTreeMap<SessionId, VecDeque<u8>>,
+    paused: BTreeSet<SessionId>,
     client_decoders: BTreeMap<ConnId, FrameDecoder>,
     wire_frames_decoded: u64,
     frames_verified: u64,
@@ -259,9 +345,16 @@ impl SimWorld {
             views: BTreeMap::new(),
             searches: BTreeMap::new(),
             pending_acks: BTreeMap::new(),
+            frames_granted: BTreeMap::new(),
             auto_ack: true,
             auto_output_credit: true,
             pending_output_credits: BTreeMap::new(),
+            raw_readers: BTreeMap::new(),
+            raw_readers_closed: 0,
+            events_models: BTreeMap::new(),
+            expected_waits: BTreeMap::new(),
+            unread_pty: BTreeMap::new(),
+            paused: BTreeSet::new(),
             client_decoders: BTreeMap::new(),
             wire_frames_decoded: 0,
             frames_verified: 0,
@@ -295,6 +388,7 @@ impl SimWorld {
             self.process_session_effects(sid, s_effects);
         }
         self.pump_all_outbound();
+        self.read_unpaused_ptys();
     }
 
     /// Spawns a simulated session inside the world and registers it with `BrokerCore`.
@@ -353,6 +447,9 @@ impl SimWorld {
                 self.searches.insert((conn, nz), ClientSearchModel::new(query.clone(), *case_sensitive));
             }
         }
+        if let ClientMsg::Attach { stream_id, initial_frame_credit, .. } = msg {
+            self.frames_granted.insert((conn, *stream_id), initial_frame_credit.max_frames);
+        }
         let mut wire = Vec::new();
         msg.encode_to_frame(stream, req, &mut wire).unwrap();
         let mut offset = 0usize;
@@ -364,31 +461,68 @@ impl SimWorld {
             offset += chunk_len;
         }
         self.pump_all_outbound();
+        self.read_unpaused_ptys();
     }
 
-    /// Feeds raw PTY output bytes into session `sid` (randomly split across 1..=16 byte chunks) and pumps outbound.
-    pub fn feed_pty(&mut self, sid: SessionId, bytes: &[u8]) {
-        let mut offset = 0usize;
-        while offset < bytes.len() {
-            let chunk_len = (self.rng.gen_range(16) + 1).min(bytes.len() - offset);
-            let chunk = &bytes[offset..offset + chunk_len];
-            let mut b_actions = Vec::new();
-            self.broker.publish_raw_output(sid, chunk, self.now, &mut b_actions);
-            self.process_broker_actions(b_actions);
+    /// Sends a `Wait` on `sid` that must end with `outcome`.
+    fn wait(
+        &mut self,
+        conn: ConnId,
+        req: RequestId,
+        session: SessionId,
+        condition: WaitCondition,
+        timeout_ms: u32,
+        outcome: WaitOutcome,
+    ) {
+        self.expected_waits.insert((conn, req), outcome);
+        self.send_client_msg(conn, StreamId::CONTROL, req, &ClientMsg::Wait { session, condition, timeout_ms });
+    }
 
-            let mut s_effects = Vec::new();
-            if let Some(sess) = self.sessions.get_mut(&sid) {
-                sess.on_pty_output(
-                    chunk,
-                    self.now,
-                    apack_core::time::WallMs::from_millis(self.now.as_millis()),
-                    &mut s_effects,
-                );
-            }
-            self.process_session_effects(sid, s_effects);
-            self.pump_all_outbound();
-            offset += chunk_len;
+    /// Has the program of session `sid` print `bytes`, which the broker reads at once unless a reader has paused
+    /// the PTY, and then once it no longer does.
+    pub fn feed_pty(&mut self, sid: SessionId, bytes: &[u8]) {
+        self.unread_pty.entry(sid).or_default().extend(bytes);
+        self.read_unpaused_ptys();
+    }
+
+    fn read_unpaused_ptys(&mut self) {
+        while let Some((&sid, _)) =
+            self.unread_pty.iter().find(|(sid, unread)| !unread.is_empty() && !self.paused.contains(sid))
+        {
+            self.read_pty(sid);
         }
+    }
+
+    /// Reads a random chunk of what the program of session `sid` has printed and pumps outbound. Returns `false`
+    /// when there was nothing to read.
+    fn read_pty(&mut self, sid: SessionId) -> bool {
+        let Some(unread) = self.unread_pty.get_mut(&sid).filter(|unread| !unread.is_empty()) else {
+            return false;
+        };
+        // Now and then more than a reader has credit for, so that some of it waits
+        let most = if self.rng.gen_range(8) == 0 { 1_024 } else { 16 };
+        let chunk_len = (self.rng.gen_range(most) + 1).min(unread.len());
+        let chunk: Vec<u8> = unread.drain(..chunk_len).collect();
+        for (key, reader) in &mut self.raw_readers {
+            if self.stream_sessions.get(key) == Some(&sid) {
+                reader.printed.extend(&chunk);
+            }
+        }
+        let mut b_actions = Vec::new();
+        self.broker.publish_raw_output(sid, &chunk, self.now, &mut b_actions);
+        self.process_broker_actions(b_actions);
+        let mut s_effects = Vec::new();
+        if let Some(sess) = self.sessions.get_mut(&sid) {
+            sess.on_pty_output(
+                &chunk,
+                self.now,
+                apack_core::time::WallMs::from_millis(self.now.as_millis()),
+                &mut s_effects,
+            );
+        }
+        self.process_session_effects(sid, s_effects);
+        self.pump_all_outbound();
+        true
     }
 
     /// Returns the reconstructed client search model for `(conn, stream)`, if it set a search.
@@ -401,8 +535,11 @@ impl SimWorld {
         self.views.get(&(conn, stream))
     }
 
-    /// Simulates process exit for session `sid`, flushing exit effects and pumping outbound frames.
+    /// Simulates process exit for session `sid`, reading what it had printed even while its PTY is paused,
+    /// flushing exit effects and pumping outbound frames.
     pub fn exit_session(&mut self, sid: SessionId, exit_code: Option<i32>, signal: Option<String>) {
+        while self.read_pty(sid) {}
+        self.paused.remove(&sid);
         let mut s_effects = Vec::new();
         if let Some(sess) = self.sessions.get_mut(&sid) {
             sess.on_process_exit(
@@ -429,16 +566,22 @@ impl SimWorld {
     /// Flushes any delayed client `FrameAck`s accumulated while `auto_ack == false`.
     pub fn flush_pending_acks(&mut self) {
         let pending = core::mem::take(&mut self.pending_acks);
-        for ((cid, nz), seq) in pending {
-            let mut ack_wire = Vec::new();
-            ClientMsg::FrameAck { seq, credit: FrameCredit { max_frames: 2, max_bytes: 262_144 } }
-                .encode_to_frame(nz.as_stream_id(), RequestId::PUSH, &mut ack_wire)
-                .unwrap();
-            let mut b_actions = Vec::new();
-            self.broker.feed_bytes(cid, &ack_wire, self.now, &mut b_actions);
-            self.process_broker_actions(b_actions);
+        for (key, seq) in pending {
+            self.ack_frame(key, seq);
         }
         self.pump_all_outbound();
+    }
+
+    fn ack_frame(&mut self, key: StreamKey, seq: u64) {
+        let credit = FrameCredit { max_frames: 2, max_bytes: 262_144 };
+        self.frames_granted.insert(key, credit.max_frames);
+        let mut ack_wire = Vec::new();
+        ClientMsg::FrameAck { seq, credit }
+            .encode_to_frame(key.1.as_stream_id(), RequestId::PUSH, &mut ack_wire)
+            .unwrap();
+        let mut b_actions = Vec::new();
+        self.broker.feed_bytes(key.0, &ack_wire, self.now, &mut b_actions);
+        self.process_broker_actions(b_actions);
     }
 
     /// Verifies that every attached `SUB_VIEW` client's reconstructed viewport matches `MockVt` ground truth
@@ -504,6 +647,22 @@ impl SimWorld {
         }
     }
 
+    /// Verifies that every raw reader has, or was told it lost, each byte its session's PTY gave the broker, and
+    /// that no pause is left in the way of the rest.
+    pub fn assert_raw_output_accounted_for(&self) {
+        assert!(self.paused.is_empty() && self.unread_pty.values().all(VecDeque::is_empty), "a pause nobody lifted");
+        self.raw_readers.values().for_each(RawReader::assert_told_of_everything);
+    }
+
+    /// Verifies that what each events client put together from events is what its session has.
+    pub fn assert_events_rebuild_the_sessions(&self) {
+        for (key, model) in &self.events_models {
+            if let Some(session) = self.stream_sessions.get(key).and_then(|sid| self.sessions.get(sid)) {
+                assert_eq!(*model, EventsModel::of(session), "events left {key:?} with another state");
+            }
+        }
+    }
+
     /// Flushes any delayed client `OutputCredit`s accumulated while `auto_output_credit == false`.
     pub fn flush_pending_output_credits(&mut self) {
         let pending = core::mem::take(&mut self.pending_output_credits);
@@ -520,6 +679,7 @@ impl SimWorld {
             self.process_broker_actions(b_actions);
         }
         self.pump_all_outbound();
+        self.read_unpaused_ptys();
     }
 
     /// Runs a deterministic seeded chaos workload exercising mutual HMAC auth, multi-client views,
@@ -559,7 +719,8 @@ impl SimWorld {
                     visible: true,
                     focused: true,
                 }),
-                initial_output_credit: 65_536,
+                // Less than the other reader, whose pause would otherwise come before anything is dropped.
+                initial_output_credit: 128,
                 initial_frame_credit: FrameCredit { max_frames: 1, max_bytes: 262_144 },
             },
         );
@@ -591,6 +752,17 @@ impl SimWorld {
         let mut req_seq = 10u32;
         let mut mark_seq = 0u64;
         let mut in_alt = false;
+        // Marks no shell with the key makes: unkeyed ones, those of a command that has ended, and ones with
+        // another key that would do for the newest command and after it.
+        let forged = |ended: u64, newest: u64| {
+            let (key, wrong, next) = (key.as_str(), "ffffffffffffffffffffffffffffffff", newest + 1);
+            format!(
+                "\x1b]633;C\x07forged\r\n\x1b]633;D;0\x07\x1b]133;D;0\x07\x1b]133;A\x07\
+                 \x1b]633;V;S;{ended};{key};replay\x07\x1b]633;V;F;{ended};{key};0;/tmp\x07\
+                 \x1b]633;V;F;{newest};{wrong};0;/tmp\x07\x1b]633;V;A;{next};{wrong}\x07"
+            )
+        };
+        const FORGED_KEYED_MARKS: u64 = 4;
         for step in 0..steps {
             match world.rng.gen_range(14) {
                 0 | 1 => {
@@ -603,16 +775,10 @@ impl SimWorld {
                     world.feed_pty(s1, line.as_bytes());
                 }
                 2 => {
-                    // Hostile forged OSC 633/133 marks AND replayed keyed marks (`mark_seq` is 0 or already used):
-                    // MUST NEVER produce CommandFinished!
-                    let bad_replay = format!(
-                        "\x1b]633;C\x07forged\r\n\x1b]633;D;0\x07\x1b]133;D;0\x07\
-                         \x1b]633;V;S;{mark_seq};{};replay\x07\x1b]633;V;F;{mark_seq};{};0;/tmp\x07\
-                         \x1b]633;V;F;999999;ffffffffffffffffffffffffffffffff;0;/tmp\x07",
-                        key.as_str(),
-                        key.as_str(),
-                    );
-                    world.feed_pty(s1, bad_replay.as_bytes());
+                    // Hostile marks with no command running MUST NEVER produce CommandStarted or CommandFinished!
+                    let refused = world.sessions[&s1].marks_refused();
+                    world.feed_pty(s1, forged(mark_seq, mark_seq).as_bytes());
+                    assert_eq!(world.sessions[&s1].marks_refused(), refused + FORGED_KEYED_MARKS);
                 }
                 3 => {
                     // Genuine keyed shell command lifecycle with strictly monotonic seq!
@@ -620,12 +786,21 @@ impl SimWorld {
                     let cmd_seq = mark_seq;
                     let code = (world.rng.gen_range(5)) as i32;
                     world.expected_vouched.get_mut(&s1).unwrap().push_back((cmd_seq, code));
-                    let seq = format!(
-                        "\x1b]633;V;S;{cmd_seq};{};run-{step}\x07needle-out-{step}\r\n\x1b]633;V;F;{cmd_seq};{};{code};/tmp\x07",
-                        key.as_str(),
-                        key.as_str(),
-                    );
-                    world.feed_pty(s1, seq.as_bytes());
+                    let start = format!("\x1b]633;V;S;{cmd_seq};{};run-{step}\x07needle-out-{step}\r\n", key.as_str());
+                    world.feed_pty(s1, start.as_bytes());
+                    if world.rng.gen_range(2) == 0 {
+                        // The command itself prints hostile marks. None ends it, or wakes who waits for that.
+                        req_seq += 1;
+                        let idle = RequestId::from_raw(req_seq);
+                        world.wait(c1, idle, s1, WaitCondition::Idle, 60_000, WaitOutcome::Met);
+                        let refused = world.sessions[&s1].marks_refused();
+                        world.feed_pty(s1, forged(cmd_seq - 1, cmd_seq).as_bytes());
+                        assert_eq!(world.sessions[&s1].marks_refused(), refused + FORGED_KEYED_MARKS);
+                        assert_eq!(world.sessions[&s1].marks_active_vouched_seq(), Some(cmd_seq));
+                        assert!(world.expected_waits.contains_key(&(c1, idle)), "a forged mark ended a wait");
+                    }
+                    let finish = format!("\x1b]633;V;F;{cmd_seq};{};{code};/tmp/{code}\x07", key.as_str());
+                    world.feed_pty(s1, finish.as_bytes());
                 }
                 4 => {
                     // DEC 2026 hold + output + either release or safety-cap expiry
@@ -657,17 +832,11 @@ impl SimWorld {
                 6 => {
                     // Reactive Wait with short deadline
                     req_seq += 1;
-                    world.send_client_msg(
-                        c1,
-                        StreamId::CONTROL,
-                        RequestId::from_raw(req_seq),
-                        &ClientMsg::Wait {
-                            session: s1,
-                            condition: WaitCondition::Text(format!("wake-{step}")),
-                            timeout_ms: 50,
-                        },
-                    );
-                    if world.rng.gen_range(2) == 0 {
+                    let printed = world.rng.gen_range(2) == 0;
+                    let outcome = if printed { WaitOutcome::Met } else { WaitOutcome::Timeout };
+                    let text = WaitCondition::Text(format!("wake-{step}"));
+                    world.wait(c1, RequestId::from_raw(req_seq), s1, text, 50, outcome);
+                    if printed {
                         world.feed_pty(s1, format!("wake-{step}\r\n").as_bytes());
                     } else {
                         world.advance(50);
@@ -687,8 +856,11 @@ impl SimWorld {
                     world.flush_pending_acks();
                 }
                 9 => {
-                    // Valid OSC 7501 program status burst (semicolon-separated for MockVt::parse_osc7501).
-                    world.feed_pty(s1, b"\x1b]7501;state=working;app=build\x07\x1b]7501;state=done;app=build\x07");
+                    // Valid OSC 7501 program status burst, for the program itself and a task of its.
+                    let task = ["state=working:progress=50", "state=blocked:kind=auth:msg=cGFzc3dvcmQ/", "state=clear"];
+                    let task = task[world.rng.gen_range(3)];
+                    let burst = format!("\x1b]7501;state=working:app=build\x07\x1b]7501;id=task:{task}\x07");
+                    world.feed_pty(s1, burst.as_bytes());
                 }
                 10 => {
                     // Scroll down + needle
@@ -708,13 +880,17 @@ impl SimWorld {
                 12 => {
                     // Exercise BACKPRESSURE_PTY: withhold OutputCredit across a burst, then replenish.
                     world.auto_output_credit = false;
-                    let burst = "bp-needle-".repeat(40) + "\r\n";
-                    world.feed_pty(s1, burst.as_bytes());
+                    let mut burst = "bp-needle-é日🚀".repeat(60).into_bytes();
+                    // Bytes that are no UTF-8, one of them the start of a character that never ends
+                    burst.extend(b"\xFF\xF0\x9F.\r\n");
+                    world.feed_pty(s1, &burst);
                     world.auto_output_credit = true;
                     world.flush_pending_output_credits();
                 }
                 _ => {
+                    // Longer than a watch waits before it searches what output changed
                     world.advance(150);
+                    world.assert_searches_match_ground_truth();
                 }
             }
             world.assert_views_match_ground_truth();
@@ -728,6 +904,9 @@ impl SimWorld {
         world.advance(1_100);
         world.assert_views_match_ground_truth();
         world.assert_searches_match_ground_truth();
+        world.assert_raw_output_accounted_for();
+        world.assert_events_rebuild_the_sessions();
+        assert!(world.expected_waits.is_empty(), "waits nobody answered: {:?}", world.expected_waits);
         assert!(world.expected_vouched.get(&s1).unwrap().is_empty(), "not all expected vouched commands finished");
 
         SimReport {
@@ -739,6 +918,8 @@ impl SimWorld {
             rows_replies_verified: world.rows_replies_verified,
             program_statuses_seen: world.program_statuses_seen,
             pty_pause_toggles: world.pty_pause_toggles,
+            raw_bytes_dropped: world.raw_readers.values().map(|reader| reader.dropped).sum(),
+            marks_refused: world.sessions[&s1].marks_refused(),
             trace_hash: world.trace_hash,
         }
     }
@@ -764,6 +945,15 @@ impl SimWorld {
                             .map_or(GridSize::new(80, 24).unwrap(), SessionMachine::current_size);
                         self.views.insert((conn, stream_id), ClientViewModel::new(size));
                     }
+                    if flags.contains(SubFlags::RAW_OUTPUT) {
+                        let backpressure = flags.contains(SubFlags::BACKPRESSURE_PTY);
+                        self.raw_readers.insert((conn, stream_id), RawReader { backpressure, ..RawReader::default() });
+                    }
+                    if flags.contains(SubFlags::EVENTS)
+                        && let Some(session) = self.sessions.get(&session)
+                    {
+                        self.events_models.insert((conn, stream_id), EventsModel::of(session));
+                    }
                     let mut s_effects = Vec::new();
                     if let Some(sess) = self.sessions.get_mut(&session) {
                         sess.attach_stream((conn, stream_id), attachment_id, flags, initial_viewport, &mut s_effects);
@@ -775,6 +965,12 @@ impl SimWorld {
                     self.views.remove(&(conn, stream_id));
                     self.searches.remove(&(conn, stream_id));
                     self.pending_acks.remove(&(conn, stream_id));
+                    self.frames_granted.remove(&(conn, stream_id));
+                    // A session that ended still owes what its readers had no credit for, until `StreamClosed`
+                    if self.sessions.contains_key(&session) {
+                        self.raw_readers.remove(&(conn, stream_id));
+                    }
+                    self.events_models.remove(&(conn, stream_id));
                     let mut s_effects = Vec::new();
                     if let Some(sess) = self.sessions.get_mut(&session) {
                         sess.detach_stream((conn, stream_id), &mut s_effects);
@@ -803,7 +999,9 @@ impl SimWorld {
                     self.broker.close_connection(conn, CloseReason::ClientFin, self.now, &mut extra);
                     self.process_broker_actions(extra);
                 }
-                BrokerAction::SetPtyPaused { .. } => {
+                BrokerAction::SetPtyPaused { session, paused } => {
+                    let changed = if paused { self.paused.insert(session) } else { self.paused.remove(&session) };
+                    assert!(changed, "told twice in a row that paused is {paused}");
                     self.pty_pause_toggles += 1;
                 }
                 BrokerAction::CloseConn { conn, reason, .. } => {
@@ -929,7 +1127,28 @@ impl SimWorld {
                         .expect("non-FIN frame");
                     assert_eq!(msg, queued.msg);
                     self.wire_frames_decoded += 1;
-                    self.record_trace_hash(hdr.msg_type);
+                    self.record_trace_hash(&wire);
+
+                    if let Some(nz) = NonZeroStreamId::new(hdr.stream_id.raw())
+                        && let Some(model) = self.events_models.get_mut(&(cid, nz))
+                    {
+                        match &msg {
+                            BrokerMsg::Title { title } => model.title.clone_from(title),
+                            BrokerMsg::CwdChanged { cwd } => {
+                                model.cwd = Some(cwd.clone()).filter(|cwd| !cwd.is_empty())
+                            }
+                            BrokerMsg::ProgramStatus(rec) => {
+                                model.statuses.insert(rec.id.clone(), (**rec).clone());
+                            }
+                            BrokerMsg::ProgramStatusCleared { id } => {
+                                model.statuses.remove(id);
+                            }
+                            BrokerMsg::CommandStarted(rec) | BrokerMsg::CommandFinished(rec) => {
+                                model.heard_of((**rec).clone());
+                            }
+                            _ => {}
+                        }
+                    }
 
                     // Inspect invariants and send AuthProof / FrameAck / OutputCredit from the simulated client.
                     match &msg {
@@ -953,15 +1172,13 @@ impl SimWorld {
                                 view.apply_frame(frame);
                                 self.frames_verified += 1;
                             }
+                            // The last screen of a session that ended needs no credit
+                            if self.stream_sessions.get(&(cid, nz)).is_some_and(|sid| self.sessions.contains_key(sid)) {
+                                let granted = self.frames_granted.get_mut(&(cid, nz)).expect("a view's credit");
+                                *granted = granted.checked_sub(1).expect("a frame its view had no credit for");
+                            }
                             if self.auto_ack {
-                                let seq = frame.seq;
-                                let mut ack_wire = Vec::new();
-                                ClientMsg::FrameAck { seq, credit: FrameCredit { max_frames: 2, max_bytes: 262_144 } }
-                                    .encode_to_frame(hdr.stream_id, RequestId::PUSH, &mut ack_wire)
-                                    .unwrap();
-                                let mut b_actions = Vec::new();
-                                self.broker.feed_bytes(cid, &ack_wire, self.now, &mut b_actions);
-                                self.process_broker_actions(b_actions);
+                                self.ack_frame((cid, nz), frame.seq);
                             } else {
                                 self.pending_acks.insert((cid, nz), frame.seq);
                             }
@@ -978,6 +1195,15 @@ impl SimWorld {
                                 && let Some(model) = self.searches.get_mut(&(cid, nz))
                             {
                                 model.apply_delta(*epoch, *from_line, *to_line, added.clone(), *truncated);
+                            }
+                        }
+                        BrokerMsg::CommandStarted(rec) => {
+                            if let Some(nz) = NonZeroStreamId::new(hdr.stream_id.raw())
+                                && let Some(expected) =
+                                    self.stream_sessions.get(&(cid, nz)).and_then(|sid| self.expected_vouched.get(sid))
+                            {
+                                let next = expected.front().map(|&(seq, _)| seq);
+                                assert_eq!(Some(rec.id), next, "a command no vouched mark started");
                             }
                         }
                         BrokerMsg::CommandFinished(rec) => {
@@ -1001,7 +1227,21 @@ impl SimWorld {
                                 self.keyed_commands_finished += 1;
                             }
                         }
+                        BrokerMsg::StreamClosed { .. } => {
+                            if let Some(nz) = NonZeroStreamId::new(hdr.stream_id.raw())
+                                && let Some(reader) = self.raw_readers.remove(&(cid, nz))
+                            {
+                                reader.assert_told_of_everything();
+                                self.raw_readers_closed += 1;
+                            }
+                        }
+                        BrokerMsg::OutputDropped { bytes } => {
+                            let nz = NonZeroStreamId::new(hdr.stream_id.raw()).unwrap();
+                            self.raw_readers.get_mut(&(cid, nz)).expect("a raw reader").told_dropped(*bytes);
+                        }
                         BrokerMsg::Output { text } => {
+                            let nz = NonZeroStreamId::new(hdr.stream_id.raw()).unwrap();
+                            self.raw_readers.get_mut(&(cid, nz)).expect("a raw reader").receive(text);
                             if self.auto_output_credit {
                                 let mut cr_wire = Vec::new();
                                 ClientMsg::OutputCredit { bytes: text.len() as u32 }
@@ -1010,7 +1250,7 @@ impl SimWorld {
                                 let mut b_actions = Vec::new();
                                 self.broker.feed_bytes(cid, &cr_wire, self.now, &mut b_actions);
                                 self.process_broker_actions(b_actions);
-                            } else if let Some(nz) = NonZeroStreamId::new(hdr.stream_id.raw()) {
+                            } else {
                                 *self.pending_output_credits.entry((cid, nz)).or_insert(0) += text.len() as u32;
                             }
                         }
@@ -1037,7 +1277,8 @@ impl SimWorld {
                             self.program_statuses_seen += 1;
                         }
                         BrokerMsg::Waited { outcome } => {
-                            assert!(matches!(outcome, WaitOutcome::Met | WaitOutcome::Timeout | WaitOutcome::Exited));
+                            let expected = self.expected_waits.remove(&(cid, hdr.req_id));
+                            assert_eq!(Some(*outcome), expected, "the wait {:?} of {cid:?}", hdr.req_id);
                             self.waits_completed += 1;
                         }
                         _ => {}
@@ -1050,9 +1291,11 @@ impl SimWorld {
         }
     }
 
-    fn record_trace_hash(&mut self, tag: u16) {
-        self.trace_hash ^= u64::from(tag);
-        self.trace_hash = self.trace_hash.wrapping_mul(0x0100_0000_01b3);
+    fn record_trace_hash(&mut self, wire: &[u8]) {
+        for &byte in wire {
+            self.trace_hash ^= u64::from(byte);
+            self.trace_hash = self.trace_hash.wrapping_mul(0x0100_0000_01b3);
+        }
     }
 
     /// Cleanly disconnects a simulated client (useful in tests verifying disconnect/teardown).

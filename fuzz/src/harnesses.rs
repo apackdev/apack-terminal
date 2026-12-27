@@ -9,19 +9,19 @@ use apack_core::auth::{AuthConfig, AuthSecret, compute_client_proof};
 use apack_core::broker::{BrokerAction, BrokerCore, MAX_WIRE_FRAME_BYTES, SessionLifetime};
 use apack_core::lease::ConnId;
 use apack_core::marks::{MarkEffect, MarksMode, MarksTracker};
-use apack_core::session::{ReplayRecord, RestoreKeyframe, SessionMachine, StreamAttachmentId};
-use apack_core::status::{StatusTable, confirm_foreground_app, parse_osc7501};
+use apack_core::session::{FinalView, ReplayFinish, ReplayRecord, RestoreKeyframe, SessionMachine, StreamAttachmentId};
+use apack_core::status::{StatusTable, confirm_foreground_app};
 use apack_core::time::{TimestampMs, WallMs};
-use apack_core::vt::{AnchorId, AnchorPos, MAX_ANCHORS, VtEngine};
+use apack_core::vt::{AnchorId, AnchorPos, MAX_ANCHORS, ProgramStatusUpdate, VtEngine};
 use apack_os::image_sources::{Base64, Decoded, Load, PATH_BYTES, Scanner, Source, encoded, rules, shared_memory_name};
 use apack_proto::codec::{Reader, Writer};
 use apack_proto::frame::{DecodedFrame, FrameDecoder, encode_frame};
 use apack_proto::messages::{BrokerMsg, ClientMsg, FrameUpdate, SpawnSpec};
 use apack_proto::types::{
-    CellPos, CellPx, CellSpan, CommandOutcome, CommandRecord, CursorShape, CursorState, FrameCredit, GridSize,
-    KeyAction, KeyInput, LeaseGraceMs, LeaseKind, MarksKey, NonZeroStreamId, PackedRow, PackedStyle, RequestId,
-    ResizePolicy, ResumeToken, SessionId, SignalKind, SignalScope, StatusState, StreamId, SubFlags, ViewModes,
-    ViewportHint, WaitCondition, modifier,
+    BlockedKind, CellPos, CellPx, CellSpan, CommandOutcome, CommandRecord, CursorShape, CursorState, FrameCredit,
+    GridSize, KeyAction, KeyInput, LeaseGraceMs, LeaseKind, MarksKey, NonZeroStreamId, PackedRow, PackedStyle,
+    RequestId, ResizePolicy, ResumeToken, SessionId, SignalKind, SignalScope, StatusState, StreamId, SubFlags,
+    ViewModes, ViewportHint, WaitCondition, modifier,
 };
 use apack_vt_ghostty::{GhosttyConfig, GhosttyEngine, ImageStore};
 use apack_wal::crc32c::crc32c;
@@ -230,6 +230,7 @@ fn new_fuzz_vt(cols: u16, rows: u16, scrollback_lines: usize, image_bytes: usize
         allow_images: true,
         terminfo_name: String::from("xterm-256color"),
         image_store: Some(store),
+        host_name: String::from("host"),
     })
     .expect("fixed-size GhosttyEngine must construct")
 }
@@ -243,13 +244,9 @@ fn fuzz_grid_at(index: usize) -> GridSize {
     GridSize { cols: NonZeroU16::new(cols).unwrap(), rows: NonZeroU16::new(rows).unwrap() }
 }
 
-/// Fuzzes the `libghostty-vt` FFI wrapper, PNG decoder, and OSC 7501 parser against hostile byte
-/// streams, checking totality, mid-sequence chunk splits, bounded row/text extraction, and resizes.
+/// Fuzzes the `libghostty-vt` FFI wrapper and PNG decoder against hostile byte streams, checking totality, mid-sequence chunk splits, bounded row/text extraction, and resizes.
 pub fn fuzz_v2_vt(data: &[u8]) {
     let _ = apack_vt_ghostty::decode_png_rgba(data);
-    if let Ok(text) = std::str::from_utf8(data) {
-        let _ = parse_osc7501(text);
-    }
 
     let size_idx = usize::from(data.first().copied().unwrap_or(0));
     let (cols, rows) = FUZZ_GRID_SIZES[size_idx % FUZZ_GRID_SIZES.len()];
@@ -301,7 +298,7 @@ pub fn fuzz_v2_vt(data: &[u8]) {
     // Snapshot export only: `restore_snapshot` has a target of its own (`fuzz_v2_snapshot`), which keeps
     // one engine for the whole run rather than building one per input as this target does.
     if data.len() >= 4 && (data[3] & 1) == 1 {
-        let _ = vt.export_snapshot(64 * 1024);
+        let _ = vt.export_keyframe(64 * 1024);
     }
 
     if data.len() >= 3 && (data[2] & 1) == 1 {
@@ -644,13 +641,12 @@ fn fuzz_marks_restore(mode: MarksMode, data: &[u8]) {
         GridSize { cols: NonZeroU16::new(40).unwrap(), rows: NonZeroU16::new(12).unwrap() },
         16,
     );
-    let machine = SessionMachine::from_replay(
-        SessionId::new(1).expect("1 is a session id"),
-        vt,
-        ResizePolicy::LatestActive,
-        keyframe,
-        &tail,
-    );
+    let id = SessionId::new(1).expect("1 is a session id");
+    let (mut machine, replay) = SessionMachine::replaying(id, vt, ResizePolicy::LatestActive, keyframe);
+    for record in &tail {
+        machine.replay_record(record);
+    }
+    machine.finish_replay(replay, ReplayFinish::Historical, &mut Vec::new());
     check_commands(&machine.commands());
 }
 
@@ -934,7 +930,7 @@ pub fn fuzz_v2_broker_core(data: &[u8]) {
                         full_sync: true,
                     });
                     if payload.get(1).is_some_and(|&b| (b & 1) == 1) {
-                        broker.publish_final_frame(c, s, att, frame, now, &mut actions);
+                        broker.publish_final_view(c, s, att, &FinalView::new(*frame), now, &mut actions);
                     } else {
                         let _ = broker.try_publish_frame(c, s, att, frame, now, &mut actions);
                     }
@@ -1000,20 +996,44 @@ fn check_status_table_invariants(table: &StatusTable) {
     }
 }
 
+/// A status report drawn from `payload`: a byte each for its state, kind and progress, then its id, app, title
+/// and message, a NUL between two of them.
+fn status_update(payload: &[u8]) -> ProgramStatusUpdate {
+    let (head, text) = payload.split_at(payload.len().min(3));
+    let [state, kind, progress] = std::array::from_fn(|i| head.get(i).copied().unwrap_or(0));
+    let text = String::from_utf8_lossy(text);
+    let mut fields = text.split('\0').map(str::to_owned);
+    let id = fields.next().unwrap_or_default();
+    let state = match state % 6 {
+        0 => return ProgramStatusUpdate::Clear { id },
+        1 => StatusState::Idle,
+        2 => StatusState::Working,
+        3 => StatusState::Done,
+        4 => StatusState::Blocked,
+        _ => StatusState::Error,
+    };
+    let kinds = [None, Some(BlockedKind::Permission), Some(BlockedKind::Question), Some(BlockedKind::Auth)];
+    ProgramStatusUpdate::Set {
+        id,
+        state,
+        kind: kinds[usize::from(kind % 4)],
+        progress: (progress != 0).then_some(progress),
+        app: fields.next(),
+        title: fields.next(),
+        message: fields.next(),
+    }
+}
+
 /// Stateful sans-IO fuzzer for `SessionMachine` (live PTY feed, `SearchWatch` deltas,
 /// `WaitCondition::Text`/`Status`/`Prompt`, `ViewSubscriber::apply_dirty`, `budget_frame_rows`,
-/// resize arbitration, DEC 2026 sync holds) and `StatusTable` (`parse_osc7501`, ancestor `app`
-/// inheritance, LRU eviction, freeze/unfreeze, and `confirm_foreground_app`).
+/// resize arbitration, DEC 2026 sync holds) and `StatusTable` (reports, ancestor `app` inheritance, LRU eviction, freeze/unfreeze, and `confirm_foreground_app`).
 pub fn fuzz_v2_session_status(data: &[u8]) {
     let Some((&flags, mut ops)) = data.split_first() else { return };
 
-    // 1. Direct `StatusTable` + `confirm_foreground_app` stress pass (high-density OSC 7501 fuzzing).
+    // 1. A `StatusTable` of its own, given reports directly.
     let mut table = StatusTable::new();
     let mut status_effects = Vec::new();
     let mut wall = WallMs::from_millis(1_700_000_000_000);
-    if let Ok(as_str) = std::str::from_utf8(ops) {
-        let _ = parse_osc7501(as_str);
-    }
 
     // 2. Live `SessionMachine<MockVt>` with two multiplexed streams.
     let policy = match flags % 3 {
@@ -1072,9 +1092,8 @@ pub fn fuzz_v2_session_status(data: &[u8]) {
                 session.on_pty_output(payload, now, wall, &mut effects);
             }
             1 => {
-                // Direct OSC 7501 ingest into standalone StatusTable.
-                let text = String::from_utf8_lossy(payload);
-                table.ingest(&text, wall, &mut status_effects);
+                // A report for the standalone StatusTable.
+                table.ingest_update(status_update(payload), wall, &mut status_effects);
                 check_status_table_invariants(&table);
             }
             2 => {
@@ -1166,7 +1185,9 @@ pub fn fuzz_v2_session_status(data: &[u8]) {
                     }),
                 };
                 session.handle_stream_msg(key, att, req, msg, &mut effects);
-                let _ = session.drain_pty_write(256);
+                let mut written = Vec::new();
+                session.peek_pty_write(256, &mut written);
+                session.consume_pty_write(written.len());
             }
             10 => {
                 // FetchRows / TextOf / TextOfRect / WordAt / LineAt queries.

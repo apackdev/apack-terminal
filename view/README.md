@@ -8,7 +8,10 @@ core is the sole VT authority; `@apackdev/terminal-view` interprets zero VT byte
 v2 multiplexed binary protocol (`PROTOCOL_VERSION = 2`).
 
 ```ts
-import { TerminalClient, TerminalView, createPainter } from '@apackdev/terminal-view'
+import { TerminalClient, TerminalView, createPainter, sha256 } from '@apackdev/terminal-view'
+
+// Only for a broker started with APACK_TERMINAL_AUTH_KEY, whose text is `key`.
+const authSecret = sha256(new TextEncoder().encode(key))
 
 const client = await TerminalClient.connect(stream, { authSecret })
 const source = await client.attachSession(sessionId)
@@ -20,12 +23,21 @@ const view = new TerminalView(source, {
 view.mount(element)
 ```
 
+`connect` rejects and closes the stream if the broker has not completed the handshake within
+`handshakeTimeoutMs`, 10 seconds by default. Raise it for a stream that is still opening when
+`connect` is called, such as an SSH command that may ask for a passphrase first.
+
 For an event consumer, seed program status from `source.initialStatuses` and then call
 `source.subscribe(sink)`. The first subscriber receives events that arrived with the attach reply
 in order with buffered frames, including updates that clear an initial status. The client holds up
 to 256 events and 8 MiB of event payloads before the first subscription. Exceeding either limit
 detaches that stream and reports `streamClosed`. Unsubscribing ends this initial delivery. A later
-subscription can still receive the terminal outcome, but earlier side effects will not repeat.
+subscription is given the current screen first, as one full frame, and can still receive the terminal
+outcome, but earlier side effects will not repeat.
+
+A `recording` event says that the session's recording stopped being written (`failed`) or is written
+again, and `source.recording` holds the last one. It is `undefined` until there has been one, since
+attaching does not say; `SessionSummary.recording` from `client.listSessions()` does.
 
 For a raw feed, supply a synchronous callback when attaching. It may run before the promise resolves.
 
@@ -73,6 +85,22 @@ npm run build        # dist/, which is what a consumer bundles
 
 ## Key Properties
 
+- **Several views of one source.** A view that mounts after others is drawn at once from the screen so
+  far. Each view reports its own size, visibility and focus, and the broker is told the focused view's, or
+  else the latest visible one's. Frames pause once no view is visible. Unmounting a view counts as hiding it.
+
+- **After the session ends.** The rows a view holds can still be scrolled, selected and copied, and their
+  links opened. The broker has let the session go, so history that was never loaded reads
+  *history unavailable*, and a selection that crosses it copies nothing rather than text with a gap. Copy or
+  read (`source.textOf`) what has to outlive the session before it ends, or record the session.
+
+- **Text is whole or an error.** `textOf`, `textOfRect` and `commandOutput` follow the broker's pages to the
+  end. They reject if the screen changes on the way, and past `MAX_TEXT_LENGTH` (64 Mi UTF-16 code units).
+
+- **Pasting.** The broker flags a paste as unsafe when the program could take part of it for typed
+  commands. `confirmPaste` is asked about such a paste and sends it by resolving to `true`. Without
+  `confirmPaste` it is refused, which `onPasteError` reports and `view.paste` rejects with.
+
 - **One search per stream.** Views sharing a source share its search. A new `find` or
   `source.setSearch` supersedes the previous request, even for the same text. The old
   `setSearch` promise still settles for its caller. Its result cannot overwrite the current
@@ -101,9 +129,9 @@ npm run build        # dist/, which is what a consumer bundles
 - **Adaptive BDP backpressure.** A view acknowledges each rendered frame with `FrameAck { seq, credit: { maxFrames, maxBytes } }`,
   computing adaptive byte credits from EWMA RTT and sending `maxFrames = 0` when hidden so off-screen or slow
   tabs never accumulate stale frames.
-- **Authoritative broker queries.** Selection across scrollback (`textOf`, `textOfRect`), word/line
-  boundaries (`wordAt`, `lineAt`), incremental server-side search (`setSearch`), command navigation
-  (`commands`, `commandOutput`, `scrollToCommand`, `selectOutput`), and content-addressed Kitty image blobs
+- **Authoritative broker queries.** Selection across scrollback (`textOf`, `textOfRect`), word/line boundaries
+  (`wordAt`, `lineAt`), incremental server-side search (`setSearch`), command navigation (`commands`,
+  `commandOutput`, `scrollToCommand`, `selectOutput`, `copyCommand`), and content-addressed Kitty image blobs
   (`getImageBlob`, verified against the requested SHA-256 digest before returning) all resolve against the
   broker's VT state.
 - **Vouched vs claimed command gutter.** Commands render in the gutter by trust outcome: blue (running),

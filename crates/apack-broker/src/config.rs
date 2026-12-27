@@ -25,9 +25,9 @@ pub const DEFAULT_IDLE_COMPRESS: Duration = Duration::from_secs(2);
 /// Default escalation delay after `SIGHUP` before `SIGKILL` of surviving descendants (`2 s`).
 pub const DEFAULT_KILL_ESCALATE: Duration = Duration::from_secs(2);
 
-/// Default wall-clock duration a closing connection may remain in the non-blocking tail drain set
-/// while flushing final replies before being forcibly closed (`500 ms`).
-pub const DEFAULT_GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+/// Default time a closing connection's peer may go without reading any of its last replies before it is
+/// hung up on (`5 s`). A client behind a slow SSH link reads in bursts more than a second apart.
+pub const DEFAULT_GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Environment variable supplying the optional mutual-HMAC authentication secret.
 ///
@@ -52,7 +52,7 @@ pub struct BrokerConfig {
     pub idle_compress_after: Duration,
     /// Escalation delay after graceful `SIGHUP` before `SIGKILL` of surviving descendants.
     pub kill_escalate_after: Duration,
-    /// Maximum wall-clock duration a closing connection may spend flushing queued replies.
+    /// Longest a closing connection's peer may go without reading any of its last replies.
     pub graceful_drain_timeout: Duration,
     /// Segmented WAL defaults for recorded sessions.
     pub wal_config: WalConfig,
@@ -179,6 +179,12 @@ options:
   --shards <1..=8>  Number of session shard threads
   --detached        Detach stderr after bind (used by proxy autostart)
   -h, --help        Print help information
+
+exit status:
+  0  the broker shut down in order
+  1  it could not start, or failed
+  2  the arguments or the environment are wrong
+  3  another broker already holds the socket
 ";
 
 /// Help text for `apack-terminal proxy --help`.
@@ -189,6 +195,11 @@ options:
   --socket <path>   Explicit Unix socket or Windows named pipe path
   --no-autostart    Fail instead of auto-starting a detached broker
   -h, --help        Print help information
+
+exit status:
+  0  the client ended the connection, or no longer reads stdout
+  1  the broker could not be reached, or closed the connection first
+  2  the arguments or the environment are wrong
 ";
 
 /// Help text for `apack-terminal inspect --help`.

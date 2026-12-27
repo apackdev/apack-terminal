@@ -1,10 +1,14 @@
 //! Binary snapshot export/restore and `libghostty-vt` handle configuration.
 
+use std::sync::Arc;
+
+use apack_core::vt::VtEngine;
 use apack_proto::MAX_STRING_BYTES;
-use apack_proto::types::GridSize;
+use apack_proto::types::{BlobHash, GridSize, ImageEncoding};
 use ghostty_vt_rs_sys as sys;
 
 use crate::error::GhosttyError;
+use crate::image_store::encode_png_pixels;
 use crate::input::query_mode;
 use crate::{SESSION_IMAGE_STORAGE_BYTES, UNKNOWN_OSC_MAX_BYTES};
 
@@ -16,6 +20,7 @@ use super::callbacks::{
 use super::ffi_queries::{
     handle_at_ground, query_alt_screen, query_scrollback_rows, read_continuation_buf, read_u16, track_active_top,
 };
+use super::snapshot_cut::{CutSnapshot, ElidedPixels, ScreensOnly, SnapshotCut, SnapshotSource};
 use super::vt_impl::apply_cursor_defaults;
 use super::{ApcState, CURSOR_BLINK_MODE, CallbackState, GhosttyEngine, KittyCmd};
 
@@ -133,8 +138,9 @@ const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX3\0";
 /// little-endian `u32` explicit stored-image IDs so both screens' exact `stored_image_ids` sets
 /// round-trip bit-for-bit deterministically across `KeyframeV2` snapshot/restore.
 ///
-/// Footer layout: `bytes` (`2 × u64` LE), 4-bit flags (`abort_pending[0..2]` in bits `0..=1`,
-/// `in_chunked_transmit[0..2]` in bits `2..=3`; valid `0..=15`), `apc` (`0..=3`), `KittyCmd` (`11`
+/// Footer layout: `bytes` (`2 × u64` LE), 6-bit flags (`abort_pending[0..2]` in bits `0..=1`,
+/// `in_chunked_transmit[0..2]` in bits `2..=3`, `chunked_saw_frame[0..2]` in bits `4..=5`; valid
+/// `0..=63`), `apc` (`0..=3`), `KittyCmd` (`11`
 /// bytes), `active_transmit_id` (`2 × u32` LE), `stored_images_auto` (`2 × u32` LE),
 /// `stored_id_lens` (`2 × u16` LE), then [`KITTY_TRAILER_MAGIC`] (`8` bytes).
 const CMD_START: usize = 18;
@@ -276,46 +282,47 @@ impl KittyTrailer {
     }
 }
 
+/// What a keyframe records of a terminal ([`GhosttyEngine::export_keyframe`]).
+pub struct KeyframeExport {
+    /// For [`GhosttyEngine::restore_snapshot`]. `None` if the screens alone, without any history or
+    /// image pixels, are over the size asked for.
+    pub snapshot: Option<Vec<u8>>,
+    /// Images whose pixels were left out of the snapshot, those of the screen in use first: an engine
+    /// restoring it needs them in its [`ImageStore`](crate::ImageStore).
+    pub blobs: Vec<BlobHash>,
+    /// The snapshot is without an image still being sent. Once it has arrived whole
+    /// ([`GhosttyEngine::kitty_transfer_open`]), another snapshot can hold it.
+    pub transfer_dropped: bool,
+    /// While the alternate screen is in use, a terminal showing the primary one it covers, with the
+    /// newest of its history.
+    pub primary: Option<GhosttyEngine>,
+}
+
 impl GhosttyEngine {
-    /// Encodes a bounded binary `libghostty-vt` snapshot (at most `max_bytes`) for v2 keyframes,
-    /// followed by the engine's [`KittyTrailer`].
-    ///
-    /// Fails with `OUT_OF_SPACE` if the snapshot exceeds `max_bytes` (never returns a truncated,
-    /// unrestorable snapshot missing its `FINISH` record).
-    pub fn export_snapshot(&self, max_bytes: usize) -> Result<Vec<u8>, GhosttyError> {
-        struct CapBuf {
-            out: Vec<u8>,
-            max: usize,
-            cut: bool,
-        }
-        // SAFETY: called synchronously by `ghostty_snapshot_encode` with `userdata` pointing to `CapBuf`.
+    /// Has the library encode its snapshot into `sink`, which returns `false` to end it early.
+    fn encode_into(&self, mut sink: &mut dyn FnMut(&[u8]) -> bool) -> sys::Result::Type {
+        // SAFETY: called synchronously by `ghostty_snapshot_encode` with `userdata` pointing to `sink`.
         unsafe extern "C" fn write_cb(userdata: *mut std::ffi::c_void, data: *const u8, len: usize) -> bool {
             ffi_guard(false, || {
                 if userdata.is_null() || (len > 0 && data.is_null()) {
                     return false;
                 }
-                // SAFETY: `userdata` is a valid `&mut CapBuf` alive for the encode call.
-                let cap = unsafe { &mut *userdata.cast::<CapBuf>() };
-                if cap.cut || len > cap.max.saturating_sub(cap.out.len()) {
-                    cap.cut = true;
-                    return false;
+                if len == 0 {
+                    return true;
                 }
-                if len > 0 {
-                    // SAFETY: `data` is non-null and readable for `len` bytes.
-                    cap.out.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len) });
-                }
-                true
+                // SAFETY: `userdata` is a valid `&mut &mut dyn FnMut` alive for the encode call.
+                let sink = unsafe { &mut *userdata.cast::<&mut dyn FnMut(&[u8]) -> bool>() };
+                // SAFETY: `data` is non-null and readable for `len` bytes.
+                sink(unsafe { std::slice::from_raw_parts(data, len) })
             })
         }
-        let mut cap = CapBuf { out: Vec::new(), max: max_bytes, cut: false };
-        let writer = sys::Writer { write: Some(write_cb), userdata: (&raw mut cap).cast() };
-        // SAFETY: `handle` is live for `&self` and `cap` outlives the synchronous encode call.
-        let res = unsafe { sys::ghostty_snapshot_encode(self.handle, writer) };
-        let mut ids0: Vec<u32> = self.stored_image_gens[0].keys().copied().collect();
-        let mut ids1: Vec<u32> = self.stored_image_gens[1].keys().copied().collect();
-        ids0.sort_unstable();
-        ids1.sort_unstable();
-        let trailer = KittyTrailer {
+        let writer = sys::Writer { write: Some(write_cb), userdata: (&raw mut sink).cast() };
+        // SAFETY: `handle` is live for `&self` and `sink` outlives the synchronous encode call.
+        unsafe { sys::ghostty_snapshot_encode(self.handle, writer) }
+    }
+
+    fn kitty_trailer(&self) -> KittyTrailer {
+        KittyTrailer {
             bytes: self.kitty.bytes,
             abort_pending: self.kitty.abort_pending,
             in_chunked_transmit: self.kitty.in_chunked_transmit,
@@ -324,17 +331,111 @@ impl GhosttyEngine {
             cmd: self.kitty.cmd,
             active_transmit_id: self.kitty.active_transmit_id,
             stored_images_auto: self.stored_images_auto,
-            stored_image_ids: [ids0, ids1],
-        };
-        if cap.cut || cap.out.len().saturating_add(trailer.encoded_len()) > max_bytes {
+            stored_image_ids: self.stored_image_gens.each_ref().map(|gens| {
+                let mut ids: Vec<u32> = gens.keys().copied().collect();
+                ids.sort_unstable();
+                ids
+            }),
+        }
+    }
+
+    /// Encodes a bounded binary `libghostty-vt` snapshot of the whole terminal (at most `max_bytes`),
+    /// followed by the engine's [`KittyTrailer`].
+    ///
+    /// Fails with `OUT_OF_SPACE` if the snapshot exceeds `max_bytes` (never returns a truncated,
+    /// unrestorable snapshot missing its `FINISH` record). [`Self::export_keyframe`] leaves out what
+    /// does not fit instead.
+    pub fn export_snapshot(&self, max_bytes: usize) -> Result<Vec<u8>, GhosttyError> {
+        let trailer = self.kitty_trailer().encode();
+        // What is left of `max_bytes`, and nothing from the first piece on that does not fit.
+        let mut room = max_bytes.checked_sub(trailer.len());
+        let mut out = Vec::new();
+        let res = self.encode_into(&mut |data| {
+            room = room.and_then(|left| left.checked_sub(data.len()));
+            if room.is_some() {
+                out.extend_from_slice(data);
+            }
+            room.is_some()
+        });
+        if room.is_none() {
             return Err(GhosttyError { call: "export_snapshot", code: sys::Result::OUT_OF_SPACE });
         }
         GhosttyError::check("ghostty_snapshot_encode", res)?;
-        cap.out.extend_from_slice(&trailer.encode());
-        Ok(cap.out)
+        out.extend_from_slice(&trailer);
+        Ok(out)
     }
 
-    /// Atomically restores terminal state from a binary snapshot produced by [`Self::export_snapshot`].
+    /// What a keyframe records of the terminal, its snapshot at most `max_bytes`.
+    ///
+    /// A snapshot over the size is cut to it, never at the cost of what is on the screens: the
+    /// oldest history is left out first, then image pixels, which are stored in the engine's
+    /// [`ImageStore`] instead (some older history stays if there is room left after them).
+    pub fn export_keyframe(&self, max_bytes: usize) -> KeyframeExport {
+        let mut memo = self.elided_blobs.borrow_mut();
+        let known = std::mem::take(&mut *memo);
+        let mut store = |head: &[u8; ElidedPixels::HEAD], (width, height): (u32, u32), pixels: &[u8]| {
+            let lock = || self.image_store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let resident = known.get(head).copied().filter(|&blob| lock().touch(blob));
+            let blob = resident.or_else(|| {
+                let channels = if pixels.len() as u64 == u64::from(width) * u64::from(height) * 3 { 3 } else { 4 };
+                let png = encode_png_pixels(width, height, channels, pixels)?;
+                lock().insert_encoded(ImageEncoding::Png, png)
+            })?;
+            memo.insert(*head, blob);
+            Some(blob)
+        };
+
+        let mut cut = SnapshotCut::new(max_bytes);
+        let encoded = self.encode_into(&mut |data| cut.write(data, &mut store)) == sys::Result::SUCCESS;
+        let primary =
+            if encoded && self.alt_screen { cut.screens_only(&mut store).and_then(|v| self.primary(&v)) } else { None };
+        let mut trailer = self.kitty_trailer();
+        let cut = if encoded { cut.finish(trailer.encoded_len(), &mut store) } else { None };
+        let Some(CutSnapshot { mut bytes, blobs, transfer_dropped }) = cut else {
+            return KeyframeExport { snapshot: None, blobs: Vec::new(), transfer_dropped: false, primary };
+        };
+        for screen in (0..2).filter(|&screen| transfer_dropped[screen]) {
+            trailer.bytes[screen] = 0;
+            trailer.abort_pending[screen] = false;
+            trailer.in_chunked_transmit[screen] = false;
+            trailer.chunked_saw_frame[screen] = false;
+            trailer.active_transmit_id[screen] = 0;
+        }
+        bytes.extend_from_slice(&trailer.encode());
+        KeyframeExport { snapshot: Some(bytes), blobs, transfer_dropped: transfer_dropped.contains(&true), primary }
+    }
+
+    /// A terminal showing the primary screen of `screens`, exported while the alternate one is in use.
+    fn primary(&self, screens: &ScreensOnly) -> Option<Self> {
+        let mut engine = Self::new(super::GhosttyConfig {
+            size: self.size,
+            cell_px: self.cell_px,
+            scrollback_lines: self.scrollback_lines_limit,
+            allow_images: self.allow_images,
+            terminfo_name: self.terminfo_name.clone(),
+            // It is sent no output that could report a directory.
+            host_name: String::new(),
+            image_store: Some(Arc::clone(&self.image_store)),
+        })
+        .ok()?;
+        engine.restore_snapshot(&screens.bytes).ok()?;
+        // Ends whatever sequence the program was in the middle of, then leaves the alternate screen.
+        engine.feed(b"\x18\x1b[?1049l", &mut Vec::new());
+        let handle = engine.handle;
+        engine.image_cache.get_mut().blobs.extend(screens.images.iter().filter_map(|&(id, blob, (width, height))| {
+            Some(((id, super::ffi_queries::query_image_generation_by_id(handle, id)?), (blob, width, height)))
+        }));
+        Some(engine)
+    }
+
+    /// Whether an image is being sent to either screen in chunks.
+    pub fn kitty_transfer_open(&self) -> bool {
+        self.kitty.in_chunked_transmit.contains(&true)
+    }
+
+    /// Atomically restores terminal state from a binary snapshot produced by [`Self::export_snapshot`]
+    /// or [`Self::export_keyframe`]. An image whose pixels were left out of it is restored from its
+    /// blob if the engine's [`ImageStore`] has it, and is not drawn otherwise.
     ///
     /// All-or-nothing: validates geometry, decodes all records, re-applies hardened broker settings
     /// (preserving restored DEC mode 12 cursor blink state), and swaps handles only after every step
@@ -476,13 +577,36 @@ impl GhosttyEngine {
         snapshot: &[u8],
         alloc: &CappedAllocator,
     ) -> Result<(sys::Terminal, sys::TrackedGridRef, GridSize, KittyTrailer, [u32; 2]), GhosttyError> {
-        let (snapshot, trailer) = KittyTrailer::split(snapshot);
+        // SAFETY: called synchronously by the decoder below with `userdata` pointing to `source`.
+        unsafe extern "C" fn read_cb(
+            userdata: *mut std::ffi::c_void,
+            buffer: *mut u8,
+            capacity: usize,
+            out_read: *mut usize,
+        ) -> bool {
+            ffi_guard(false, || {
+                if userdata.is_null() || buffer.is_null() || out_read.is_null() {
+                    return false;
+                }
+                // SAFETY: `userdata` is a valid `&mut SnapshotSource` alive as long as the decoder.
+                let source = unsafe { &mut *userdata.cast::<SnapshotSource<'_>>() };
+                // SAFETY: `buffer` is non-null and writable for `capacity` bytes, and is only written to.
+                let buffer = unsafe { std::slice::from_raw_parts_mut(buffer, capacity) };
+                // SAFETY: `out_read` is non-null and valid for the call.
+                unsafe { *out_read = source.read(buffer) };
+                true
+            })
+        }
+        let (library, trailer) = KittyTrailer::split(snapshot);
+        let (library, elided) = ElidedPixels::split(library);
+        let mut source = SnapshotSource::new(library, elided, Arc::clone(&self.image_store));
+        let reader = sys::Reader { read: Some(read_cb), userdata: (&raw mut source).cast() };
         let mut decoder: sys::SnapshotDecoder = std::ptr::null_mut();
-        // SAFETY: `decoder` is a valid out-pointer; `snapshot` outlives the decoder below, and `alloc`
+        // SAFETY: `decoder` is a valid out-pointer; `source` outlives the decoder below, and `alloc`
         // outlives the decoder and the terminal it returns (moved into `self.alloc` immediately on
         // commit, or dropped by `restore_snapshot_with` only after both are freed on failure).
-        GhosttyError::check("ghostty_snapshot_decoder_new_buf", unsafe {
-            sys::ghostty_snapshot_decoder_new_buf(alloc.as_ptr(), &raw mut decoder, snapshot.as_ptr(), snapshot.len())
+        GhosttyError::check("ghostty_snapshot_decoder_new", unsafe {
+            sys::ghostty_snapshot_decoder_new(alloc.as_ptr(), &raw mut decoder, reader)
         })?;
         let image_limit: u64 = if self.allow_images { SESSION_IMAGE_STORAGE_BYTES } else { 0 };
         let continuation_cap: usize = CONTINUATION_MAX_BYTES;

@@ -10,11 +10,13 @@ use std::mem::{offset_of, size_of};
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_MORE_DATA, FALSE, GetLastError, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_PROCESS_ID_LIST,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+use crate::tree::TreeGuard;
 
 /// Maximum retries when `QueryInformationJobObject` reports `ERROR_MORE_DATA`.
 const MAX_QUERY_RETRIES: usize = 4;
@@ -22,7 +24,8 @@ const MAX_QUERY_RETRIES: usize = 4;
 /// Initial PID-list capacity (in entries) for `QueryInformationJobObject`.
 const INITIAL_PID_CAPACITY: usize = 64;
 
-/// Affine wrapper around a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Affine wrapper around a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Dropping
+/// it ends every process in the job; [`TreeGuard::release`] lets them live.
 pub struct JobGuard {
     job: HANDLE,
 }
@@ -44,21 +47,30 @@ impl JobGuard {
             if job.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let set = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                std::ptr::from_mut(&mut limits).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
-            if set == 0 {
-                let err = io::Error::last_os_error();
+            if let Err(err) = Self::set_limits(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) {
                 CloseHandle(job);
                 return Err(err);
             }
             Ok(job)
         }
+    }
+
+    /// Replaces the limits of `job` with `flags`, none of which may need a value of its own.
+    fn set_limits(job: HANDLE, flags: JOB_OBJECT_LIMIT) -> io::Result<()> {
+        // SAFETY: an all-zero `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a valid one, with no limit set.
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = flags;
+        // SAFETY: `limits` is a live value of the type and size this class of information has; a `job` that is
+        // no job handle is refused.
+        let set = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_mut(&mut limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 
     /// Creates an empty `KILL_ON_JOB_CLOSE` Job Object for a process to be created inside
@@ -199,10 +211,28 @@ impl JobGuard {
     }
 }
 
+impl TreeGuard {
+    /// Lets go of the tree without ending it: what a shell that exited by itself left running runs on.
+    pub fn release(self) {
+        let job = std::mem::ManuallyDrop::new(self.inner).job;
+        // A job that keeps its limit keeps its handle too, as closing that would end everything in it.
+        if JobGuard::set_limits(job, 0).is_ok() {
+            // SAFETY: `job` was created by `CreateJobObjectW`, and its guard, which will not drop, was its only
+            // other user.
+            unsafe { CloseHandle(job) };
+        }
+    }
+}
+
 impl Drop for JobGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.job` was created by `CreateJobObjectW` in `attach` and is closed once here.
-        unsafe { CloseHandle(self.job) };
+        // SAFETY: `self.job` was created by `CreateJobObjectW` and is closed once here.
+        unsafe {
+            // Closing the job ends its processes as well, but does not say with what exit code: 1, as for a
+            // leader ended on its own (`TerminateProcess`), is no success.
+            TerminateJobObject(self.job, 1);
+            CloseHandle(self.job);
+        }
     }
 }
 
@@ -258,16 +288,53 @@ mod tests {
         let drop_started = std::time::Instant::now();
         drop(guard);
         let exited = loop {
-            if child.0.try_wait().expect("try_wait").is_some() {
-                break true;
+            if let Some(status) = child.0.try_wait().expect("try_wait") {
+                break Some(status);
             }
             if drop_started.elapsed() >= std::time::Duration::from_secs(3) {
-                break false;
+                break None;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        assert!(exited, "child outlived JobGuard drop instead of being killed by KILL_ON_JOB_CLOSE");
+        let status = exited.expect("child outlived JobGuard drop instead of being killed by KILL_ON_JOB_CLOSE");
+        assert_eq!(status.code(), Some(1), "a child that was killed did not succeed");
 
         assert!(JobGuard::attach(0).is_none());
+    }
+
+    /// A broker that is itself ended drops no guard: Windows closes its handles, and that has to do.
+    #[test]
+    fn closing_the_last_handle_of_a_job_ends_its_processes() {
+        let mut child = ReapGuard(
+            std::process::Command::new("ping.exe")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn child"),
+        );
+        let guard = std::mem::ManuallyDrop::new(JobGuard::attach(child.0.id()).expect("attach job via pid"));
+        // SAFETY: the guard, which will not drop, is not used again, and nothing else has its handle.
+        assert_ne!(unsafe { CloseHandle(guard.raw()) }, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while child.0.try_wait().expect("try_wait").is_none() {
+            assert!(std::time::Instant::now() < deadline, "the child outlived its job");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_released_tree_lives_on() {
+        let mut child = ReapGuard(
+            std::process::Command::new("ping.exe")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn child"),
+        );
+        let tree = TreeGuard::attach(child.0.id()).expect("attach job via pid");
+        assert!(tree.owns(child.0.id()).expect("query job"));
+        tree.release();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(child.0.try_wait().expect("try_wait").is_none(), "releasing the tree ended it");
     }
 }

@@ -35,6 +35,9 @@ export class Selection {
   private anchorAt: CellPos | null = null
   private anchorAsked = 0
   private headAsked = 0
+  /** The broker's answers that will widen each end to its word or line, while they are awaited */
+  private anchorWidening: Promise<void> | null = null
+  private headWidening: Promise<void> | null = null
   private rev = 0
 
   constructor(
@@ -102,8 +105,9 @@ export class Selection {
     this.anchor = cell
     this.head = cell
     this.headAt = position
-    const anchor = (this.anchorAsked += 1)
-    const head = (this.headAsked += 1)
+    this.supersede()
+    const anchor = this.anchorAsked
+    const head = this.headAsked
     const widened = this.tryLocalWiden(position)
     if (widened) {
       this.anchor = widened
@@ -112,11 +116,15 @@ export class Selection {
       return
     }
     this.notify()
-    this.remoteWiden(position, (span) => {
+    // What was told of the change may have replaced the selection.
+    if (anchor !== this.anchorAsked) return
+    const widening = this.remoteWiden(position, (span) => {
       if (anchor === this.anchorAsked) this.anchor = span
       if (head === this.headAsked) this.head = span
       return anchor === this.anchorAsked || head === this.headAsked
     })
+    this.anchorWidening = widening
+    if (head === this.headAsked) this.headWidening = widening
   }
 
   /** Moves the far end of the selection to `position`. */
@@ -126,6 +134,7 @@ export class Selection {
     this.head = { start: position, end: position }
     this.headAt = position
     const head = (this.headAsked += 1)
+    this.headWidening = null
     const widened = this.tryLocalWiden(position)
     if (widened) {
       this.head = widened
@@ -133,7 +142,8 @@ export class Selection {
       return
     }
     this.notify()
-    this.remoteWiden(position, (span) => {
+    if (head !== this.headAsked) return
+    this.headWidening = this.remoteWiden(position, (span) => {
       if (head === this.headAsked) this.head = span
       return head === this.headAsked
     })
@@ -141,8 +151,7 @@ export class Selection {
 
   /** Selects exactly these cells, from start to end inclusive. */
   select(span: CellSpan): void {
-    this.anchorAsked += 1
-    this.headAsked += 1
+    this.supersede()
     this.granularity = 'cell'
     this.shape = 'linear'
     this.anchorAt = null
@@ -155,8 +164,7 @@ export class Selection {
   /** Clears selection state silently without invoking `changed`; returns whether a selection was cleared. */
   resetSilent(): boolean {
     if (!this.anchor) return false
-    this.anchorAsked += 1
-    this.headAsked += 1
+    this.supersede()
     this.anchor = null
     this.head = null
     this.headAt = null
@@ -177,9 +185,11 @@ export class Selection {
 
   /**
    * Synchronously extracts the selected text from cached `RowStore` rows when all lines are local,
-   * or returns `null` if an uncached scrollback line requires a broker RPC.
+   * or returns `null` if an uncached scrollback line requires a broker RPC, or the broker has yet to say
+   * which word or line is selected.
    */
   syncText(): string | null {
+    if (this.anchorWidening || this.headWidening) return null
     const clamped = this.clampedSpan()
     if (!clamped) return ''
     return clamped.rect
@@ -189,9 +199,15 @@ export class Selection {
 
   /**
    * Returns the selected text as written by the terminal: 0 ms local resolution when cached,
-   * otherwise a single broker RPC (`textOf` or `textOfRect`).
+   * otherwise a single broker RPC (`textOf` or `textOfRect`). A selection still being widened to whole words or
+   * lines is read once it is, and as empty if another replaces it first.
    */
   async text(): Promise<string> {
+    const anchor = this.anchorAsked
+    while (this.anchorWidening || this.headWidening) {
+      await Promise.all([this.anchorWidening, this.headWidening])
+      if (anchor !== this.anchorAsked) return ''
+    }
     const clamped = this.clampedSpan()
     if (!clamped) return ''
     const local = clamped.rect
@@ -235,6 +251,14 @@ export class Selection {
     return { rect: false, span: { start, end } }
   }
 
+  /** Lets go of every answer still awaited: what is selected is about to be something else. */
+  private supersede(): void {
+    this.anchorAsked += 1
+    this.headAsked += 1
+    this.anchorWidening = null
+    this.headWidening = null
+  }
+
   private notify(): void {
     this.rev += 1
     this.changed()
@@ -247,15 +271,22 @@ export class Selection {
       : localLineAt(this.store, position.line)
   }
 
-  private remoteWiden(position: CellPos, set: (span: CellSpan) => boolean): void {
-    if (this.granularity === 'cell' || this.store.epoch < 0) return
+  /** Asks the broker for the word or line at `position`, answering a promise that settles once it is `set`. */
+  private remoteWiden(position: CellPos, set: (span: CellSpan) => boolean): Promise<void> | null {
+    if (this.granularity === 'cell' || this.store.epoch < 0) return null
     const epoch = this.store.epoch
     const asked =
       this.granularity === 'word'
         ? this.source.wordAt(epoch, position)
         : this.source.lineAt(epoch, position.line)
-    void asked.then((span) => {
+    const widening: Promise<void> = asked.then((span) => {
+      done()
       if (span && this.store.epoch === epoch && set(span)) this.notify()
-    }, () => {})
+    }, () => done())
+    const done = () => {
+      if (this.anchorWidening === widening) this.anchorWidening = null
+      if (this.headWidening === widening) this.headWidening = null
+    }
+    return widening
   }
 }

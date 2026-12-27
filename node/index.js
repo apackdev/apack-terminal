@@ -11,10 +11,18 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
-/** Node's name for the platform this process runs on, which is how the platform packages are named */
-const PLATFORM = `${process.platform}-${process.arch}`;
+/**
+ * Whether this is an Intel build of Node that Rosetta runs on an Apple silicon Mac, where the arm64 broker runs too
+ * and no x64 one is built. Rosetta names the processor `VirtualApple`; an Intel Mac names an Intel one.
+ */
+const TRANSLATED =
+  process.platform === 'darwin' && process.arch === 'x64' && os.cpus().some(({ model }) => model.includes('Apple'));
+
+/** The platform whose broker this machine runs, in Node's names for it, which is how the platform packages are named */
+const PLATFORM = `${process.platform}-${TRANSLATED ? 'arm64' : process.arch}`;
 
 /** What the broker's binary is called on this platform */
 const BINARY_NAME = process.platform === 'win32' ? 'apack-terminal.exe' : 'apack-terminal';
@@ -38,7 +46,12 @@ function installed() {
     if (error && error.code === 'MODULE_NOT_FOUND') return undefined;
     throw error;
   }
-  return { manifest: JSON.parse(fs.readFileSync(manifestPath, 'utf8')), directory: path.dirname(manifestPath) };
+  return {
+    manifest: JSON.parse(fs.readFileSync(manifestPath, 'utf8')),
+    // Electron reads files inside an `.asar` archive, but the system starts no program from one: what was left
+    // unpacked for that is in the directory beside it
+    directory: path.dirname(manifestPath).replace(/\.asar(?=[\\/])/, '.asar.unpacked'),
+  };
 }
 
 /** The directory holding this platform's files, or `undefined` when its package is not installed */
@@ -54,11 +67,20 @@ function brokerBinaryPath() {
 }
 
 /**
- * The broker binary, or `undefined` when it is not installed: this platform has no package (none is built for it,
- * or the install skipped optional dependencies), or not every file its package lists is there. All of them,
- * since the Windows broker requires its bundled ConPTY (`conpty.dll` and `OpenConsole.exe`) beside the
- * executable and refuses to start without it.
+ * Whether this system's C library is one the package's binary can run on. The Linux broker needs glibc, and its
+ * package says so (`libc`), but an npm that doesn't read that field installs it on Alpine's musl as well.
  */
+function runsOnThisLibc(manifest) {
+  if (process.platform !== 'linux' || !Array.isArray(manifest.libc)) return true;
+  // The report otherwise looks up the name of every address this process is connected to, and waits for it
+  const { excludeNetwork } = process.report;
+  process.report.excludeNetwork = true;
+  const { glibcVersionRuntime } = process.report.getReport().header;
+  process.report.excludeNetwork = excludeNetwork;
+  return manifest.libc.includes(glibcVersionRuntime === undefined ? 'musl' : 'glibc');
+}
+
+/** Whether `file`, as a package's manifest lists it, is a regular file inside the package's `directory` */
 function isSafePackageFile(directory, file) {
   if (
     typeof file !== 'string' ||
@@ -82,9 +104,15 @@ function isSafePackageFile(directory, file) {
   }
 }
 
+/**
+ * The broker binary, or `undefined` when there is none to run: this platform has no package (none is built for it,
+ * or the install skipped optional dependencies), its binary needs another C library, or not every file its package
+ * lists is there. All of them, since the Windows broker requires its bundled ConPTY (`conpty.dll` and
+ * `OpenConsole.exe`) beside the executable and refuses to start without it.
+ */
 function brokerBinary() {
   const found = installed();
-  if (found === undefined) return undefined;
+  if (found === undefined || !runsOnThisLibc(found.manifest)) return undefined;
   const fallback = process.platform === 'win32' ? [BINARY_NAME, 'conpty.dll', 'OpenConsole.exe'] : [BINARY_NAME];
   const files = Array.isArray(found.manifest.files) ? found.manifest.files : fallback;
   if (!files.includes(BINARY_NAME)) return undefined;

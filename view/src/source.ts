@@ -30,12 +30,14 @@ import type {
   PointerAction,
   PointerInput,
   ProgressState,
+  RecordingState,
   ResizePolicy,
   Rgb24,
   SignalKind,
   SignalScope,
   StatusRecord,
   StatusState,
+  TextCursor,
   UnderlineKind,
   ViewModes,
   ViewportHint,
@@ -82,6 +84,7 @@ export type {
   PointerAction,
   PointerInput,
   ProgressState,
+  RecordingState,
   ResizePolicy,
   Rgb24,
   SessionSummary,
@@ -90,6 +93,7 @@ export type {
   SpawnSpec,
   StatusRecord,
   StatusState,
+  TextCursor,
   UnderlineKind,
   ViewModes,
   ViewportHint,
@@ -97,8 +101,8 @@ export type {
   WaitOutcome,
 }
 
-/** Default word delimiters used when a standalone mock source does not override `wordDelimiters`. */
-export const DEFAULT_WORD_DELIMITERS = " \t`'\"()[]{}<>:;,"
+/** The broker's default word delimiters, for a source that has none of its own to report. */
+export const DEFAULT_WORD_DELIMITERS = " \t\n\r`'\"()[]{}<>|;:,"
 
 /** Reassembled content-addressed image blob returned by `TerminalSource.getImageBlob`. */
 export interface ImageBlobData {
@@ -133,6 +137,7 @@ export interface SearchPatch {
 export type SessionEvent =
   | { readonly kind: 'title'; readonly title: string }
   | { readonly kind: 'bell' }
+  /** The program sets the clipboard, or clears it where `data` is empty. Whether it may is for the host to say. */
   | { readonly kind: 'clipboard'; readonly selection: string; readonly data: string }
   | { readonly kind: 'notification'; readonly title: string; readonly body: string }
   | { readonly kind: 'progress'; readonly state: ProgressState; readonly percent: number | null }
@@ -140,8 +145,23 @@ export type SessionEvent =
   | { readonly kind: 'programStatusCleared'; readonly id: string }
   | { readonly kind: 'commandStarted'; readonly record: CommandRecord }
   | { readonly kind: 'commandFinished'; readonly record: CommandRecord }
+  /**
+   * The shell is in another directory: a path where that is on the broker's machine, `file://host/path` where it is
+   * on another, and empty where there is none. Only a path is one to resolve relative paths against.
+   */
   | { readonly kind: 'cwdChanged'; readonly cwd: string }
-  | { readonly kind: 'exited'; readonly exitCode: number | null; readonly signal: string | null }
+  /** The recording stopped being written (`failed`: what the program prints is missing from it), or is again. */
+  | { readonly kind: 'recording'; readonly state: RecordingState }
+  | {
+      readonly kind: 'exited'
+      readonly exitCode: number | null
+      readonly signal: string | null
+      /**
+       * Processes still running when the session was ended: what outlived a hang-up or, after a kill, what the
+       * broker cannot kill. Empty for a shell that exited by itself.
+       */
+      readonly survivors: readonly number[]
+    }
   | { readonly kind: 'streamClosed'; readonly reason: string }
 
 /** Callbacks installed by `TerminalView` when attaching to a `TerminalSource`. */
@@ -171,7 +191,17 @@ export interface TerminalSource {
   /** Screen epoch of command coordinates delivered before the view's first frame, if known. */
   readonly initialCommandEpoch?: number | undefined
 
-  /** Registers the view's frame/search/event sink and starts delivery. Returns an unsubscribe fn. */
+  /**
+   * Whether the session is being recorded, from its last `recording` event. `undefined` until there is one:
+   * attaching does not say, and `SessionSummary.recording` does.
+   */
+  readonly recording?: RecordingState | undefined
+
+  /**
+   * Registers the view's frame/search/event sink and starts delivery. Returns an unsubscribe fn. Frames say
+   * what changed since the one before, so a sink that joins after the first is given the screen so far as a
+   * full sync before anything else.
+   */
   subscribe(
     sink: SourceSink,
     options?: { readonly manualAck?: boolean; readonly onSubscribed?: (unsubscribe: () => void) => void },
@@ -180,8 +210,12 @@ export interface TerminalSource {
   /** Acknowledges a painted frame sequence for end-to-end paint-paced credit replenishment. */
   ackFrame?(seq: number): void
 
-  /** Reports updated viewport geometry, visibility (`visible: false` pauses frames), and focus. */
-  sendViewportHint(hint: ViewportHint): void
+  /**
+   * Reports updated viewport geometry, visibility (`visible: false` pauses frames), and focus. `view` tells
+   * the views sharing a source apart: frames pause once none of them is visible, and one that hides leaves
+   * the size to those still showing.
+   */
+  sendViewportHint(hint: ViewportHint, view?: symbol): void
 
   /** Sends an explicit resize (used when session uses `explicitOverride` policy). */
   explicitResize?(size: GridSize, cellPx: CellPx): Promise<void>
@@ -198,7 +232,11 @@ export interface TerminalSource {
   /** Fetches uncached history rows `[fromLine, fromLine + count)` for `epoch`. */
   fetchRows(epoch: number, fromLine: number, count: number): Promise<readonly PackedRow[]>
 
-  /** Broker RPC fallbacks used ONLY when a selection/click crosses uncached history. */
+  /**
+   * Broker RPC fallbacks used ONLY when a selection/click crosses uncached history. Text comes whole or not
+   * at all: a source that reads it in pieces rejects if the screen changes between two of them, or if it is
+   * longer than the source allows.
+   */
   wordAt(epoch: number, pos: CellPos): Promise<CellSpan | null>
   lineAt(epoch: number, line: number): Promise<CellSpan | null>
   textOf(epoch: number, span: CellSpan): Promise<string>
@@ -237,7 +275,10 @@ export interface TerminalSource {
   /** Last result of this exact watch after the stream ends, including pushes missed while detached. */
   finalSearchFor?(reply: SearchSnapshot): SearchSnapshot | undefined
 
-  /** Fetches the bounded command history ring and recorded output for a command. */
+  /**
+   * Fetches the bounded command history ring, and the whole recorded output of a command or `null` when it
+   * is no longer known. Output is read as text is, whole or not at all.
+   */
   commands(): Promise<readonly CommandRecord[]>
   commandOutput?(commandId: number): Promise<string | null>
 

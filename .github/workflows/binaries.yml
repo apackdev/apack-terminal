@@ -29,6 +29,11 @@ name: binaries
 # the app could pin. `workflow_run` carries that run's conclusion and commit, so nothing here waits on or polls
 # CI; `ci-passed` reads both again, and refuses a commit `master` does not hold.
 #
+# **A release is a prerelease until it has been installed from.** Its packages name each other by the release's own
+# URLs, which only an install after publishing can try: `consume` does that on every platform, and `confirm` then takes
+# the mark off. One that keeps it failed there, or was never tried, and is not one to pin. Running the failed jobs
+# again is how it gets another try; its files never change.
+#
 # A dispatch builds a commit that has none, such as one from before this workflow. It is held to the same gate:
 # the commit must be on `master` and CI's latest completed run of it must have passed.
 on:
@@ -232,8 +237,8 @@ jobs:
   # **The npm packages, packed once from the files every platform built** (`node/release/pack.mjs`): one package per
   # platform holding that platform's files, `@apackdev/terminal` naming each of them by its URL on this commit's
   # release, and `@apackdev/terminal-view`. Packed on one runner so every platform's smoke installs the same bytes
-  # the release publishes. A commit from before the packages has no `node/release/pack.mjs`, and its release is
-  # published with the binaries' files alone
+  # the release publishes. A commit from before the packages has no `node/release/pack.mjs`, or one that knows no
+  # `--view`, and its release is published with the binaries' files alone
   package:
     needs: build
     runs-on: ubuntu-24.04
@@ -255,8 +260,8 @@ jobs:
           path: assets
       - id: pack
         run: |
-          if [ ! -f node/release/pack.mjs ]; then
-            echo "$COMMIT has no npm packages to pack"
+          if ! grep -qs -- --view node/release/pack.mjs; then
+            echo "$COMMIT is from before the npm packages a release holds"
             echo "packed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -322,7 +327,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
-      created: ${{ steps.publish.outputs.created }}
+      unconfirmed: ${{ steps.publish.outputs.unconfirmed }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -353,9 +358,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag="bin-$COMMIT"
-          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2> view.err); then
-            if [ "$draft" != true ]; then
+          if state=$(gh release view "$tag" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"' 2> view.err); then
+            if [ "${state% *}" != true ]; then
               echo "$tag is already published; leaving its files as they are"
+              echo "unconfirmed=${state#* }" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             echo "$tag is a draft a run before left; making it again"
@@ -365,8 +371,8 @@ jobs:
             exit 1
           fi
           gh release create "$tag" out/* --target "$COMMIT" --title "binaries for ${COMMIT:0:7}" \
-            --latest=false --notes "The broker's release build of $COMMIT for each platform the app ships, with SHA256SUMS and the notices its licenses ask a redistribution to carry, and its npm packages as .tgz files: install @apackdev/terminal by this release's URL for its tarball, which names this platform's package by its URL here. Pinned by apack, never replaced."
-          echo "created=true" >> "$GITHUB_OUTPUT"
+            --prerelease --latest=false --notes "The broker's release build of $COMMIT for each platform the app ships, with SHA256SUMS and the notices its licenses ask a redistribution to carry, and its npm packages as .tgz files: install @apackdev/terminal by this release's URL for its tarball, which names this platform's package by its URL here. Pinned by apack, never replaced."
+          echo "unconfirmed=true" >> "$GITHUB_OUTPUT"
 
   # **The packages as a consumer installs them: by the release's URL.** On each platform, a new project installs
   # `@apackdev/terminal` from this release, which installs this platform's package from its URL and no other, runs
@@ -374,7 +380,7 @@ jobs:
   consume:
     name: consume (${{ matrix.platform }})
     needs: [package, publish]
-    if: needs.publish.outputs.created == 'true' && needs.package.outputs.packed == 'true'
+    if: needs.publish.outputs.unconfirmed == 'true' && needs.package.outputs.packed == 'true'
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -402,3 +408,19 @@ jobs:
           rm -rf node_modules
           npm ci --no-audit --no-fund
           node ../node/release/smoke.mjs . --require-view
+
+  # Every platform installed the release's packages from it, or it has none to install
+  confirm:
+    needs: [package, publish, consume]
+    if: >-
+      !cancelled() && needs.publish.outputs.unconfirmed == 'true'
+      && (needs.consume.result == 'success' || needs.package.outputs.packed == 'false')
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "bin-$COMMIT" --prerelease=false --latest=false

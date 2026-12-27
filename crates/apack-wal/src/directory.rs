@@ -6,8 +6,10 @@
 //! - Refuses symbolic links and non-regular files at the recording root, `meta.apkm`, or segments.
 //! - Enforces single-writer exclusivity per canonical recording directory within the process, and
 //!   across processes with an exclusive OS lock on `<dir>/.lock` ([`lock_recording_dir`]).
-//! - Coordinates segment discovery + pinning with budget eviction under one registry lock so
-//!   $O(1)$ eviction never unlinks an open segment or races Windows delete-pending handles.
+//! - Coordinates segment discovery + pinning with budget eviction through one registry so
+//!   $O(1)$ eviction never unlinks an open segment or races Windows delete-pending handles. The
+//!   registry's lock, which every recording shares, is never held over disk I/O: a directory being
+//!   listed and a segment being changed are reserved instead.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, TryLockError};
@@ -58,18 +60,57 @@ pub fn parse_segment_id(name: &str) -> Option<u64> {
 }
 
 /// Validates that `dir` exists as a private, non-symlink directory (or creates it privately with
-/// `0o700` on Unix) WITHOUT touching or deleting any contents inside `dir`.
+/// `0o700` on Unix) WITHOUT touching or deleting any contents inside `dir`. Returns whether it was
+/// created.
 ///
 /// Callers opening a writer must acquire a [`WriterClaim`] BEFORE calling
 /// [`prepare_claimed_recording_dir`] so a concurrent writer cannot delete an in-flight `.meta.tmp-*`
 /// staging file before failing with [`WalError::AlreadyClaimed`].
-pub(crate) fn ensure_recording_dir(dir: &Path) -> Result<(), WalError> {
+pub(crate) fn ensure_recording_dir(dir: &Path) -> Result<bool, WalError> {
     let dir = normalize_dir_path(dir)?;
     match fs::symlink_metadata(&dir) {
-        Ok(meta) => verify_private_dir_meta(&meta, WalError::ForeignDirectory),
+        Ok(meta) => verify_private_dir_meta(&meta, WalError::ForeignDirectory).map(|()| false),
         Err(_) => {
             create_private_dir(&dir)?;
-            Ok(())
+            Ok(true)
+        }
+    }
+}
+
+/// Claims `dir` to be written with `claim`, creating it if need be, and says whether it was created. The
+/// writer that had it, which is waited for, can take it along: see [`CreatedDir`].
+pub(crate) fn claim_recording_dir(
+    dir: &Path,
+    mut claim: impl FnMut() -> Result<WriterClaim, WalError>,
+) -> Result<(bool, WriterClaim), WalError> {
+    let mut created = ensure_recording_dir(dir)?;
+    let claimed = match claim() {
+        // Gone before it could be claimed.
+        Err(WalError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+            created |= ensure_recording_dir(dir)?;
+            claim()?
+        }
+        claimed => claimed?,
+    };
+    created |= ensure_recording_dir(dir)?;
+    Ok((created, claimed))
+}
+
+/// A directory a writer created for its recording, deleted when this drops if nothing was recorded
+/// in it: a session that could not be started leaves no empty recording behind.
+#[derive(Debug)]
+pub(crate) struct CreatedDir(pub(crate) PathBuf);
+
+impl Drop for CreatedDir {
+    fn drop(&mut self) {
+        let own = [META_FILENAME, LOCK_FILENAME];
+        let is_own =
+            |entry: io::Result<fs::DirEntry>| entry.is_ok_and(|e| own.iter().any(|name| e.file_name() == *name));
+        if fs::read_dir(&self.0).is_ok_and(|mut entries| entries.all(is_own)) {
+            for name in own {
+                let _ = fs::remove_file(self.0.join(name));
+            }
+            let _ = fs::remove_dir(&self.0);
         }
     }
 }
@@ -207,6 +248,15 @@ pub fn write_meta_atomic(dir: &Path, meta: &RecordingMeta) -> Result<(), WalErro
     Ok(())
 }
 
+/// What was found of a file, or `None` if there is no such file.
+pub(crate) fn unless_missing<T>(found: io::Result<T>) -> io::Result<Option<T>> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// Discovers all canonical `seg-NNNNNN.apks` regular files in `dir`, sorted ascending by segment ID.
 pub fn discover_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, WalError> {
     verify_real_dir(dir)?;
@@ -219,7 +269,10 @@ pub fn discover_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, WalError> {
         };
         if let Some(seg_id) = parse_segment_id(name_str) {
             let path = entry.path();
-            let stat = fs::symlink_metadata(&path)?;
+            // Evicted by a writer in another process since the directory was read, if it is not there.
+            let Some(stat) = unless_missing(fs::symlink_metadata(&path))? else {
+                continue;
+            };
             if stat.file_type().is_symlink() {
                 return Err(WalError::SymlinkRefused);
             }
@@ -298,6 +351,28 @@ struct RegistryInner {
     active_writers: HashMap<PathBuf, Arc<WriterState>>,
     pinned_segments: HashMap<(PathBuf, u64), usize>,
     mutating_segments: HashSet<(PathBuf, u64)>,
+    /// Directories whose segments are being listed to be pinned, and by how many readers: no
+    /// segment in them may change until they are.
+    listed_dirs: HashMap<PathBuf, usize>,
+}
+
+impl RegistryInner {
+    /// Whether a reader holds the segment, or something is changing it already.
+    fn is_held(&self, key: &(PathBuf, u64)) -> bool {
+        self.pinned_segments.contains_key(key)
+            || self.mutating_segments.contains(key)
+            || self.listed_dirs.contains_key(&key.0)
+    }
+}
+
+/// Takes one from `counts[key]`, removing it at none.
+fn release_one<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, usize>, key: &K) {
+    if let Some(count) = counts.get_mut(key) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(key);
+        }
+    }
 }
 
 /// Shared in-process registry coordinating single-writer claims and reader segment pins.
@@ -315,6 +390,20 @@ impl Drop for MutateGuard {
     fn drop(&mut self) {
         let mut inner = self.registry.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         inner.mutating_segments.remove(&self.key);
+        self.registry.inner.1.notify_all();
+    }
+}
+
+/// Keeps every segment in a directory as it is while it is listed.
+struct ListGuard {
+    canonical: PathBuf,
+    registry: RecordingRegistry,
+}
+
+impl Drop for ListGuard {
+    fn drop(&mut self) {
+        let mut inner = self.registry.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        release_one(&mut inner.listed_dirs, &self.canonical);
         self.registry.inner.1.notify_all();
     }
 }
@@ -383,13 +472,13 @@ impl RecordingRegistry {
         self.discover_and_pin_with_timeout(dir, WRITER_SETTLE_TIMEOUT)
     }
 
-    fn wait_until_unmutated<'a>(
+    fn wait_while<'a>(
         &'a self,
         mut inner: std::sync::MutexGuard<'a, RegistryInner>,
         deadline: Instant,
-        mut is_mutating: impl FnMut(&RegistryInner) -> bool,
+        mut blocked: impl FnMut(&RegistryInner) -> bool,
     ) -> Result<std::sync::MutexGuard<'a, RegistryInner>, WalError> {
-        while is_mutating(&inner) {
+        while blocked(&inner) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(WalError::Timeout);
@@ -398,6 +487,11 @@ impl RecordingRegistry {
             inner = woken;
         }
         Ok(inner)
+    }
+
+    fn begin_listing(&self, inner: &mut RegistryInner, canonical: &Path) -> ListGuard {
+        *inner.listed_dirs.entry(canonical.to_path_buf()).or_insert(0) += 1;
+        ListGuard { canonical: canonical.to_path_buf(), registry: self.clone() }
     }
 
     pub(crate) fn discover_and_pin_with_timeout(
@@ -410,20 +504,23 @@ impl RecordingRegistry {
         for _ in 0..16 {
             let finishing = {
                 let inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-                let mut inner = self.wait_until_unmutated(inner, deadline, |i| {
-                    i.mutating_segments.iter().any(|(d, _)| d == &canonical)
-                })?;
+                let mut inner =
+                    self.wait_while(inner, deadline, |i| i.mutating_segments.iter().any(|(d, _)| d == &canonical))?;
                 if let Some(held) = inner.active_writers.get(&canonical)
                     && held.stage() != WriterStage::Recording
                 {
                     Arc::clone(held)
                 } else {
-                    let is_claimed = inner.active_writers.contains_key(&canonical);
+                    let _listing = self.begin_listing(&mut inner, &canonical);
+                    drop(inner);
                     let segments = discover_segments(dir)?;
                     let seg_ids: Vec<u64> = segments.iter().map(|(id, _)| *id).collect();
+                    let mut inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
                     for &seg_id in &seg_ids {
                         *inner.pinned_segments.entry((canonical.clone(), seg_id)).or_insert(0) += 1;
                     }
+                    let is_claimed = inner.active_writers.contains_key(&canonical);
+                    drop(inner);
                     return Ok(PinnedDiscovery {
                         segments,
                         is_claimed,
@@ -438,8 +535,8 @@ impl RecordingRegistry {
         Err(WalError::Timeout)
     }
 
-    /// Pins `(canonical_dir, seg_id)` if its file at `path` is still there, checked under the same
-    /// lock eviction unlinks under, so a segment pinned here cannot vanish until the guard drops.
+    /// Pins `(canonical_dir, seg_id)` if its file at `path` is still there, checked once it is
+    /// pinned, so a segment pinned here cannot vanish until the guard drops.
     /// `Ok(None)` when it has already been evicted; `Err(WalError::Timeout)` if a background
     /// mutation on `(canonical_dir, seg_id)` does not finish within [`WRITER_SETTLE_TIMEOUT`].
     pub(crate) fn pin_if_present(
@@ -461,20 +558,17 @@ impl RecordingRegistry {
         let key = (canonical_dir.to_path_buf(), seg_id);
         let deadline = Instant::now() + timeout;
         let inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut inner = self.wait_until_unmutated(inner, deadline, |i| i.mutating_segments.contains(&key))?;
-        match fs::symlink_metadata(path) {
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(WalError::Io(err)),
-        }
+        let mut inner = self.wait_while(inner, deadline, |i| i.mutating_segments.contains(&key))?;
         *inner.pinned_segments.entry(key).or_insert(0) += 1;
-        Ok(Some(PinGuard { canonical: canonical_dir.to_path_buf(), seg_ids: vec![seg_id], registry: self.clone() }))
+        drop(inner);
+        let pin = PinGuard { canonical: canonical_dir.to_path_buf(), seg_ids: vec![seg_id], registry: self.clone() };
+        Ok(unless_missing(fs::symlink_metadata(path))?.map(|_| pin))
     }
 
     fn try_begin_mutate(&self, canonical_dir: &Path, seg_id: u64) -> Option<MutateGuard> {
         let key = (canonical_dir.to_path_buf(), seg_id);
         let mut inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.pinned_segments.contains_key(&key) || inner.mutating_segments.contains(&key) {
+        if inner.is_held(&key) {
             return None;
         }
         inner.mutating_segments.insert(key.clone());
@@ -496,6 +590,24 @@ impl RecordingRegistry {
             return Ok(None);
         };
         mutate().map(Some)
+    }
+
+    /// [`Self::try_mutate_if_unpinned`], waiting until `deadline` for readers to let go of the
+    /// segment instead of giving up at once ([`WalError::Timeout`] past it).
+    pub(crate) fn mutate_once_unpinned<T>(
+        &self,
+        canonical_dir: &Path,
+        seg_id: u64,
+        deadline: Instant,
+        mutate: impl FnOnce() -> Result<T, WalError>,
+    ) -> Result<T, WalError> {
+        let key = (canonical_dir.to_path_buf(), seg_id);
+        let inner = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.wait_while(inner, deadline, |i| i.is_held(&key))?;
+        inner.mutating_segments.insert(key.clone());
+        drop(inner);
+        let _guard = MutateGuard { key, registry: self.clone() };
+        mutate()
     }
 
     /// Atomically checks whether `(canonical_dir, seg_id)` is unpinned and, if so, runs `unlink`
@@ -582,13 +694,80 @@ impl Drop for PinGuard {
     fn drop(&mut self) {
         let mut inner = self.registry.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         for &seg_id in &self.seg_ids {
-            let key = (self.canonical.clone(), seg_id);
-            if let Some(count) = inner.pinned_segments.get_mut(&key) {
-                *count -= 1;
-                if *count == 0 {
-                    inner.pinned_segments.remove(&key);
-                }
-            }
+            release_one(&mut inner.pinned_segments, &(self.canonical.clone(), seg_id));
         }
+        self.registry.inner.1.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_file_is_nothing_found() {
+        let failed = |kind: io::ErrorKind| unless_missing::<u8>(Err(kind.into())).map_err(|err| err.kind());
+        assert_eq!(failed(io::ErrorKind::NotFound), Ok(None));
+        assert_eq!(failed(io::ErrorKind::PermissionDenied), Err(io::ErrorKind::PermissionDenied));
+        assert_eq!(unless_missing(Ok(7)).unwrap(), Some(7));
+    }
+
+    #[test]
+    fn a_directory_being_listed_keeps_its_own_segments_and_no_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = RecordingRegistry::new();
+        let (listed, other) = (tmp.path().join("listed"), tmp.path().join("other"));
+        let begin = || {
+            let mut inner = registry.inner.0.lock().unwrap();
+            registry.begin_listing(&mut inner, &listed)
+        };
+        let (first, second) = (begin(), begin());
+
+        // The lock every recording shares is free meanwhile.
+        assert!(registry.try_unlink_if_unpinned(&other, 1, || Ok(())).unwrap());
+        assert!(!registry.try_unlink_if_unpinned(&listed, 1, || Ok(())).unwrap());
+        drop(first);
+        assert!(!registry.try_unlink_if_unpinned(&listed, 1, || Ok(())).unwrap(), "one reader is still listing");
+        drop(second);
+        assert!(registry.try_unlink_if_unpinned(&listed, 1, || Ok(())).unwrap());
+    }
+
+    #[test]
+    fn a_segment_changes_only_once_its_readers_let_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = RecordingRegistry::new();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join(segment_filename(1));
+        fs::write(&path, b"x").unwrap();
+        let pin = registry.pin_if_present(&dir, 1, &path).unwrap().unwrap();
+
+        let soon = Instant::now() + Duration::from_millis(20);
+        assert!(matches!(registry.mutate_once_unpinned(&dir, 1, soon, || Ok(())), Err(WalError::Timeout)));
+
+        let (waiting, started) = std::sync::mpsc::channel();
+        let changer = {
+            let (registry, dir) = (registry.clone(), dir.clone());
+            std::thread::spawn(move || {
+                waiting.send(()).unwrap();
+                let begun = Instant::now();
+                registry.mutate_once_unpinned(&dir, 1, begun + Duration::from_secs(10), || Ok(())).unwrap();
+                begun.elapsed()
+            })
+        };
+        started.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!changer.is_finished());
+        drop(pin);
+        assert!(changer.join().unwrap() < Duration::from_secs(5), "letting go wakes whoever waits for it");
+        assert!(registry.try_unlink_if_unpinned(&dir, 1, || Ok(())).unwrap(), "the reservation ends with the change");
+    }
+
+    #[test]
+    fn a_segment_that_is_gone_is_not_left_pinned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = RecordingRegistry::new();
+        let path = tmp.path().join(segment_filename(1));
+        assert!(registry.pin_if_present(tmp.path(), 1, &path).unwrap().is_none());
+        assert!(!registry.is_pinned(tmp.path(), 1));
     }
 }

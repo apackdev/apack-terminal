@@ -2,7 +2,8 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
 import { startLiveBrokerBridge, type LiveBrokerBridge } from './broker-bridge.ts'
-import { countMatchingPixels, countNonBackgroundPixels, decodePng } from './png.ts'
+import { LIGATURES, ligatureFont } from './ligature-font.ts'
+import { countMatchingPixels, countNonBackgroundPixels, decodePng, type DecodedPng } from './png.ts'
 
 const BG_RGB: readonly [number, number, number] = [10, 13, 18]
 
@@ -14,6 +15,10 @@ interface E2EHarnessApi {
     rows?: number
     widthPx?: number
     heightPx?: number
+    /** On every side of the element the view is mounted in, whose size stays as asked */
+    paddingPx?: number
+    /** A font file to load and draw with */
+    font?: { family: string; size: number; base64: string }
     scrollbackLimit?: number
     imageFiles?: boolean
     mac?: boolean
@@ -43,6 +48,8 @@ interface E2EHarnessApi {
     metrics: { cellWidth: number; cellHeight: number }
   } | null
   scrollTo(line: number): void
+  scrollBy(rows: number): void
+  hasEnded(): boolean
   follow(): void
   find(needle: string, matchCase?: boolean): Promise<number>
   copy(): Promise<{ ok: boolean; text: string }>
@@ -428,6 +435,142 @@ for (const mode of ['webgl2', 'canvas2d'] as const) {
       expect(pageErrors).toEqual([])
       await page.evaluate(() => window.__apackE2E.teardown())
     })
+
+    test('fits inside the padding of the element it is mounted in', async ({ page }) => {
+      await page.goto(bridge.baseUrl)
+      const mounted = await page.evaluate(
+        (m) =>
+          window.__apackE2E.mountLiveSession({
+            mode: m,
+            argv: ['/bin/sh', '-c', 'printf READY; sleep 60'],
+            widthPx: 500,
+            heightPx: 300,
+            paddingPx: 23,
+          }),
+        mode,
+      )
+      expect(mounted.painterKind).toBe(mode)
+      const { cellWidth, cellHeight } = mounted.metrics!
+      const size = { columns: Math.floor((500 - 46) / cellWidth), rows: Math.floor((300 - 46) / cellHeight) }
+      const stats = () => page.evaluate(() => window.__apackE2E.painterStats())
+      await expect.poll(async () => (await stats())?.lastFit).toMatchObject(size)
+      await expect.poll(async () => (await stats())?.canvasWidth).toBe(Math.round(size.columns * cellWidth))
+      const host = (await page.locator('#terminal-host').boundingBox())!
+      const canvas = (await page.locator('#terminal-host canvas').first().boundingBox())!
+      expect(canvas.x).toBeGreaterThanOrEqual(host.x + 23)
+      expect(canvas.y).toBeGreaterThanOrEqual(host.y + 23)
+      expect(canvas.x + canvas.width).toBeLessThanOrEqual(host.x + 500 - 23)
+      expect(canvas.y + canvas.height).toBeLessThanOrEqual(host.y + 300 - 23)
+    })
+
+    test('scrolls and copies the rows it holds after the program exits, and says which are lost', async ({ page }) => {
+      const script = [
+        'i=1',
+        'while [ $i -le 1500 ]; do printf "HIST_LINE_%04d\\r\\n" $i; i=$((i+1)); done',
+        'IFS= read -r _line',
+      ].join('\n')
+      await page.goto(bridge.baseUrl)
+      const mounted = await page.evaluate(
+        ({ m, sh }) => window.__apackE2E.mountLiveSession({ mode: m, argv: ['/bin/sh', '-c', sh], rows: 20 }),
+        { m: mode, sh: script },
+      )
+      const mirror = () => page.evaluate(() => window.__apackE2E.mirrorText())
+      await expect.poll(mirror, { timeout: 8000 }).toContain('HIST_LINE_1500')
+      await page.evaluate(() => window.__apackE2E.sendText('\n'))
+      await expect.poll(() => page.evaluate(() => window.__apackE2E.hasEnded())).toBe(true)
+
+      const lines = await page.evaluate(() => window.__apackE2E.visibleLines())
+      const row = lines.findIndex((line) => line.includes('HIST_LINE_1495'))
+      expect(row).toBeGreaterThanOrEqual(0)
+      const { cellWidth, cellHeight } = mounted.metrics!
+      const box = (await page.locator('#terminal-host canvas').first().boundingBox())!
+      const y = box.y + (row + 0.5) * cellHeight
+      await page.mouse.move(box.x + 0.5 * cellWidth, y)
+      await page.mouse.down()
+      await page.mouse.move(box.x + 13.5 * cellWidth, y + cellHeight, { steps: 4 })
+      await page.mouse.up()
+      expect(await page.evaluate(() => window.__apackE2E.copy())).toEqual({
+        ok: true,
+        text: 'HIST_LINE_1495\nHIST_LINE_1496',
+      })
+
+      await page.evaluate(() => window.__apackE2E.scrollTo(0))
+      await expect.poll(mirror).toContain('history unavailable')
+      await page.evaluate(() => window.__apackE2E.waitAnimationFrames(3))
+      const png = decodePng(await page.locator('#terminal-host canvas').first().screenshot())
+      expect(countNonBackgroundPixels(png, { x: 0, y: 0, w: png.width, h: cellHeight }, BG_RGB)).toBeGreaterThan(20)
+    })
+
+    test('draws each character of what a font has a ligature for on its own', async ({ page }) => {
+      const text = LIGATURES.map(({ pair }) => pair).join('')
+      await page.goto(bridge.baseUrl)
+      const mounted = await page.evaluate(
+        ({ m, font, sh }) =>
+          window.__apackE2E.mountLiveSession({
+            mode: m,
+            argv: ['/bin/sh', '-c', sh],
+            // Its characters are 9 pixels wide at this size, and only whole pixels are drawn a run at a time
+            font: { family: 'Ligature Test', size: 15, base64: font },
+          }),
+        // The cursor goes below, away from the text
+        { m: mode, font: ligatureFont().toString('base64'), sh: `printf '%s\\r\\n' '${text}'; sleep 60` },
+      )
+      expect(mounted.painterKind).toBe(mode)
+      expect(mounted.metrics!.cellWidth).toBe(9)
+      await expect.poll(() => page.evaluate(() => window.__apackE2E.mirrorText())).toContain(text)
+      await page.evaluate(() => window.__apackE2E.waitAnimationFrames(3))
+      const png = decodePng(await page.locator('#terminal-host canvas').first().screenshot())
+      const { cellWidth, cellHeight } = mounted.metrics!
+      const inkAround = (x: number) => countNonBackgroundPixels(png, { x: x - 1, y: 0, w: 2, h: cellHeight }, BG_RGB)
+      for (let column = 0; column < text.length; column += 1) {
+        expect(inkAround((column + 0.5) * cellWidth), `inside character ${column}`).toBeGreaterThan(5)
+        expect(inkAround((column + 1) * cellWidth), `after character ${column}`).toBe(0)
+      }
+    })
+  })
+}
+
+for (const ratio of [1, 1.25, 2]) {
+  test(`both painters draw rows on the same device pixels between two rows at a pixel ratio of ${ratio}`, async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({ viewport: { width: 900, height: 600 }, deviceScaleFactor: ratio })
+    const page = await context.newPage()
+    try {
+      // Bands of colour a row high, so that a row between two device pixels would show as blended edges
+      const script = [
+        'i=0',
+        'while [ $i -lt 60 ]; do',
+        '  printf "\\033[48;2;%d;0;200m    \\033[0m\\r\\n" $(( (i % 2) * 200 )); i=$((i+1))',
+        'done',
+        'printf DONE; sleep 60',
+      ].join('\n')
+      await page.goto(bridge.baseUrl)
+      const shots: DecodedPng[] = []
+      let cellWidth = 0
+      for (const mode of ['webgl2', 'canvas2d'] as const) {
+        const mounted = await page.evaluate(
+          ({ m, sh }) => window.__apackE2E.mountLiveSession({ mode: m, argv: ['/bin/sh', '-c', sh], rows: 20 }),
+          { m: mode, sh: script },
+        )
+        expect(mounted.painterKind).toBe(mode)
+        cellWidth = mounted.metrics!.cellWidth
+        await expect.poll(() => page.evaluate(() => window.__apackE2E.mirrorText())).toContain('DONE')
+        await page.evaluate(() => window.__apackE2E.scrollBy(-3.37))
+        await page.evaluate(() => window.__apackE2E.waitAnimationFrames(4))
+        shots.push(decodePng(await page.locator('#terminal-host canvas').first().screenshot()))
+      }
+      const column = (png: DecodedPng) => {
+        const x = Math.floor(2 * cellWidth * ratio)
+        const at = (y: number) => (y * png.width + x) * 4
+        return Array.from({ length: png.height }, (_, y) => png.rgba.slice(at(y), at(y) + 3).join())
+      }
+      const [webgl, canvas] = shots.map(column) as [string[], string[]]
+      expect(canvas).toEqual(webgl)
+      expect([...new Set(webgl)].sort()).toEqual(['0,0,200', '200,0,200'])
+    } finally {
+      await context.close()
+    }
   })
 }
 

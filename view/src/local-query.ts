@@ -62,7 +62,7 @@ const EMPTY_ROW: PackedRow = {
  * Returns the cached row for `line`, treating omitted blank active-screen lines (`>= firstActive`)
  * as empty non-wrapped rows so `fullSync` blank active lines never force a broker RPC fallback.
  */
-function resolveLocalRow(store: RowStore, line: number): PackedRow | undefined {
+export function resolveLocalRow(store: RowStore, line: number): PackedRow | undefined {
   if (store.isDoubted(line)) return undefined
   const found = store.row(line)
   if (found !== undefined) return found
@@ -73,7 +73,8 @@ function resolveLocalRow(store: RowStore, line: number): PackedRow | undefined {
 /**
  * Resolves the wrapped logical line containing `line` synchronously when every row of that wrapped
  * line (plus the preceding row to prove `start` is not a continuation) is cached. Returns `null`
- * if an uncached history boundary is encountered (requiring broker `lineAt` RPC).
+ * if an uncached history boundary is encountered (requiring broker `lineAt` RPC), except that history
+ * lost with the session ends the line there.
  */
 export function localLineAt(store: RowStore, line: number): CellSpan | null {
   if (line < store.oldest || line >= store.end || store.columns <= 0) return null
@@ -82,7 +83,11 @@ export function localLineAt(store: RowStore, line: number): CellSpan | null {
   let startLine = line
   while (startLine > store.oldest) {
     const prev = resolveLocalRow(store, startLine - 1)
-    if (prev === undefined) return null
+    if (prev === undefined) {
+      // Nobody can say how a line that was never loaded went on into this one, so it starts here.
+      if (store.isLost(startLine - 1)) break
+      return null
+    }
     if ((prev.flags & RowFlag.WRAPPED) === 0) break
     startLine -= 1
   }
@@ -92,8 +97,11 @@ export function localLineAt(store: RowStore, line: number): CellSpan | null {
     const cur = resolveLocalRow(store, endLine)
     if (cur === undefined) return null
     if ((cur.flags & RowFlag.WRAPPED) === 0) break
+    if (resolveLocalRow(store, endLine + 1) === undefined) {
+      if (store.isLost(endLine + 1)) break
+      return null
+    }
     endLine += 1
-    if (resolveLocalRow(store, endLine) === undefined) return null
   }
 
   return {
@@ -179,6 +187,19 @@ export function localWordAt(store: RowStore, pos: CellPos, wordDelimiters: strin
   }
 }
 
+/** The column after the cells of `row` that `text`, which its text starts with, is drawn in. */
+export function columnAfter(row: PackedRow, text: string): number {
+  let covered = 0
+  let col = 0
+  for (const cell of cellsOfRow(row)) {
+    covered += cell.col - col
+    if (covered >= text.length) break
+    covered += cell.text.length
+    col = cell.col + cell.width
+  }
+  return col
+}
+
 function sliceRowText(
   row: PackedRow,
   fromCol: number,
@@ -210,7 +231,7 @@ function sliceRowText(
 /**
  * Extracts linear selection text across `span` synchronously when every line in `[start.line, end.line]`
  * is cached in `store`. Joins wrapped lines without inserting `\n` and trims trailing whitespace on
- * non-wrapped lines. Returns `null` if any line in the span is missing from `store`.
+ * non-wrapped lines, as the broker does. Returns `null` if any line in the span is missing from `store`.
  */
 export function localTextOf(store: RowStore, span: CellSpan): string | null {
   if (span.start.line < store.oldest || span.end.line >= store.end) return null
@@ -221,10 +242,11 @@ export function localTextOf(store: RowStore, span: CellSpan): string | null {
     if (row === undefined) return null
     const fromCol = line === span.start.line ? span.start.col : 0
     const toCol = line === span.end.line ? span.end.col : maxCol
-    const wrapped = (row.flags & RowFlag.WRAPPED) !== 0 && line < span.end.line
+    // A row that is wrapped has its spaces kept where the selection reaches its end, the last row too.
+    const runsOn = (row.flags & RowFlag.WRAPPED) !== 0 && toCol === maxCol
     const skipWrapSpacer = (row.flags & RowFlag.WRAP_SPACER) !== 0 && toCol === maxCol
-    parts.push(sliceRowText(row, fromCol, toCol, !wrapped, skipWrapSpacer))
-    if (line < span.end.line && !wrapped) {
+    parts.push(sliceRowText(row, fromCol, toCol, !runsOn, skipWrapSpacer))
+    if (line < span.end.line && !runsOn) {
       parts.push('\n')
     }
   }

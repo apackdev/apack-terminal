@@ -12,11 +12,11 @@ use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::io;
 #[cfg(unix)]
-use std::io::{IoSlice, Read};
+use std::io::{IoSlice, Read, Write};
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, TryLockError, mpsc};
 use std::time::{Duration, Instant};
 
 use apack_core::broker::{
@@ -28,16 +28,15 @@ use apack_core::lease::ConnId;
 use apack_core::time::TimestampMs;
 #[cfg(unix)]
 use apack_os::pty_poller::{Interest, PollEvent, PollToken, PtyPoller};
-use apack_os::transport::SocketHold;
+use apack_os::transport::{Listener, SocketHold};
 #[cfg(unix)]
 use apack_os::transport::{
     hang_up, is_fd_exhaustion_error, listener_fd, set_listener_nonblocking, set_stream_nonblocking, stream_fd,
     verify_peer_is_current_user, write_vectored_some,
 };
-use apack_proto::messages::{BrokerMsg, ClientMsg, FrameUpdate, SessionSummary};
+use apack_proto::messages::{BrokerMsg, ClientMsg, FrameUpdate, SessionSummary, SpawnSpec};
 use apack_proto::types::{ErrorCode, NonZeroStreamId, RequestId, SessionId, StreamId};
 use apack_vt_ghostty::ImageStore;
-use interprocess::local_socket::Listener;
 #[cfg(unix)]
 use interprocess::local_socket::Stream;
 #[cfg(unix)]
@@ -75,6 +74,15 @@ pub(crate) const MAX_PENDING_WAITS_PER_CONN: usize = 1_024;
 /// so bulk RPC bursts (`FetchRows`, `GetImageBlob`, etc.) can never reject typing with `Busy`.
 pub(crate) const MAX_INFLIGHT_INPUT_CMDS_PER_CONN: usize = 1_024;
 
+/// Most bytes of request payload one connection may have queued or executing in shards at once
+/// (`16 MiB`), counted apart for interactive input as the commands are. One request of the largest size
+/// always fits.
+pub(crate) const MAX_INFLIGHT_BYTES_PER_CONN: usize = 16_777_216;
+
+/// Most time a closing connection gets to read its last replies, however steadily it reads (`5 min`):
+/// enough for a full outbound queue over a slow link.
+pub(crate) const MAX_CLOSING_TIME: Duration = Duration::from_secs(300);
+
 /// Backoff duration after `accept()` hits `EMFILE`/`ENFILE` before re-arming the Unix listener.
 #[cfg(unix)]
 const ACCEPT_EMFILE_BACKOFF: Duration = Duration::from_millis(50);
@@ -95,6 +103,22 @@ pub(crate) fn is_interactive_input_msg(msg: &ClientMsg) -> bool {
             | ClientMsg::Focus { .. }
             | ClientMsg::ViewportHint(_)
     )
+}
+
+/// Bytes a stream request carries for its session, which stay in memory until the shard has run it.
+pub(crate) fn request_payload_bytes(msg: &ClientMsg) -> usize {
+    match msg {
+        ClientMsg::Write { data } => data.len(),
+        ClientMsg::Text { text } | ClientMsg::Paste { text, .. } => text.len(),
+        _ => 0,
+    }
+}
+
+/// Bytes of text a spawn request carries.
+pub(crate) fn spawn_payload_bytes(spec: &SpawnSpec) -> usize {
+    let env = spec.env.iter().flat_map(|(name, value)| [name, value]);
+    let paths = [&spec.cwd, &spec.record_dir, &spec.restore_from].into_iter().flatten();
+    spec.argv.iter().chain(env).chain(paths).map(String::len).sum()
 }
 
 #[cfg(unix)]
@@ -168,9 +192,20 @@ pub(crate) fn advance_write_queue(queue: &mut VecDeque<(Vec<u8>, usize)>, mut wr
     }
 }
 
-/// Picks the index of the shard with the lowest active session count.
-pub(crate) fn pick_least_loaded_shard(shards: &[ShardHandle]) -> usize {
-    shards.iter().enumerate().min_by_key(|(_, s)| s.session_load()).map_or(0, |(idx, _)| idx)
+/// A session placed on a shard that has not yet reported it registered or failed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StartingSession {
+    pub(crate) shard_idx: usize,
+    /// What its [`BrokerAction::SpawnSession`] carried, for [`BrokerCore::register_spawned_session`].
+    pub(crate) teardowns: u64,
+}
+
+/// Picks the shard with the fewest sessions, those still starting on it included.
+pub(crate) fn pick_least_loaded_shard(shards: &[ShardHandle], starting: &HashMap<SessionId, StartingSession>) -> usize {
+    let load = |idx: usize, shard: &ShardHandle| {
+        shard.session_load().saturating_add(starting.values().filter(|s| s.shard_idx == idx).count())
+    };
+    shards.iter().enumerate().min_by_key(|(idx, shard)| load(*idx, shard)).map_or(0, |(idx, _)| idx)
 }
 
 /// What a failed `accept()` means for the listener.
@@ -227,27 +262,20 @@ pub(crate) fn start_grace_expired(ever_connected: bool, grace_passed: bool, no_c
     !ever_connected && grace_passed && no_connections
 }
 
-/// Computes the next reactor poll/condvar wait duration from deadlines, start grace, and shutdown.
+/// How long the reactor may sleep: until the first of the core's timers, the end of the start grace and
+/// `transport_wait`, or (`None`) until it is woken. Everything else it acts on wakes it.
 pub(crate) fn reactor_wait_timeout(
     next_deadline: Option<TimestampMs>,
     now: TimestampMs,
     ever_connected: bool,
     start_grace_rem: Duration,
-    shutting_down: bool,
-) -> Duration {
-    let mut timeout = Duration::from_secs(1);
-    if let Some(dl) = next_deadline {
-        timeout = timeout.min(Duration::from_millis(dl.saturating_sub(now)));
-    }
+    transport_wait: Option<Duration>,
+) -> Option<Duration> {
+    let timer = next_deadline.map(|dl| Duration::from_millis(dl.saturating_sub(now)));
     // Once the grace has passed, what ends it is a connection closing (an event), not a timer: a
     // zero wait here would spin while a client keeps its connection open.
-    if !ever_connected && !start_grace_rem.is_zero() {
-        timeout = timeout.min(start_grace_rem);
-    }
-    if shutting_down {
-        timeout = timeout.min(Duration::from_millis(25));
-    }
-    timeout
+    let start_grace = (!ever_connected && !start_grace_rem.is_zero()).then_some(start_grace_rem);
+    [timer, start_grace, transport_wait].into_iter().flatten().min()
 }
 
 /// Computes the hard shutdown drain deadline (`now + kill_escalate_after + 5s`).
@@ -274,12 +302,29 @@ pub(crate) fn should_graceful_drain_unix(reason: CloseReason, drained_len: usize
     matches!(reason, CloseReason::ClientFin) || drained_len != 0 || has_final
 }
 
-pub(crate) fn should_fast_poll(shutting_down: bool, has_draining: bool) -> bool {
-    shutting_down || has_draining
+/// When a closing connection is hung up on although its peer has not read its last replies: once it has
+/// taken nothing for the drain timeout, and at the latest [`MAX_CLOSING_TIME`] after the close.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClosingDeadline {
+    idle_timeout: Duration,
+    latest: Instant,
+    pub(crate) at: Instant,
 }
 
-pub(crate) fn drain_deadline_expired(now: Instant, deadline: Instant) -> bool {
-    now >= deadline
+impl ClosingDeadline {
+    pub(crate) fn new(now: Instant, idle_timeout: Duration) -> Self {
+        let latest = now + MAX_CLOSING_TIME;
+        Self { idle_timeout, latest, at: latest.min(now + idle_timeout) }
+    }
+
+    /// The peer took more bytes at `now`.
+    pub(crate) fn progressed(&mut self, now: Instant) {
+        self.at = self.latest.min(now + self.idle_timeout);
+    }
+
+    pub(crate) fn expired(&self, now: Instant) -> bool {
+        now >= self.at
+    }
 }
 
 /// Returns `true` when the unauthenticated pre-auth connection pool has headroom for another client.
@@ -297,6 +342,15 @@ pub(crate) fn can_accept_unix_conn(shutting_down: bool, active_conns: usize, pee
 #[cfg(unix)]
 pub(crate) fn write_queue_can_pull(chunks: usize, bytes: usize) -> bool {
     chunks < MAX_WRITEV_IOVS && bytes < WRITE_QUEUE_HIGH_WATER
+}
+
+/// The wire bytes telling a client that no further connection is taken.
+#[cfg(unix)]
+fn too_many_connections() -> Vec<u8> {
+    let mut wire = Vec::new();
+    let refusal = BrokerMsg::Error { code: ErrorCode::ResourceLimit, message: String::from("too many connections") };
+    refusal.encode_to_frame(StreamId::CONTROL, RequestId::PUSH, &mut wire).expect("a short error encodes");
+    wire
 }
 
 /// Removes all pending `ListSessions` entries belonging to `conn`.
@@ -321,8 +375,8 @@ pub(crate) fn drain_events_bounded<T>(rx: &mpsc::Receiver<T>, limit: usize, mut 
 }
 
 /// Clamps the reactor poll wait to `Duration::ZERO` when a bounded channel drain hit its per-turn cap.
-pub(crate) fn clamp_reactor_wait(wait_for: Duration, hit_cap: bool) -> Duration {
-    if hit_cap { Duration::ZERO } else { wait_for }
+pub(crate) fn clamp_reactor_wait(wait_for: Option<Duration>, hit_cap: bool) -> Option<Duration> {
+    if hit_cap { Some(Duration::ZERO) } else { wait_for }
 }
 
 /// Reactor-parked stalled view frame for one attachment, bounded by `BrokerCore`'s `MemoryBudget`.
@@ -413,13 +467,17 @@ pub(crate) struct PendingList {
 struct DrainingUnixConn {
     stream: Stream,
     write_queue: VecDeque<(Vec<u8>, usize)>,
-    deadline: Instant,
+    deadline: ClosingDeadline,
 }
 
 #[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DrainProgress {
     Done,
-    WouldBlock,
+    /// More is queued than the peer or this turn takes; `written` bytes went out.
+    Pending {
+        written: usize,
+    },
     Closed,
 }
 
@@ -442,7 +500,7 @@ fn drain_unix_queue_bounded(
             return DrainProgress::Done;
         }
         if written_total >= max_bytes || calls >= max_calls {
-            return DrainProgress::WouldBlock;
+            return DrainProgress::Pending { written: written_total };
         }
         let slices: Vec<IoSlice<'_>> =
             queue.iter().take(MAX_WRITEV_IOVS).map(|(buf, off)| IoSlice::new(&buf[*off..])).collect();
@@ -454,7 +512,7 @@ fn drain_unix_queue_bounded(
                 advance_write_queue(queue, written);
             }
             Err(err) => match classify_nonblocking_err(&err) {
-                NonBlockErr::WouldBlock => return DrainProgress::WouldBlock,
+                NonBlockErr::WouldBlock => return DrainProgress::Pending { written: written_total },
                 NonBlockErr::Interrupted => continue,
                 NonBlockErr::Fatal => return DrainProgress::Closed,
             },
@@ -515,6 +573,10 @@ pub(crate) struct ConnState {
     pub(crate) inflight_shard_cmds: Arc<AtomicUsize>,
     /// Number of interactive UI input commands (`Key`/`Text`/`Pointer`/`Focus`/`ViewportHint`) in flight.
     pub(crate) inflight_input_cmds: Arc<AtomicUsize>,
+    /// Request payload bytes held by the commands counted in `inflight_shard_cmds`.
+    pub(crate) inflight_shard_bytes: Arc<AtomicUsize>,
+    /// Request payload bytes held by the commands counted in `inflight_input_cmds`.
+    pub(crate) inflight_input_bytes: Arc<AtomicUsize>,
     /// Number of registered `Wait`s from this connection not yet answered.
     pub(crate) pending_waits: Arc<AtomicUsize>,
     /// Set once `ClientFin` arrived while in-flight shard commands were still pending.
@@ -558,15 +620,18 @@ impl ReactorWake {
 
 /// Runs the Control & Transport Reactor on the calling thread until shutdown or idle teardown.
 ///
+/// `on_ready` is given the reactor's wake handle once the broker is able to serve. If it fails, the broker
+/// shuts down and its error is returned.
+///
 /// Parameter order (`hold` declared before `listener`) is load-bearing on Unix: on any early `?`
 /// error before `ReactorState` is constructed, reverse-order parameter drop destroys `listener`
-/// (`ReclaimGuard::drop` -> `unlink`) strictly while `hold` (`flock`) is still locked.
+/// (which unlinks its socket) strictly while `hold` (`flock`) is still locked.
 pub(crate) fn run_control_reactor(
     config: BrokerConfig,
     hold: SocketHold,
     listener: Listener,
     shutdown_flag: Arc<AtomicBool>,
-    on_wake_ready: impl FnOnce(ReactorWake),
+    on_ready: impl FnOnce(ReactorWake) -> io::Result<()>,
 ) -> io::Result<()> {
     #[cfg(unix)]
     set_listener_nonblocking(&listener, true)?;
@@ -585,8 +650,6 @@ pub(crate) fn run_control_reactor(
         let wake = ReactorWake { cond: Arc::clone(&cond) };
         (cond, wake)
     };
-
-    on_wake_ready(reactor_wake.clone());
 
     let (reactor_tx, reactor_rx) = mpsc::channel::<ReactorEvent>();
     let image_store = Arc::new(Mutex::new(ImageStore::default()));
@@ -627,6 +690,7 @@ pub(crate) fn run_control_reactor(
         core: BrokerCore::with_queue_cap(config.auth, config.max_queue_bytes),
         shards,
         image_store,
+        image_store_bytes: 0,
         conns: HashMap::new(),
         flushing_conns: HashSet::new(),
         next_conn_id: 1,
@@ -634,7 +698,7 @@ pub(crate) fn run_control_reactor(
         next_list_id: 1,
         session_shard: HashMap::new(),
         session_kept: HashMap::new(),
-        pending_spawns: 0,
+        starting: HashMap::new(),
         pending_lists: HashMap::new(),
         ever_connected: false,
         started_at: Instant::now(),
@@ -648,6 +712,7 @@ pub(crate) fn run_control_reactor(
         #[cfg(unix)]
         listener: Some(listener),
         hold: Some(hold),
+        #[cfg(windows)]
         socket_path: config.socket_path.clone(),
         #[cfg(unix)]
         poller,
@@ -672,6 +737,11 @@ pub(crate) fn run_control_reactor(
         #[cfg(windows)]
         draining_win: HashMap::new(),
     };
+
+    let ready = on_ready(reactor_wake);
+    if ready.is_err() {
+        state.begin_shutdown();
+    }
 
     #[cfg(unix)]
     let mut poll_events = Vec::with_capacity(64);
@@ -726,18 +796,7 @@ pub(crate) fn run_control_reactor(
             break;
         }
 
-        let wait_for = reactor_wait_timeout(
-            state.core.next_deadline(),
-            now,
-            state.ever_connected,
-            state.start_grace.saturating_sub(state.started_at.elapsed()),
-            should_fast_poll(state.shutting_down, state.has_draining_conns()),
-        );
-        #[cfg(unix)]
-        let wait_for = match state.accept_backoff_until {
-            Some(until) => wait_for.min(until.saturating_duration_since(Instant::now())),
-            None => wait_for,
-        };
+        let wait_for = state.wait_timeout(now);
         let wait_for = clamp_reactor_wait(wait_for, hit_shard_event_cap);
         #[cfg(unix)]
         let wait_for = clamp_reactor_wait(wait_for, hit_unix_accept_cap);
@@ -748,7 +807,7 @@ pub(crate) fn run_control_reactor(
         {
             poll_events.clear();
             hit_unix_accept_cap = false;
-            let polled = state.poller.poll(&mut poll_events, Some(wait_for));
+            let polled = state.poller.poll(&mut poll_events, wait_for);
             if polled.is_ok() {
                 // Start a fresh turn right after `poller.poll()` returns so `POLLOUT` wakeups are
                 // never discarded by a `TurnWriteBudget` already exhausted during pre-poll events.
@@ -780,7 +839,7 @@ pub(crate) fn run_control_reactor(
     }
     // Give healthy closing WAL workers a bounded window to finish their final segment seal on
     // broker shutdown without ever hanging on stalled storage (e.g. disconnected NFS/USB).
-    let _ = wal_reaper.drain_bounded(Duration::from_secs(2));
+    let recorded = finish_recordings(&wal_reaper, Duration::from_secs(2));
     #[cfg(windows)]
     {
         // Idempotent fallback if the loop exited without running `begin_shutdown()`.
@@ -792,13 +851,29 @@ pub(crate) fn run_control_reactor(
         );
     }
 
-    Ok(())
+    ready.and(recorded)
+}
+
+/// Waits up to `bound` for the recordings still being written out, and says how many were not done.
+pub(crate) fn finish_recordings(wal_reaper: &apack_wal::WalReaper, bound: Duration) -> io::Result<()> {
+    let _ = wal_reaper.drain_bounded(bound);
+    match wal_reaper.pending_count() {
+        0 => Ok(()),
+        left => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "the last output of {left} recording(s) was still being written out after {bound:?}, and may be lost"
+            ),
+        )),
+    }
 }
 
 pub(crate) struct ReactorState {
     pub(crate) core: BrokerCore,
     shards: Vec<ShardHandle>,
     image_store: Arc<Mutex<ImageStore>>,
+    /// Bytes the image store held when it was last read.
+    image_store_bytes: u64,
     pub(crate) conns: HashMap<ConnId, ConnState>,
     pub(crate) flushing_conns: HashSet<ConnId>,
     next_conn_id: u64,
@@ -806,7 +881,7 @@ pub(crate) struct ReactorState {
     next_list_id: u64,
     session_shard: HashMap<SessionId, usize>,
     session_kept: HashMap<SessionId, bool>,
-    pending_spawns: usize,
+    starting: HashMap<SessionId, StartingSession>,
     pending_lists: HashMap<u64, PendingList>,
     pub(crate) ever_connected: bool,
     started_at: Instant,
@@ -821,6 +896,7 @@ pub(crate) struct ReactorState {
     listener: Option<Listener>,
     #[allow(dead_code)]
     hold: Option<SocketHold>,
+    #[cfg(windows)]
     socket_path: String,
     #[cfg(unix)]
     poller: PtyPoller,
@@ -867,14 +943,32 @@ impl ReactorState {
     fn should_exit(&self) -> bool {
         reactor_should_exit(
             self.shutting_down,
-            all_sessions_drained(self.session_shard.is_empty(), self.pending_spawns),
+            all_sessions_drained(self.session_shard.is_empty(), self.starting.len()),
             Instant::now(),
             self.shutdown_deadline,
         )
     }
 
     fn has_live_work(&self) -> bool {
-        self.core.has_active_broker_lease() || !self.session_shard.is_empty() || self.pending_spawns > 0
+        self.core.has_active_broker_lease() || !self.session_shard.is_empty() || !self.starting.is_empty()
+    }
+
+    /// [`reactor_wait_timeout`] for this reactor's state.
+    fn wait_timeout(&self, now: TimestampMs) -> Option<Duration> {
+        #[cfg(unix)]
+        let closing = self.draining_unix.values().map(|d| d.deadline.at);
+        #[cfg(windows)]
+        let closing = self.draining_win.values().map(|d| d.deadline.at);
+        let transport = closing.chain(self.shutdown_deadline);
+        #[cfg(unix)]
+        let transport = transport.chain(self.accept_backoff_until);
+        reactor_wait_timeout(
+            self.core.next_deadline(),
+            now,
+            self.ever_connected,
+            self.start_grace.saturating_sub(self.started_at.elapsed()),
+            transport.min().map(|at| at.saturating_duration_since(Instant::now())),
+        )
     }
 
     /// [`start_grace_expired`] for this reactor's state (never shuts down while a kept session,
@@ -904,13 +998,15 @@ impl ReactorState {
         #[cfg(unix)]
         {
             let now = Instant::now();
-            let expired: Vec<PollToken> = self
-                .draining_unix
-                .iter()
-                .filter_map(|(&tok, d)| if drain_deadline_expired(now, d.deadline) { Some(tok) } else { None })
-                .collect();
+            let expired: Vec<PollToken> =
+                self.draining_unix.iter().filter_map(|(&tok, d)| d.deadline.expired(now).then_some(tok)).collect();
             for tok in expired {
-                if let Some(d) = self.draining_unix.remove(&tok) {
+                // A peer that reads slowly need not have shown up as an event: Linux reports a socket
+                // writable only once most of its buffer is free.
+                self.poll_draining_unix(tok);
+                if self.draining_unix.get(&tok).is_some_and(|d| d.deadline.expired(now))
+                    && let Some(d) = self.draining_unix.remove(&tok)
+                {
                     let _ = self.poller.deregister(tok);
                     let _ = hang_up(&d.stream);
                     self.maybe_resume_unix_accept(true, now);
@@ -932,10 +1028,9 @@ impl ReactorState {
         self.shutdown_flag.store(true, Ordering::Release);
         #[cfg(unix)]
         {
-            // Unlink the socket path while still holding `SocketHold`, then close the listener and
-            // drop `SocketHold` immediately so a replacement broker can bind without waiting for
-            // our old sessions to finish draining (preventing `HELD_EXIT` starvation).
-            let _ = std::fs::remove_file(&self.socket_path);
+            // Drop the listener, which unlinks its socket, while still holding `SocketHold`, then drop
+            // `SocketHold` immediately so a replacement broker can bind without waiting for our old
+            // sessions to finish draining (preventing `HELD_EXIT` starvation).
             let _ = self.poller.deregister(LISTENER_TOKEN);
             self.listener = None;
             self.hold = None;
@@ -979,13 +1074,23 @@ impl ReactorState {
         SessionId::new(id).expect("non-zero session id")
     }
 
+    /// Picks the shard a new session starts on, and counts it there until the shard reports back.
+    fn place_session(&mut self, teardowns: u64) -> (SessionId, usize) {
+        let session_id = self.alloc_session_id();
+        let shard_idx = pick_least_loaded_shard(&self.shards, &self.starting);
+        self.starting.insert(session_id, StartingSession { shard_idx, teardowns });
+        (session_id, shard_idx)
+    }
+
     fn alloc_list_id(&mut self) -> u64 {
         let id = self.next_list_id;
         self.next_list_id = self.next_list_id.wrapping_add(1).max(1);
         id
     }
 
-    /// Reads lock-free per-shard telemetry atomics into `BrokerCore` before serving client requests.
+    /// Reads the shards' telemetry into `BrokerCore` before it serves client requests, without waiting for
+    /// the image store: a shard may be hashing a large image under its lock, and every client's input
+    /// would wait with this. The size read last stands in then.
     pub(crate) fn sync_shard_telemetry(&mut self) {
         let mut scrollback_bytes = 0u64;
         let mut total_pty_bytes = 0u64;
@@ -994,7 +1099,12 @@ impl ReactorState {
             scrollback_bytes = scrollback_bytes.saturating_add(sb);
             total_pty_bytes = total_pty_bytes.saturating_add(pty);
         }
-        let image_store_bytes = self.image_store.lock().unwrap_or_else(|e| e.into_inner()).used_bytes() as u64;
+        match self.image_store.try_lock() {
+            Ok(store) => self.image_store_bytes = store.used_bytes() as u64,
+            Err(TryLockError::Poisoned(store)) => self.image_store_bytes = store.into_inner().used_bytes() as u64,
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let image_store_bytes = self.image_store_bytes;
         self.core.update_shard_telemetry(ShardTelemetry { scrollback_bytes, image_store_bytes, total_pty_bytes });
     }
 
@@ -1028,7 +1138,12 @@ impl ReactorState {
         let done = match self.draining_unix.get_mut(&token) {
             Some(d) => match drain_unix_queue_nonblocking(&mut d.stream, &mut d.write_queue) {
                 DrainProgress::Done | DrainProgress::Closed => true,
-                DrainProgress::WouldBlock => drain_deadline_expired(Instant::now(), d.deadline),
+                DrainProgress::Pending { written } => {
+                    if written != 0 {
+                        d.deadline.progressed(Instant::now());
+                    }
+                    false
+                }
             },
             None => false,
         };
@@ -1078,13 +1193,18 @@ impl ReactorState {
             }
             attempts += 1;
             match listener.accept() {
-                Ok(stream) => {
+                Ok(mut stream) => {
                     let peer_ok = matches!(verify_peer_is_current_user(&stream), Ok(true));
                     let nonblock_ok = set_stream_nonblocking(&stream, true).is_ok();
                     let active_total = self.conns.len().saturating_add(self.draining_unix.len());
                     if !can_accept_unix_conn(self.shutting_down, active_total, peer_ok, nonblock_ok)
                         || !can_accept_pre_auth_conn(self.core.pre_auth_connection_count())
                     {
+                        // Told only to this user's own clients, and never waited for: an empty socket
+                        // buffer takes it whole.
+                        if !self.shutting_down && peer_ok && nonblock_ok {
+                            let _ = stream.write(&too_many_connections());
+                        }
                         let _ = hang_up(&stream);
                         continue;
                     }
@@ -1114,6 +1234,8 @@ impl ReactorState {
                             queued_frame_streams: HashMap::new(),
                             inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
                             inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                            inflight_shard_bytes: Arc::new(AtomicUsize::new(0)),
+                            inflight_input_bytes: Arc::new(AtomicUsize::new(0)),
                             pending_waits: Arc::new(AtomicUsize::new(0)),
                             fin_pending: Arc::new(AtomicBool::new(false)),
                         },
@@ -1487,21 +1609,28 @@ impl ReactorState {
         }
     }
 
-    /// Evicts `Pacer`-stalled `StalledFrame::Buffered` frames (belonging to paused/unacked sibling
-    /// tabs) into lightweight `DeferredResync` markers so a foreground tab never freezes behind a
-    /// paused background tab's parked frame bytes.
-    fn evict_pacer_buffered_stalled_frames(&mut self, conn: ConnId, needed_bytes: usize) -> Vec<StreamAttachmentId> {
+    /// Turns parked frames of `conn` into lightweight `DeferredResync` markers, `only` those stalled for
+    /// that reason if given, until `needed_bytes` and the control reserve fit its budget. Returns the
+    /// attachments they belong to.
+    fn evict_stalled_frames(
+        &mut self,
+        conn: ConnId,
+        needed_bytes: usize,
+        only: Option<FrameStallReason>,
+    ) -> Vec<StreamAttachmentId> {
         let max_queue_bytes = self.core.max_queue_bytes();
         let reserve = apack_core::flow::MemoryBudget::control_reserve(max_queue_bytes);
         let target = needed_bytes.saturating_add(reserve).min(max_queue_bytes);
+        let evictable = |sf: &StalledFrame| {
+            matches!(sf, StalledFrame::Buffered { .. }) && only.is_none_or(|reason| sf.reason() == reason)
+        };
         let mut evicted = Vec::new();
         while self.core.connection_budget_remaining(conn) < target {
-            let next_pacer = self.conns.get(&conn).and_then(|c| {
-                c.stalled_frames.iter().find_map(|(&att, sf)| {
-                    matches!(sf, StalledFrame::Buffered { reason: FrameStallReason::Pacer, .. }).then_some(att)
-                })
-            });
-            let Some(att) = next_pacer else {
+            let next = self
+                .conns
+                .get(&conn)
+                .and_then(|c| c.stalled_frames.iter().find(|(_, sf)| evictable(sf)).map(|(&att, _)| att));
+            let Some(att) = next else {
                 break;
             };
             let Some(StalledFrame::Buffered { stream_id, session, charged_bytes, reason, .. }) =
@@ -1526,40 +1655,15 @@ impl ReactorState {
         evicted
     }
 
+    /// Evicts frames parked on unacknowledged frames of paused sibling tabs, so a foreground tab never
+    /// freezes behind a background tab's parked bytes.
+    fn evict_pacer_buffered_stalled_frames(&mut self, conn: ConnId, needed_bytes: usize) -> Vec<StreamAttachmentId> {
+        self.evict_stalled_frames(conn, needed_bytes, Some(FrameStallReason::Pacer))
+    }
+
+    /// Evicts parked frames whatever they wait for.
     fn evict_buffered_stalled_frames(&mut self, conn: ConnId, needed_bytes: usize) -> Vec<StreamAttachmentId> {
-        let max_queue_bytes = self.core.max_queue_bytes();
-        let reserve = apack_core::flow::MemoryBudget::control_reserve(max_queue_bytes);
-        let target = needed_bytes.saturating_add(reserve).min(max_queue_bytes);
-        let mut evicted = Vec::new();
-        while self.core.connection_budget_remaining(conn) < target {
-            let next_buffered = self.conns.get(&conn).and_then(|c| {
-                c.stalled_frames
-                    .iter()
-                    .find_map(|(&att, sf)| matches!(sf, StalledFrame::Buffered { .. }).then_some(att))
-            });
-            let Some(att) = next_buffered else {
-                break;
-            };
-            let Some(StalledFrame::Buffered { stream_id, session, charged_bytes, reason, .. }) =
-                self.take_stalled_frame(conn, att)
-            else {
-                continue;
-            };
-            if let Some(c) = self.conns.get_mut(&conn) {
-                c.stalled_frames.insert(
-                    att,
-                    StalledFrame::DeferredResync {
-                        stream_id,
-                        session,
-                        reason,
-                        needed_bytes: charged_bytes.min(max_queue_bytes),
-                        stalled_remaining: 0,
-                    },
-                );
-                evicted.push(att);
-            }
-        }
-        evicted
+        self.evict_stalled_frames(conn, needed_bytes, None)
     }
 
     /// Stamps `DeferredResync.stalled_remaining` with `conn`'s post-enqueue remaining budget so
@@ -1660,6 +1764,8 @@ impl ReactorState {
         self.execute_actions(actions, now);
     }
 
+    /// Counts one more command of `conn` in flight, holding `payload` bytes, or answers `Busy` past either
+    /// limit.
     fn try_acquire_permit_from(
         &mut self,
         conn: ConnId,
@@ -1667,20 +1773,22 @@ impl ReactorState {
         req_id: RequestId,
         now: TimestampMs,
         interactive_input: bool,
+        payload: usize,
     ) -> Option<Arc<ShardCmdPermit>> {
-        let (counter, fin_pending, limit) = self.conns.get(&conn).map(|c| {
-            if interactive_input {
-                (Arc::clone(&c.inflight_input_cmds), Arc::clone(&c.fin_pending), MAX_INFLIGHT_INPUT_CMDS_PER_CONN)
-            } else {
-                (Arc::clone(&c.inflight_shard_cmds), Arc::clone(&c.fin_pending), MAX_INFLIGHT_SHARD_CMDS_PER_CONN)
-            }
-        })?;
-        match ShardCmdPermit::try_acquire_with_wake(
-            &counter,
+        let c = self.conns.get(&conn)?;
+        let (counter, bytes, limit) = if interactive_input {
+            (&c.inflight_input_cmds, &c.inflight_input_bytes, MAX_INFLIGHT_INPUT_CMDS_PER_CONN)
+        } else {
+            (&c.inflight_shard_cmds, &c.inflight_shard_bytes, MAX_INFLIGHT_SHARD_CMDS_PER_CONN)
+        };
+        let permit = ShardCmdPermit::try_acquire_with_wake(
+            counter,
             limit,
-            Some(fin_pending),
+            Some(Arc::clone(&c.fin_pending)),
             Some(Arc::clone(&self.wake_reactor)),
-        ) {
+        )
+        .and_then(|permit| permit.holding(bytes, payload, MAX_INFLIGHT_BYTES_PER_CONN));
+        match permit {
             Some(permit) => Some(Arc::new(permit)),
             None => {
                 self.enqueue_message_evicting(
@@ -1737,7 +1845,7 @@ impl ReactorState {
         req_id: RequestId,
         now: TimestampMs,
     ) -> Option<Arc<ShardCmdPermit>> {
-        self.try_acquire_permit_from(conn, stream_id, req_id, now, false)
+        self.try_acquire_permit_from(conn, stream_id, req_id, now, false, 0)
     }
 
     fn close_pending_fin_conn(&mut self, conn: ConnId, now: TimestampMs) {
@@ -1869,22 +1977,22 @@ impl ReactorState {
                 drop(credit);
             }
             ReactorEvent::SessionRegistered { session, owner, shard_idx, rewound, kept } => {
-                self.pending_spawns = self.pending_spawns.saturating_sub(1);
+                let teardowns = self.starting.remove(&session).map_or(0, |s| s.teardowns);
                 self.session_shard.insert(session, shard_idx);
                 self.session_kept.insert(session, kept);
-                let lifetime = if rewound {
-                    SessionLifetime::ConnBound(owner)
-                } else if kept {
-                    SessionLifetime::Kept
-                } else {
-                    SessionLifetime::LeaseBound
-                };
                 let mut actions = Vec::new();
-                self.core.register_session(session, lifetime, rewound, &mut actions);
+                if rewound {
+                    self.core.register_session(session, SessionLifetime::ConnBound(owner), true, &mut actions);
+                } else {
+                    self.core.register_spawned_session(session, kept, teardowns, &mut actions);
+                }
                 self.execute_actions(actions, now);
             }
-            ReactorEvent::SpawnOrRewindFailed => {
-                self.pending_spawns = self.pending_spawns.saturating_sub(1);
+            ReactorEvent::AttachRefused { conn, stream_id, attachment_id } => {
+                self.core.abort_attach(conn, stream_id, attachment_id);
+            }
+            ReactorEvent::SpawnOrRewindFailed { session } => {
+                self.starting.remove(&session);
             }
             ReactorEvent::SessionEnded { session } => {
                 self.session_shard.remove(&session);
@@ -1990,7 +2098,7 @@ impl ReactorState {
                         if want_graceful {
                             if matches!(
                                 drain_unix_queue_nonblocking(&mut c.stream, &mut c.write_queue),
-                                DrainProgress::WouldBlock
+                                DrainProgress::Pending { .. }
                             ) {
                                 let _ = self.poller.modify(c.token, Interest::WRITE);
                                 self.draining_unix.insert(
@@ -1998,7 +2106,7 @@ impl ReactorState {
                                     DrainingUnixConn {
                                         stream: c.stream,
                                         write_queue: c.write_queue,
-                                        deadline: Instant::now() + self.graceful_drain_timeout,
+                                        deadline: ClosingDeadline::new(Instant::now(), self.graceful_drain_timeout),
                                     },
                                 );
                             } else {
@@ -2022,13 +2130,14 @@ impl ReactorState {
                     prune_pending_lists_for_conn(&mut self.pending_lists, conn);
                     self.execute_actions(close_actions, now);
                 }
-                BrokerAction::SpawnSession { conn, req_id, spec } => {
-                    let Some(permit) = self.try_acquire_shard_permit(conn, StreamId::CONTROL, req_id, now) else {
+                BrokerAction::SpawnSession { conn, req_id, spec, teardowns } => {
+                    let payload = spawn_payload_bytes(&spec);
+                    let Some(permit) =
+                        self.try_acquire_permit_from(conn, StreamId::CONTROL, req_id, now, false, payload)
+                    else {
                         continue;
                     };
-                    let session_id = self.alloc_session_id();
-                    let shard_idx = pick_least_loaded_shard(&self.shards);
-                    self.pending_spawns = self.pending_spawns.saturating_add(1);
+                    let (session_id, shard_idx) = self.place_session(teardowns);
                     self.shards[shard_idx]
                         .send_with_permit(ShardCmd::Spawn { session_id, conn, req_id, spec }, Some(permit));
                 }
@@ -2072,12 +2181,14 @@ impl ReactorState {
                     }
                 }
                 BrokerAction::RewindRecording { conn, req_id, record_dir, at_ms } => {
-                    let Some(permit) = self.try_acquire_shard_permit(conn, StreamId::CONTROL, req_id, now) else {
+                    let payload = record_dir.len();
+                    let Some(permit) =
+                        self.try_acquire_permit_from(conn, StreamId::CONTROL, req_id, now, false, payload)
+                    else {
                         continue;
                     };
-                    let session_id = self.alloc_session_id();
-                    let shard_idx = pick_least_loaded_shard(&self.shards);
-                    self.pending_spawns = self.pending_spawns.saturating_add(1);
+                    // It goes with its own connection, whatever the leases do.
+                    let (session_id, shard_idx) = self.place_session(0);
                     self.shards[shard_idx].send_with_permit(
                         ShardCmd::Rewind { session_id, conn, req_id, record_dir, at_ms },
                         Some(permit),
@@ -2172,10 +2283,11 @@ impl ReactorState {
                     }
                 }
                 BrokerAction::DispatchToSession { conn, stream_id, attachment_id, req_id, session, msg } => {
-                    let interactive = is_interactive_input_msg(&msg);
+                    let (interactive, payload) = (is_interactive_input_msg(&msg), request_payload_bytes(&msg));
+                    let stream = stream_id.as_stream_id();
                     if let Some(&shard_idx) = self.session_shard.get(&session)
                         && let Some(permit) =
-                            self.try_acquire_permit_from(conn, stream_id.as_stream_id(), req_id, now, interactive)
+                            self.try_acquire_permit_from(conn, stream, req_id, now, interactive, payload)
                     {
                         self.shards[shard_idx].send_with_permit(
                             ShardCmd::StreamMsg { session_id: session, conn, stream_id, attachment_id, req_id, msg },
@@ -2262,6 +2374,7 @@ mod reactor_unit_tests {
             core: apack_core::broker::BrokerCore::new(apack_core::auth::AuthConfig::None),
             shards: Vec::new(),
             image_store: Arc::new(Mutex::new(apack_vt_ghostty::ImageStore::default())),
+            image_store_bytes: 0,
             conns: HashMap::new(),
             flushing_conns: HashSet::new(),
             next_conn_id: 1,
@@ -2269,7 +2382,7 @@ mod reactor_unit_tests {
             next_list_id: 1,
             session_shard: HashMap::new(),
             session_kept: HashMap::new(),
-            pending_spawns: 0,
+            starting: HashMap::new(),
             pending_lists: HashMap::new(),
             ever_connected: false,
             started_at: Instant::now(),
@@ -2346,6 +2459,7 @@ mod reactor_unit_tests {
             core: BrokerCore::with_queue_cap(AuthConfig::None, max_queue_bytes),
             shards: vec![shard],
             image_store: Arc::new(Mutex::new(ImageStore::default())),
+            image_store_bytes: 0,
             conns: HashMap::new(),
             flushing_conns: HashSet::new(),
             next_conn_id: 1,
@@ -2353,7 +2467,7 @@ mod reactor_unit_tests {
             next_list_id: 1,
             session_shard: HashMap::new(),
             session_kept: HashMap::new(),
-            pending_spawns: 0,
+            starting: HashMap::new(),
             pending_lists: HashMap::new(),
             ever_connected: false,
             started_at: Instant::now(),
@@ -2366,7 +2480,6 @@ mod reactor_unit_tests {
             wake_reactor: Arc::new(|| {}),
             listener: Some(listener),
             hold: None,
-            socket_path: sock.clone(),
             poller,
             token_to_conn: HashMap::new(),
             draining_unix: HashMap::new(),
@@ -2405,6 +2518,8 @@ mod reactor_unit_tests {
                 queued_frame_streams: HashMap::new(),
                 inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
                 inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                inflight_shard_bytes: Arc::new(AtomicUsize::new(0)),
+                inflight_input_bytes: Arc::new(AtomicUsize::new(0)),
                 pending_waits: Arc::new(AtomicUsize::new(0)),
                 fin_pending: Arc::new(AtomicBool::new(false)),
             },
@@ -2790,7 +2905,7 @@ mod reactor_unit_tests {
             DrainingUnixConn {
                 stream: drain_server,
                 write_queue: dq,
-                deadline: Instant::now() + Duration::from_secs(5),
+                deadline: ClosingDeadline::new(Instant::now(), Duration::from_secs(5)),
             },
         );
         state.poll_draining_unix(drain_tok);
@@ -2835,6 +2950,8 @@ mod reactor_unit_tests {
                     queued_frame_streams: HashMap::new(),
                     inflight_shard_cmds: Arc::new(AtomicUsize::new(0)),
                     inflight_input_cmds: Arc::new(AtomicUsize::new(0)),
+                    inflight_shard_bytes: Arc::new(AtomicUsize::new(0)),
+                    inflight_input_bytes: Arc::new(AtomicUsize::new(0)),
                     pending_waits: Arc::new(AtomicUsize::new(0)),
                     fin_pending: Arc::new(AtomicBool::new(false)),
                 },
@@ -2854,8 +2971,8 @@ mod reactor_unit_tests {
             let parked =
                 state.draining_unix.get(&sat_tok).expect("saturated graceful close must park in draining_unix");
             assert!(
-                parked.deadline >= before_close + state.graceful_drain_timeout
-                    && parked.deadline <= after_close + state.graceful_drain_timeout,
+                parked.deadline.at >= before_close + state.graceful_drain_timeout
+                    && parked.deadline.at <= after_close + state.graceful_drain_timeout,
                 "draining_unix deadline must be the close time plus graceful_drain_timeout"
             );
             state.reap_draining_conns();
@@ -3070,7 +3187,7 @@ mod reactor_unit_tests {
         );
 
         // M6: Paused sibling tab holding droppable `StalledFrame::Buffered` payloads must be demoted
-        // into `StalledFrame::DeferredResync` before `enqueue_message_evicting` or `publish_final_frame`
+        // into `StalledFrame::DeferredResync` before `enqueue_message_evicting` or `publish_final_view`
         // instead of disconnecting the healthy client with `CloseReason::SlowReader`!
         let st_active = NonZeroStreamId::new(3).unwrap();
         let mut attach_active = Vec::new();
@@ -3215,7 +3332,7 @@ mod reactor_unit_tests {
 
         // (b) Finding 2: Advance `st_active`'s frame pacer past seq 127 so `var_u64(seq)` is 2 bytes (+1
         //     over `seq == 0`), park a sibling `StalledFrame::Buffered` at the EXACT `seq == 0` boundary
-        //     (`remaining == control_reserve + est(seq=0)`), and verify `publish_final_frame` accounts
+        //     (`remaining == control_reserve + est(seq=0)`), and verify `publish_final_view` accounts
         //     for the true `seq == 129` wire size, evicts the sibling, and wakes `OutboundOrBudget` cleanly.
         for seq in 1..=128u64 {
             let mut f = dummy_frame.clone();
@@ -3262,17 +3379,17 @@ mod reactor_unit_tests {
             &apack_core::session::FinalView::new(*big_final),
             now,
         );
-        assert!(state.conns.contains_key(&conn_thrash), "publish_final_frame must not SlowReader-disconnect");
+        assert!(state.conns.contains_key(&conn_thrash), "publish_final_view must not SlowReader-disconnect");
         match state.conns[&conn_thrash].stalled_frames.get(&att_thrash) {
             Some(StalledFrame::DeferredResync { needed_bytes, stalled_remaining, .. }) => {
                 assert_eq!(*needed_bytes, exact_seq0_charge);
                 assert_eq!(
                     *stalled_remaining,
                     512usize.saturating_sub(est_seq0 + 1),
-                    "publish_final_frame must use exact seq=129 size and stamp post-charge stalled_remaining"
+                    "publish_final_view must use exact seq=129 size and stamp post-charge stalled_remaining"
                 );
             }
-            _ => panic!("expected DeferredResync after publish_final_frame at exact seq=129 boundary"),
+            _ => panic!("expected DeferredResync after publish_final_view at exact seq=129 boundary"),
         }
         let n_final = std::io::Read::read(&mut p_thrash, &mut drain_buf).expect("final frame delivered");
         assert!(n_final > 120, "active tab final exit frame must reach peer cleanly");
@@ -3561,16 +3678,17 @@ mod reactor_unit_tests {
             DrainingUnixConn {
                 stream: server,
                 write_queue: VecDeque::new(),
-                deadline: Instant::now() + Duration::from_secs(5),
+                deadline: ClosingDeadline::new(Instant::now(), Duration::from_secs(5)),
             },
         );
         assert!(!state.start_grace_over(), "a connection still draining keeps the broker up");
         state.draining_unix.clear();
 
         // Live work (pending spawn, active session, or broker lease) keeps start_grace from shutting down.
-        state.pending_spawns = 1;
+        let (starting, _) = state.place_session(0);
         assert!(!state.start_grace_over(), "in-flight spawn keeps broker alive during start_grace");
-        state.pending_spawns = 0;
+        state.handle_shard_event(ReactorEvent::SpawnOrRewindFailed { session: starting });
+        assert!(state.start_grace_over());
         let fake_sid = SessionId::new(99).unwrap();
         state.session_shard.insert(fake_sid, 0);
         assert!(!state.start_grace_over(), "live session keeps broker alive during start_grace");
@@ -3616,6 +3734,386 @@ mod reactor_unit_tests {
         assert_eq!(shard_join_deadline(now), now + crate::shard::SHARD_JOIN_TIMEOUT);
     }
 
+    #[cfg(unix)]
+    fn spawn_action(conn: ConnId, argv: Vec<String>, teardowns: u64) -> BrokerAction {
+        let spec = Box::new(SpawnSpec {
+            argv,
+            cwd: None,
+            env: Vec::new(),
+            size: GridSize::new(80, 24).unwrap(),
+            cell_px: apack_proto::types::CellPx { width: 8, height: 16 },
+            scrollback_limit: 0,
+            marks_key: None,
+            resize_policy: apack_proto::types::ResizePolicy::LatestActive,
+            record_dir: None,
+            restore_from: None,
+            image_files: false,
+            kept: false,
+        });
+        BrokerAction::SpawnSession { conn, req_id: RequestId::from_raw(1), spec, teardowns }
+    }
+
+    /// A reactor with two shards and one ready connection, which has a stream on session 1 of the first.
+    #[cfg(unix)]
+    #[allow(clippy::type_complexity)]
+    fn two_shard_reactor() -> (
+        tempfile::TempDir,
+        ReactorState,
+        [Arc<Mutex<crate::shard::ShardMailboxState>>; 2],
+        (ConnId, NonZeroStreamId, StreamAttachmentId),
+        Stream,
+    ) {
+        let (tmp, sock, mut state, first) = make_test_reactor(1 << 20);
+        let (shard, second) = ShardHandle::dummy_for_test();
+        state.shards.push(shard);
+        let sid = SessionId::new(1).unwrap();
+        state.next_session_id = 2;
+        state.session_shard.insert(sid, 0);
+        state.core.register_session(sid, SessionLifetime::Kept, false, &mut Vec::new());
+        let credit = FrameCredit { max_frames: 1, max_bytes: 65_536 };
+        let (conn, stream, attachment, peer) = attach_conn_stream(&sock, &mut state, sid, credit);
+        set_stream_nonblocking(&peer, true).unwrap();
+        first.lock().unwrap().clear();
+        (tmp, state, [first, second], (conn, stream, attachment), peer)
+    }
+
+    /// The error codes waiting to be read on `peer`.
+    #[cfg(unix)]
+    fn refusals(peer: &mut Stream) -> Vec<(RequestId, ErrorCode)> {
+        let mut decoder = apack_proto::frame::FrameDecoder::new();
+        let mut buf = [0u8; 4096];
+        let mut out = Vec::new();
+        while let Ok(n @ 1..) = peer.read(&mut buf) {
+            let mut rest = &buf[..n];
+            while !rest.is_empty() {
+                let (used, frame) = decoder.step(rest).unwrap();
+                rest = &rest[used..];
+                if let Some(apack_proto::frame::DecodedFrame::Frame { header, payload }) = frame
+                    && let Ok(BrokerMsg::Error { code, .. }) = BrokerMsg::decode(header.msg_type, &payload)
+                {
+                    out.push((header.req_id, code));
+                }
+            }
+        }
+        out
+    }
+
+    /// Sessions that arrive in one burst spread over the shards, though no shard has reported any yet.
+    #[cfg(unix)]
+    #[test]
+    fn a_burst_of_new_sessions_spreads_over_the_shards() {
+        let (_tmp, mut state, mailboxes, (conn, ..), _peer) = two_shard_reactor();
+        let now = TimestampMs::from_millis(1);
+        let mut burst: Vec<BrokerAction> = (0..9).map(|_| spawn_action(conn, Vec::new(), 0)).collect();
+        burst.push(BrokerAction::RewindRecording {
+            conn,
+            req_id: RequestId::from_raw(2),
+            record_dir: String::from("rec"),
+            at_ms: None,
+        });
+        state.execute_actions(burst, now);
+        let placed = mailboxes.each_ref().map(|mailbox| {
+            let mut mailbox = mailbox.lock().unwrap();
+            std::iter::from_fn(|| mailbox.pop_front())
+                .map(|(cmd, _)| match cmd {
+                    ShardCmd::Spawn { session_id, .. } | ShardCmd::Rewind { session_id, .. } => session_id,
+                    cmd => panic!("{cmd:?}"),
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(placed.each_ref().map(Vec::len), [5, 5]);
+        assert!(state.has_live_work());
+
+        // One that is refused, or registered (the shard's own count has it from then), is starting no more.
+        for &session in &placed[0] {
+            state.handle_shard_event(ReactorEvent::SpawnOrRewindFailed { session });
+        }
+        state.execute_actions(vec![spawn_action(conn, Vec::new(), 0)], now);
+        assert!(mailboxes[0].lock().unwrap().pop_front().is_some());
+        for &session in &placed[1] {
+            state.handle_shard_event(ReactorEvent::SessionRegistered {
+                session,
+                owner: conn,
+                shard_idx: 1,
+                rewound: false,
+                kept: false,
+            });
+        }
+        assert_eq!(state.starting.len(), 1);
+    }
+
+    /// A client that goes away while its session starts does not leave the session behind, whoever connects
+    /// before the session is up. Kept sessions stay, and so do those started afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_was_starting_when_its_client_left_is_ended() {
+        let (_tmp, mut state, mailboxes, (conn, ..), _peer) = two_shard_reactor();
+        state.shards.truncate(1);
+        // The core has sent no teardown. A session asked for at any other count has missed one.
+        let sessions = [(); 3].map(|()| start_session(&mut state, &mailboxes[0], conn, 1));
+        let later = start_session(&mut state, &mailboxes[0], conn, 0);
+        let mut ended = |session, rewound, kept| {
+            mailboxes[0].lock().unwrap().clear();
+            let shard_idx = 0;
+            state.handle_shard_event(ReactorEvent::SessionRegistered {
+                session,
+                owner: conn,
+                shard_idx,
+                rewound,
+                kept,
+            });
+            match mailboxes[0].lock().unwrap().pop_front() {
+                Some((ShardCmd::TeardownSession { session_id }, _)) => session_id == session,
+                None => false,
+                Some((cmd, _)) => panic!("{cmd:?}"),
+            }
+        };
+        assert!(ended(sessions[0], false, false));
+        assert!(!ended(sessions[1], false, true), "a kept session outlives its client");
+        assert!(!ended(sessions[2], true, false), "a rewound one goes with its own connection");
+        assert!(!ended(later, false, false));
+    }
+
+    /// Has `conn` ask for a session, and returns the one placed on `mailbox`'s shard.
+    #[cfg(unix)]
+    fn start_session(
+        state: &mut ReactorState,
+        mailbox: &Mutex<crate::shard::ShardMailboxState>,
+        conn: ConnId,
+        teardowns: u64,
+    ) -> SessionId {
+        mailbox.lock().unwrap().clear();
+        state.execute_actions(vec![spawn_action(conn, Vec::new(), teardowns)], TimestampMs::from_millis(1));
+        let Some((ShardCmd::Spawn { session_id, .. }, _)) = mailbox.lock().unwrap().pop_front() else {
+            panic!("not placed");
+        };
+        session_id
+    }
+
+    /// What one connection has queued in the shards is bounded in bytes too. Past the bound it is answered
+    /// `Busy`, until some of it has run; typing has a bound of its own.
+    #[cfg(unix)]
+    #[test]
+    fn queued_request_bytes_are_bounded_per_connection() {
+        let (_tmp, mut state, mailboxes, (conn, stream_id, attachment_id), mut peer) = two_shard_reactor();
+        let now = TimestampMs::from_millis(1);
+        let half = MAX_INFLIGHT_BYTES_PER_CONN / 2;
+        let send = |req: u32, msg| BrokerAction::DispatchToSession {
+            conn,
+            stream_id,
+            attachment_id,
+            req_id: RequestId::from_raw(req),
+            session: SessionId::new(1).unwrap(),
+            msg,
+        };
+        let write = |len| ClientMsg::Write { data: vec![b'x'; len] };
+        let paste = |len| ClientMsg::Paste { text: "x".repeat(len), allow_unsafe: false };
+        let queued = || mailboxes[0].lock().unwrap().client_len();
+
+        state.execute_actions(vec![send(1, write(half)), send(2, paste(half))], now);
+        assert_eq!((queued(), refusals(&mut peer)), (2, vec![]), "exactly the bound fits");
+        let busy = |req: u32| vec![(RequestId::from_raw(req), ErrorCode::Busy)];
+        for (req, refused) in [
+            send(3, write(1)),
+            spawn_action(conn, vec![String::from("x")], 0),
+            BrokerAction::RewindRecording {
+                conn,
+                req_id: RequestId::from_raw(5),
+                record_dir: String::from("x"),
+                at_ms: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, action)| ([3, 1, 5][idx], action))
+        {
+            state.execute_actions(vec![refused], now);
+            assert_eq!(refusals(&mut peer), busy(req));
+        }
+        assert!(state.starting.is_empty());
+        assert_eq!(state.conns[&conn].inflight_shard_cmds.load(Ordering::SeqCst), 2, "a refusal holds no slot");
+        state.execute_actions(vec![send(6, ClientMsg::Commands), send(7, ClientMsg::Text { text: "x".into() })], now);
+        assert_eq!((queued(), refusals(&mut peer)), (4, vec![]));
+
+        // Once one has run, its bytes are free again.
+        drop(mailboxes[0].lock().unwrap().pop_front());
+        state.execute_actions(vec![send(8, write(half + 1)), send(9, write(half))], now);
+        assert_eq!((queued(), refusals(&mut peer)), (4, busy(8)));
+        mailboxes[0].lock().unwrap().clear();
+        let held = |c: &ConnState| [&c.inflight_shard_bytes, &c.inflight_input_bytes].map(|b| b.load(Ordering::SeqCst));
+        assert_eq!(held(&state.conns[&conn]), [0, 0]);
+
+        let text = |len| ClientMsg::Text { text: "x".repeat(len) };
+        state.execute_actions(vec![send(10, text(2 * half)), send(11, text(1)), send(12, write(1))], now);
+        assert_eq!((queued(), refusals(&mut peer)), (2, busy(11)));
+        assert_eq!(held(&state.conns[&conn]), [1, 2 * half]);
+    }
+
+    #[test]
+    fn a_spawn_request_is_measured_by_its_text() {
+        use super::{SpawnSpec, spawn_payload_bytes};
+        let text = |s: &str| Some(s.to_owned());
+        let mut spec = SpawnSpec {
+            argv: vec!["ab".into(), "c".into()],
+            cwd: text("0123456789"),
+            env: vec![("k".repeat(100), "v".repeat(1_000))],
+            size: apack_proto::types::GridSize::new(80, 24).unwrap(),
+            cell_px: apack_proto::types::CellPx { width: 8, height: 16 },
+            scrollback_limit: 0,
+            marks_key: None,
+            resize_policy: apack_proto::types::ResizePolicy::LatestActive,
+            record_dir: text(&"r".repeat(10_000)),
+            restore_from: text(&"s".repeat(100_000)),
+            image_files: false,
+            kept: false,
+        };
+        assert_eq!(spawn_payload_bytes(&spec), 3 + 10 + 1_100 + 10_000 + 100_000);
+        (spec.cwd, spec.record_dir, spec.restore_from) = (None, None, None);
+        assert_eq!(spawn_payload_bytes(&spec), 3 + 1_100);
+    }
+
+    /// Reading a client's input never waits for the image store, which a shard may hold for as long as
+    /// hashing a large image takes.
+    #[cfg(unix)]
+    #[test]
+    fn telemetry_does_not_wait_for_the_image_store() {
+        let (_tmp, mut state, _mailboxes, (conn, ..), _peer) = two_shard_reactor();
+        let image_bytes = |state: &mut ReactorState| {
+            state.sync_shard_telemetry();
+            let mut wire = Vec::new();
+            ClientMsg::Metrics.encode_to_frame(StreamId::CONTROL, RequestId::from_raw(9), &mut wire).unwrap();
+            state.core.feed_bytes(conn, &wire, TimestampMs::from_millis(1), &mut Vec::new());
+            loop {
+                match state.core.pop_outbound(conn).expect("a reply to Metrics").msg {
+                    BrokerMsg::MetricsReply(metrics) => return metrics.image_store_bytes,
+                    _ => continue,
+                }
+            }
+        };
+        assert_eq!(image_bytes(&mut state), 0);
+        let store = Arc::clone(&state.image_store);
+        let png = apack_vt_ghostty::encode_png_rgba(1, 1, &[1, 2, 3, 4]).unwrap();
+        store.lock().unwrap().insert_encoded(apack_proto::types::ImageEncoding::Png, png).unwrap();
+        let used = store.lock().unwrap().used_bytes() as u64;
+        assert!(used > 0);
+        {
+            let _held = store.lock().unwrap();
+            assert_eq!(image_bytes(&mut state), 0, "the size read last");
+        }
+        assert_eq!(image_bytes(&mut state), used);
+        let poison = Arc::clone(&store);
+        let _ = std::thread::spawn(move || {
+            let _held = poison.lock().unwrap();
+            panic!("poisons the store's lock");
+        })
+        .join();
+        state.image_store_bytes = 0;
+        assert_eq!(image_bytes(&mut state), used, "a shard that failed holding it leaves it readable");
+    }
+
+    /// An idle broker sleeps until something wakes it; one that waits for a moment wakes for that alone.
+    #[cfg(unix)]
+    #[test]
+    fn the_reactor_sleeps_until_something_is_due() {
+        let (_tmp, sock, mut state, _mailbox) = make_test_reactor(1 << 20);
+        let now = TimestampMs::from_millis(1);
+        let secs = Duration::from_secs;
+        let within = |wait: Option<Duration>, at_most: u64| {
+            wait.is_some_and(|wait| wait <= secs(at_most) && wait > secs(at_most) - secs(1))
+        };
+        assert!(within(state.wait_timeout(now), 60), "the start grace");
+        state.ever_connected = true;
+        assert_eq!(state.wait_timeout(now), None);
+
+        state.accept_backoff_until = Some(Instant::now() + secs(40));
+        assert!(within(state.wait_timeout(now), 40));
+        state.shutdown_deadline = Some(Instant::now() + secs(30));
+        assert!(within(state.wait_timeout(now), 30));
+        let _peer = connect_local_stream(&sock).unwrap();
+        let stream = state.listener.as_ref().unwrap().accept().unwrap();
+        let deadline = ClosingDeadline::new(Instant::now(), secs(20));
+        state.draining_unix.insert(PollToken(9), DrainingUnixConn { stream, write_queue: VecDeque::new(), deadline });
+        assert!(within(state.wait_timeout(now), 20));
+        let conn = ConnId::new(5).unwrap();
+        state.core.open_connection(conn, [0u8; 32], now).unwrap();
+        assert!(within(state.wait_timeout(now), 10), "the core's handshake timer");
+    }
+
+    /// A closing connection's deadline moves whenever its peer reads, and only then.
+    #[cfg(unix)]
+    #[test]
+    fn a_closing_connection_gets_more_time_only_by_reading() {
+        let (_tmp, sock, mut state, _mailbox) = make_test_reactor(1 << 20);
+        let mut peer = connect_local_stream(&sock).unwrap();
+        let stream = state.listener.as_ref().unwrap().accept().unwrap();
+        set_stream_nonblocking(&stream, true).unwrap();
+        let token = PollToken(9);
+        state.poller.register(token, stream_fd(&stream), Interest::WRITE).unwrap();
+        let deadline = ClosingDeadline::new(Instant::now(), Duration::from_secs(60));
+        // `FIN` over and over, which `refusals` reads past.
+        let write_queue = VecDeque::from([(vec![0u8; 4 << 20], 0)]);
+        state.draining_unix.insert(token, DrainingUnixConn { stream, write_queue, deadline });
+        let at = |state: &ReactorState| state.draining_unix[&token].deadline.at;
+        // Fill the socket.
+        let mut before = at(&state);
+        loop {
+            state.poll_draining_unix(token);
+            if at(&state) == before {
+                break;
+            }
+            assert!(at(&state) > before, "bytes went out");
+            before = at(&state);
+        }
+        state.poll_draining_unix(token);
+        assert_eq!(at(&state), before, "nothing was read, so nothing went out");
+        set_stream_nonblocking(&peer, true).unwrap();
+        assert!(refusals(&mut peer).is_empty(), "reads all there is");
+        state.poll_draining_unix(token);
+        assert!(at(&state) > before);
+
+        // What it read counts when its time is up, though no event told of it.
+        let time_is_up = |state: &mut ReactorState| {
+            state.draining_unix.get_mut(&token).unwrap().deadline.at = Instant::now();
+            state.reap_draining_conns();
+        };
+        assert!(refusals(&mut peer).is_empty());
+        time_is_up(&mut state);
+        assert!(at(&state) > before);
+        while state.draining_unix.contains_key(&token) {
+            let before = Instant::now();
+            time_is_up(&mut state);
+            assert!(state.draining_unix.get(&token).is_none_or(|d| d.deadline.at > before + Duration::from_secs(59)));
+        }
+        let mut tail = Vec::new();
+        set_stream_nonblocking(&peer, false).unwrap();
+        peer.read_to_end(&mut tail).unwrap();
+        assert!(tail.len() < 4 << 20, "hung up on with replies left to send");
+    }
+
+    /// A client turned away for want of room is told so before it is hung up on.
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_past_the_limit_is_told_why() {
+        let (_tmp, sock, mut state, _mailbox) = make_test_reactor(1 << 20);
+        let mut peers: Vec<Stream> =
+            (0..=MAX_PRE_AUTH_CONNECTIONS).map(|_| connect_local_stream(&sock).unwrap()).collect();
+        state.accept_unix_connections_bounded(MAX_PRE_AUTH_CONNECTIONS + 1);
+        assert_eq!(state.conns.len(), MAX_PRE_AUTH_CONNECTIONS);
+        let mut turned_away = peers.pop().unwrap();
+        assert_eq!(refusals(&mut turned_away), [(RequestId::PUSH, ErrorCode::ResourceLimit)]);
+        assert_eq!(turned_away.read(&mut [0u8; 1]).unwrap(), 0, "and hung up on");
+        set_stream_nonblocking(&peers[0], true).unwrap();
+        assert_eq!(refusals(&mut peers[0]), []);
+
+        // A broker shutting down just closes.
+        state.shutting_down = true;
+        let mut late = connect_local_stream(&sock).unwrap();
+        state.accept_unix_connections_bounded(1);
+        let mut rest = Vec::new();
+        late.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+    }
+
     /// Audit LOWs: start grace waits for open connections, the wait never collapses to zero once
     /// the grace has passed, and accept/poll errors back off instead of spinning.
     #[cfg(unix)]
@@ -3628,12 +4126,12 @@ mod reactor_unit_tests {
 
         let now = TimestampMs::from_millis(0);
         assert_eq!(
-            reactor_wait_timeout(None, now, false, Duration::from_millis(300), false),
-            Duration::from_millis(300)
+            reactor_wait_timeout(None, now, false, Duration::from_millis(300), None),
+            Some(Duration::from_millis(300))
         );
         assert_eq!(
-            reactor_wait_timeout(None, now, false, Duration::ZERO, false),
-            Duration::from_secs(1),
+            reactor_wait_timeout(None, now, false, Duration::ZERO, None),
+            None,
             "a passed grace must not make the reactor wait zero"
         );
 
@@ -3778,15 +4276,15 @@ mod reactor_unit_tests {
         // `MAX_WRITEV_IOVS + 1` chunks of 8 bytes -> 1st writev writes `MAX_WRITEV_IOVS * 8` bytes.
         let first_call_bytes = MAX_WRITEV_IOVS * 8;
         let mut q_bytes = make_iov_queue(MAX_WRITEV_IOVS + 1, 8);
-        assert!(matches!(
+        assert_eq!(
             drain_unix_queue_bounded(
                 &mut state.conns.get_mut(&conn1).unwrap().stream,
                 &mut q_bytes,
                 first_call_bytes,
                 10
             ),
-            DrainProgress::WouldBlock
-        ));
+            DrainProgress::Pending { written: first_call_bytes }
+        );
         assert_eq!(q_bytes.len(), 1, "must yield once written_total >= max_bytes");
         let mut q_exact = make_iov_queue(MAX_WRITEV_IOVS + 1, 8);
         assert!(matches!(
@@ -3800,10 +4298,10 @@ mod reactor_unit_tests {
         ));
         assert!(q_exact.is_empty(), "must continue when written_total < max_bytes");
         let mut q_calls = make_iov_queue(MAX_WRITEV_IOVS + 1, 8);
-        assert!(matches!(
+        assert_eq!(
             drain_unix_queue_bounded(&mut state.conns.get_mut(&conn1).unwrap().stream, &mut q_calls, 4096, 1),
-            DrainProgress::WouldBlock
-        ));
+            DrainProgress::Pending { written: first_call_bytes }
+        );
         assert_eq!(q_calls.len(), 1, "must yield once calls >= max_calls (1)");
 
         // 3. Audit-10 #9 + PR #145 R5: `flush_unix_writes_bounded` enforces turn-scoped `max_bytes`

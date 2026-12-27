@@ -1,20 +1,26 @@
+use alloc::collections::BTreeMap;
+
 use apack_proto::messages::{BrokerMsg, ClientMsg};
 use apack_proto::types::{
     BlobHash, BlockedKind, CellPos, CellPx, CellSpan, CommandOutcome, CommandRecord, Confirmed, CursorShape,
     CursorState, ErrorCode, GridSize, ImagePlacement, KeyAction, KeyInput, MarksKey, NonZeroStreamId, PackedRow,
     PackedRun, PaletteOverrides, PasteOutcome, PointerAction, PointerInput, ProgressState, RequestId, ResizePolicy,
-    SessionId, StatusState, SubFlags, UnknownReason, ViewModes, ViewportHint, VouchedExitCode, WaitCondition,
-    WaitOutcome,
+    SessionId, StatusRecord, StatusState, SubFlags, TextCursor, UnknownReason, ViewModes, ViewportHint,
+    VouchedExitCode, WaitCondition, WaitOutcome,
 };
 use apack_proto::{BULK_CHUNK_BYTES, MAX_COMMANDS, MAX_SEARCH_MATCHES, MAX_STATUSES};
 
 use crate::lease::ConnId;
 use crate::marks::{MarkEffect, MarksMode, MarksTracker};
-use crate::session::{ReplayRecord, SessionEffect, SessionMachine, StreamAttachmentId};
+use crate::session::{
+    ReplayFinish, ReplayRecord, RestoreKeyframe, SessionEffect, SessionMachine, StreamAttachmentId,
+    expand_to_logical_lines,
+};
 use crate::status::StatusTable;
 use crate::time::{TimestampMs, WallMs};
 use crate::vt::{
-    AnchorId, AnchorPos, CompressStep, DirtyViewport, PasteEncode, VtEngine, VtEvent, VtGenerations, VtSnapshotMeta,
+    AnchorId, AnchorPos, CompressStep, DirtyViewport, PasteEncode, ProgramStatusUpdate, VtEngine, VtEvent,
+    VtGenerations, VtSnapshotMeta,
 };
 use crate::{
     BURST_EVENT_WINDOW_MS, MAX_BURST_EVENTS_PER_WINDOW, MAX_WAITERS_PER_SESSION, SEARCH_COALESCE_MS, SYNC_HOLD_MAX_MS,
@@ -70,6 +76,62 @@ fn placed(anchor: AnchorId) -> Option<AnchorPos> {
     Some(AnchorPos { line: place >> 16, col: place as u16 })
 }
 
+/// The update an engine makes of a program's report, given as `key=value;…`.
+fn report(spec: &str) -> ProgramStatusUpdate {
+    let field = |name: &str| spec.split(';').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='));
+    let text = |name: &str| field(name).map(String::from);
+    let id = text("id").unwrap_or_default();
+    let state = match field("state").expect("a report has a state") {
+        "clear" => return ProgramStatusUpdate::Clear { id },
+        "idle" => StatusState::Idle,
+        "working" => StatusState::Working,
+        "blocked" => StatusState::Blocked,
+        "done" => StatusState::Done,
+        "error" => StatusState::Error,
+        other => panic!("no such state: {other}"),
+    };
+    let kind = field("kind").map(|kind| match kind {
+        "permission" => BlockedKind::Permission,
+        "question" => BlockedKind::Question,
+        "auth" => BlockedKind::Auth,
+        other => panic!("no such kind: {other}"),
+    });
+    let progress = field("progress").map(|p| p.parse().unwrap());
+    ProgramStatusUpdate::Set {
+        id,
+        state,
+        kind,
+        progress,
+        app: text("app"),
+        title: text("title"),
+        message: text("message"),
+    }
+}
+
+/// Takes up to `max` bytes off the stdin queue as the shard does: it peeks, writes and consumes what was written.
+fn drain_pty_write<V: VtEngine>(sess: &mut SessionMachine<V>, max: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    sess.peek_pty_write(max, &mut bytes);
+    sess.consume_pty_write(bytes.len());
+    bytes
+}
+
+/// Replaces the engine and replays the whole of `tail`, which the shard does over several turns.
+fn restore_from_replay<V: VtEngine>(
+    sess: &mut SessionMachine<V>,
+    fresh: V,
+    keyframe: RestoreKeyframe,
+    tail: &[ReplayRecord<'_>],
+    emit_status_events: bool,
+    fx: &mut Vec<SessionEffect>,
+) {
+    let replay = sess.restore_replaying(fresh, keyframe, emit_status_events, fx);
+    for record in tail {
+        sess.replay_record(record);
+    }
+    sess.finish_replay(replay, ReplayFinish::Historical, fx);
+}
+
 /// Scripted `VtEngine` for exercising every `SessionMachine` code path inside `apack-core`.
 struct StubVt {
     size: GridSize,
@@ -92,8 +154,6 @@ struct StubVt {
     history_reply: Option<(Vec<PackedRow>, bool)>,
     /// When set, `search_lines` answers directly with `(spans, truncated)`.
     search_override: Option<(Vec<CellSpan>, bool)>,
-    /// When true, `search_matches_overlap()` returns `false` (matching GhosttyEngine).
-    non_overlapping: bool,
     /// What each `retain_anchors` was asked to keep.
     retained: Vec<Vec<AnchorId>>,
 }
@@ -119,7 +179,6 @@ impl StubVt {
             fail_next_resize: false,
             history_reply: None,
             search_override: None,
-            non_overlapping: false,
             retained: Vec::new(),
         }
     }
@@ -351,11 +410,6 @@ impl VtEngine for StubVt {
         format!("rect:{}:{}", span.start.col, span.end.col)
     }
 
-    // Rows are searched one by one by default, unless `non_overlapping` is enabled.
-    fn search_matches_overlap(&self) -> bool {
-        !self.non_overlapping
-    }
-
     fn search_lines(
         &self,
         from_line: u64,
@@ -523,6 +577,7 @@ fn marks_tracker_keyed_immunity_supersede_exit_ring_and_unescape() {
         &fx[0],
         MarkEffect::CommandStarted(r)
             if r.record.id == 2 && r.record.command.as_deref() == Some("echo aB C:\\temp\\x41") && r.prompt == at(10)
+                && r.record.cwd.is_none()
     ));
     assert_eq!(keyed.find_command(2).and_then(|c| c.record.command.as_deref()), Some("echo aB C:\\temp\\x41"));
     assert!(keyed.find_command(999).is_none());
@@ -616,6 +671,9 @@ fn marks_tracker_keyed_immunity_supersede_exit_ring_and_unescape() {
     assert_eq!(claimed.on_cwd("/from-osc7"), Some(String::from("/from-osc7")));
     assert_eq!(claimed.on_cwd("/from-osc7"), None, "unchanged OSC 7 CWD must dedup");
     assert_eq!(claimed.last_cwd(), Some("/from-osc7"));
+    assert_eq!(claimed.on_cwd(""), Some(String::new()), "the shell has no directory now");
+    assert_eq!(claimed.last_cwd(), None);
+    assert_eq!(claimed.on_cwd(""), None);
     fx.clear();
     claimed.on_osc633("P;Cwd=/from-633%20dir", at(0), wall(2), &mut fx);
     assert_eq!(claimed.last_cwd(), Some("/from-633 dir"));
@@ -653,21 +711,19 @@ fn marks_tracker_keyed_immunity_supersede_exit_ring_and_unescape() {
 }
 
 #[test]
-fn status_table_parsing_lru_eviction_and_async_confirmation() {
+fn status_table_lru_eviction_and_async_confirmation() {
     let mut table = StatusTable::default();
     assert!(table.is_empty());
     assert_eq!(table.len(), 0);
     assert_eq!(table.root(), None);
     let mut fx = Vec::new();
 
-    // Malformed / missing state ignored
-    table.ingest("id=x;message=hi", wall(1), &mut fx);
-    table.ingest("state=bogus", wall(2), &mut fx);
-    assert!(table.is_empty());
-    assert!(fx.is_empty());
-
     // Root Blocked status with kind, progress, app, title, message
-    table.ingest("state=blocked;kind=permission;progress=50;app=claude;title=Run;message=Allow?", wall(10), &mut fx);
+    table.ingest_update(
+        report("state=blocked;kind=permission;progress=50;app=claude;title=Run;message=Allow?"),
+        wall(10),
+        &mut fx,
+    );
     assert!(!table.is_empty());
     assert_eq!(table.len(), 1);
     let root = table.root().unwrap();
@@ -693,7 +749,7 @@ fn status_table_parsing_lru_eviction_and_async_confirmation() {
 
     // Empty app/title/message stay None; question & error variants parsed
     fx.clear();
-    table.ingest("state=blocked;kind=question;app=;title=;message=;progress=101", wall(25), &mut fx);
+    table.ingest_update(report("state=blocked;kind=question;app=;title=;message=;progress=101"), wall(25), &mut fx);
     let root = table.root().unwrap();
     assert_eq!(root.changed, 2);
     assert_eq!(root.since_ms, 10);
@@ -703,26 +759,26 @@ fn status_table_parsing_lru_eviction_and_async_confirmation() {
     assert_eq!(root.message, None);
     assert_eq!(root.progress, None);
 
-    table.ingest("state=blocked;kind=auth", wall(26), &mut fx);
+    table.ingest_update(report("state=blocked;kind=auth"), wall(26), &mut fx);
     assert_eq!(table.root().unwrap().kind, Some(BlockedKind::Auth));
 
-    table.ingest("state=error;kind=permission", wall(30), &mut fx);
+    table.ingest_update(report("state=error;kind=permission"), wall(30), &mut fx);
     assert_eq!(table.root().unwrap().state, StatusState::Error);
     assert_eq!(table.root().unwrap().since_ms, 30);
     assert_eq!(table.root().unwrap().kind, None);
 
-    table.ingest("state=working", wall(32), &mut fx);
+    table.ingest_update(report("state=working"), wall(32), &mut fx);
     assert_eq!(table.root().unwrap().state, StatusState::Working);
 
     // Odd-byte overlong UTF-8 lands mid-char at byte 512 ("a" + 300*"é" -> byte 511 is valid boundary!)
     let mut long_msg = String::from("a");
     long_msg.push_str(&"é".repeat(300));
-    table.ingest(&format!("id=long;state=done;message={long_msg}"), wall(35), &mut fx);
+    table.ingest_update(report(&format!("id=long;state=done;message={long_msg}")), wall(35), &mut fx);
     assert_eq!(table.get("long").unwrap().message.as_ref().unwrap().len(), 511);
 
     // Exceeding MAX_STATUSES evicts oldest non-root entry while preserving root ""
     for i in 0..(MAX_STATUSES + 5) {
-        table.ingest(&format!("id=sub-{i};state=idle"), wall(100 + i as u64), &mut fx);
+        table.ingest_update(report(&format!("id=sub-{i};state=idle")), wall(100 + i as u64), &mut fx);
     }
     assert_eq!(table.len(), MAX_STATUSES);
     assert!(table.root().is_some());
@@ -904,7 +960,7 @@ fn session_machine_viewport_policies_resizes_and_pty_queue() {
     assert!(
         fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Error { code: ErrorCode::Pty, .. }, .. }))
     );
-    assert_eq!(s.drain_pty_write(8), b"12345678");
+    assert_eq!(drain_pty_write(&mut s, 8), b"12345678");
     assert_eq!(s.pty_write_len(), 0);
 
     // Paste unsafe gate vs confirmed paste
@@ -932,7 +988,7 @@ fn session_machine_viewport_policies_resizes_and_pty_queue() {
         fx.iter()
             .any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Pasted { outcome: PasteOutcome::Pasted }, .. }))
     );
-    assert_eq!(s.drain_pty_write(8), b"a\nb");
+    assert_eq!(drain_pty_write(&mut s, 8), b"a\nb");
 
     // MinFit policy + ExplicitOverride policy
     let mut min_s =
@@ -1051,7 +1107,7 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
         VtEvent::Cwd("/work".into()),
         VtEvent::DeviceResponse(b"\x1b[1;1R".to_vec()),
         VtEvent::Osc133 { payload: "C".into(), at: at(0) },
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working;app=tool").unwrap()),
+        VtEvent::ProgramStatus(report("state=working;app=tool")),
     ];
     let mut sess = SessionMachine::new(sid(1), vt, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
     assert_eq!(sess.id(), sid(1));
@@ -1065,7 +1121,7 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
     fx.clear();
     sess.on_pty_output(b"hello needle", ts(100), wall(100), &mut fx);
     assert_eq!(sess.title(), "t1");
-    assert_eq!(sess.drain_pty_write(32), b"\x1b[1;1R");
+    assert_eq!(drain_pty_write(&mut sess, 32), b"\x1b[1;1R");
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::VerifyForeground { app, .. } if app == "tool")));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::CommandStarted(_), .. })));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Bell, .. })));
@@ -1095,14 +1151,14 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
         k1,
         att_for(k1),
         RequestId::from_raw(41),
-        ClientMsg::CommandOutput { command_id: 1 },
+        ClientMsg::CommandOutput { command_id: 1, from: None },
         &mut fx,
     );
     sess.handle_stream_msg(
         k1,
         att_for(k1),
         RequestId::from_raw(42),
-        ClientMsg::CommandOutput { command_id: 99 },
+        ClientMsg::CommandOutput { command_id: 99, from: None },
         &mut fx,
     );
     assert!(fx.iter().any(|e| matches!(
@@ -1112,12 +1168,12 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
     )));
     assert!(fx.iter().any(|e| matches!(
         e,
-        SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t) }, .. }
+        SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t), .. }, .. }
         if *req_id == RequestId::from_raw(41) && t == "0:0:3:39"
     )));
     assert!(fx.iter().any(|e| matches!(
         e,
-        SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: None }, .. }
+        SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: None, .. }, .. }
         if *req_id == RequestId::from_raw(42)
     )));
 
@@ -1231,7 +1287,7 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
     ] {
         sess.handle_stream_msg(k1, att_for(k1), RequestId::from_raw(req), msg, &mut fx);
     }
-    assert_eq!(sess.drain_pty_write(32), b"abM1I");
+    assert_eq!(drain_pty_write(&mut sess, 32), b"abM1I");
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Error { code: ErrorCode::StaleEpoch, .. }, .. } if *req_id == RequestId::from_raw(60))));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Rows { .. }, .. } if *req_id == RequestId::from_raw(61))));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Error { code: ErrorCode::StaleEpoch, .. }, .. } if *req_id == RequestId::from_raw(62))));
@@ -1239,9 +1295,9 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Error { code: ErrorCode::StaleEpoch, .. }, .. } if *req_id == RequestId::from_raw(64))));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::SpanReply { span: Some(_) }, .. } if *req_id == RequestId::from_raw(65))));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Error { code: ErrorCode::StaleEpoch, .. }, .. } if *req_id == RequestId::from_raw(66))));
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::TextReply { text }, .. } if *req_id == RequestId::from_raw(67) && text == "1:0:1:1")));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::TextReply { text, .. }, .. } if *req_id == RequestId::from_raw(67) && text == "1:0:1:1")));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Error { code: ErrorCode::StaleEpoch, .. }, .. } if *req_id == RequestId::from_raw(68))));
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::TextReply { text }, .. } if *req_id == RequestId::from_raw(69) && text == "rect:0:2")));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::TextReply { text, .. }, .. } if *req_id == RequestId::from_raw(69) && text == "rect:0:2")));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::ImagesReply { .. }, .. } if *req_id == RequestId::from_raw(70))));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::FetchImageBlob { .. })));
     assert!(fx.iter().any(
@@ -1297,10 +1353,8 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
     s2.cancel_waiters_for_conn(conn(2));
 
     let mut vt3 = StubVt::new(40, 4);
-    vt3.next_events = vec![
-        VtEvent::Osc633 { payload: "D;0".into(), at: at(0) },
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("state=done").unwrap()),
-    ];
+    vt3.next_events =
+        vec![VtEvent::Osc633 { payload: "D;0".into(), at: at(0) }, VtEvent::ProgramStatus(report("state=done"))];
     let mut s3 = SessionMachine::new(sid(3), vt3, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
     s3.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
     s3.register_wait(conn(1), RequestId::from_raw(90), WaitCondition::Idle, 500, ts(2_000), &mut fx);
@@ -1319,8 +1373,7 @@ fn session_machine_marks_search_waiters_command_output_and_exit() {
     assert!(!fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::Waited { .. }, .. } if *req_id == RequestId::from_raw(91))));
     // Verified `state=done;app=agent` confirmed Matched DOES wake the waiting client!
     fx.clear();
-    s3.vt_mut().next_events =
-        vec![VtEvent::ProgramStatus(crate::status::parse_osc7501("state=done;app=agent").unwrap())];
+    s3.vt_mut().next_events = vec![VtEvent::ProgramStatus(report("state=done;app=agent"))];
     s3.on_pty_output(b"v", ts(2_015), wall(2_015), &mut fx);
     let ch_s3 = fx
         .iter()
@@ -1446,7 +1499,7 @@ fn session_edge_cases_and_boundary_invariants() {
 
     // 4. apply_status_confirmation propagates Confirmed::Matched via ProgramStatus broadcast!
     let mut vt_st = StubVt::new(40, 4);
-    vt_st.next_events = vec![VtEvent::ProgramStatus(crate::status::parse_osc7501("state=blocked;app=claude").unwrap())];
+    vt_st.next_events = vec![VtEvent::ProgramStatus(report("state=blocked;app=claude"))];
     let mut s_st =
         SessionMachine::new(sid(13), vt_st, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
     s_st.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
@@ -1509,10 +1562,10 @@ fn session_edge_cases_and_boundary_invariants() {
         k1,
         att_for(k1),
         RequestId::from_raw(1),
-        ClientMsg::CommandOutput { command_id: 1 },
+        ClientMsg::CommandOutput { command_id: 1, from: None },
         &mut fx,
     );
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t) }, .. } if *req_id == RequestId::from_raw(1) && t == "0:0:0:39")));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t), .. }, .. } if *req_id == RequestId::from_raw(1) && t == "0:0:0:39")));
 
     // Active search watch flushes immediately on epoch-bumping resize!
     s_rs.handle_stream_msg(
@@ -1540,12 +1593,13 @@ fn session_edge_cases_and_boundary_invariants() {
         k1,
         att_for(k1),
         RequestId::from_raw(3),
-        ClientMsg::CommandOutput { command_id: 1 },
+        ClientMsg::CommandOutput { command_id: 1, from: None },
         &mut fx,
     );
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(_) }, .. } if *req_id == RequestId::from_raw(3))));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(_), .. }, .. } if *req_id == RequestId::from_raw(3))));
 
-    // Grid resize bumps epoch -> places kept, SearchMatches flushed immediately, pending timer cancelled!
+    // A grid resize bumps the epoch and keeps the places. The search runs again when the pending timer fires,
+    // once for however many resizes came before it.
     fx.clear();
     s_rs.handle_stream_msg(
         k1,
@@ -1554,17 +1608,24 @@ fn session_edge_cases_and_boundary_invariants() {
         ClientMsg::ExplicitResize { size: GridSize::new(50, 5).unwrap(), cell_px: CellPx { width: 12, height: 24 } },
         &mut fx,
     );
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::SearchMatches { .. }, .. })));
+    assert!(!fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::SearchMatches { .. }, .. })));
+    let searches = s_rs.vt().search_calls.get();
+    s_rs.poll_timers(ts(12 + SEARCH_COALESCE_MS), &mut fx);
+    let epoch = s_rs.vt().meta().epoch;
+    assert!(fx.iter().any(
+        |e| matches!(e, SessionEffect::Send { msg: BrokerMsg::SearchMatches { epoch: e, .. }, .. } if *e == epoch)
+    ));
+    assert_eq!(s_rs.vt().search_calls.get(), searches + 1);
     assert_eq!(s_rs.next_deadline(), None);
     fx.clear();
     s_rs.handle_stream_msg(
         k1,
         att_for(k1),
         RequestId::from_raw(5),
-        ClientMsg::CommandOutput { command_id: 1 },
+        ClientMsg::CommandOutput { command_id: 1, from: None },
         &mut fx,
     );
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t) }, .. } if *req_id == RequestId::from_raw(5) && t == "0:0:0:49")));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t), .. }, .. } if *req_id == RequestId::from_raw(5) && t == "0:0:0:49")));
 
     // 7. A command that ended before its output began (the cursor went home) printed nothing.
     let mut vt_cmd = StubVt::new(40, 4);
@@ -1580,10 +1641,10 @@ fn session_edge_cases_and_boundary_invariants() {
         k1,
         att_for(k1),
         RequestId::from_raw(1),
-        ClientMsg::CommandOutput { command_id: 1 },
+        ClientMsg::CommandOutput { command_id: 1, from: None },
         &mut fx,
     );
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t) }, .. } if *req_id == RequestId::from_raw(1) && t.is_empty())));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t), .. }, .. } if *req_id == RequestId::from_raw(1) && t.is_empty())));
 
     // 8. Non-prompt mark (Osc133("C")) must NOT wake WaitCondition::Idle; PromptArrived (Osc133("A")) DOES wake it.
     let mut vt_cmd2 = StubVt::new(40, 4);
@@ -1700,8 +1761,8 @@ fn session_security_hardening_and_audit_fixes() {
         )));
     }
     s_ev.vt_mut().next_events = vec![
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=a;state=working;app=one").unwrap()),
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=a;state=done;app=two").unwrap()),
+        VtEvent::ProgramStatus(report("id=a;state=working;app=one")),
+        VtEvent::ProgramStatus(report("id=a;state=done;app=two")),
         VtEvent::EpochChanged,
     ];
     fx.clear();
@@ -1883,8 +1944,8 @@ fn session_security_hardening_and_audit_fixes() {
         ClientMsg::GetImageBlob { blob: BlobHash([2; 32]), offset: 0, max_bytes: 0 },
         &mut fx,
     );
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::TextReply { text }, .. } if *req_id == RequestId::from_raw(3) && text.is_empty())));
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::TextReply { text }, .. } if *req_id == RequestId::from_raw(4) && text.is_empty())));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::TextReply { text, .. }, .. } if *req_id == RequestId::from_raw(3) && text.is_empty())));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::TextReply { text, .. }, .. } if *req_id == RequestId::from_raw(4) && text.is_empty())));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::FetchImageBlob { req_id, max_bytes, .. } if *req_id == RequestId::from_raw(5) && *max_bytes == BULK_CHUNK_BYTES as u32)));
     assert!(fx.iter().any(|e| matches!(e, SessionEffect::FetchImageBlob { req_id, max_bytes, .. } if *req_id == RequestId::from_raw(6) && *max_bytes == 1)));
 
@@ -1920,18 +1981,18 @@ fn session_security_hardening_and_audit_fixes() {
         k1,
         att_for(k1),
         RequestId::from_raw(1),
-        ClientMsg::CommandOutput { command_id: 1 },
+        ClientMsg::CommandOutput { command_id: 1, from: None },
         &mut fx,
     );
     s_ep.handle_stream_msg(
         k1,
         att_for(k1),
         RequestId::from_raw(2),
-        ClientMsg::CommandOutput { command_id: 2 },
+        ClientMsg::CommandOutput { command_id: 2, from: None },
         &mut fx,
     );
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: None }, .. } if *req_id == RequestId::from_raw(1))));
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t) }, .. } if *req_id == RequestId::from_raw(2) && t == "1:0:1:39")));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: None, .. }, .. } if *req_id == RequestId::from_raw(1))));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t), .. }, .. } if *req_id == RequestId::from_raw(2) && t == "1:0:1:39")));
 
     // Command 1 ended on the other screen, where the one after it began, so its output cannot be read there
     // either; its start, on the screen now showing again, has a line.
@@ -2070,7 +2131,7 @@ fn session_security_hardening_and_audit_fixes() {
     // Flush first, then mark row 0 dirty at line 1, then advance oldest past line 1 via CLEAR_SB after another scroll:
     s_cl.poll_timers(ts(200), &mut fx);
     s_cl.on_pty_output(b"DIRTY_ROW0", ts(300), wall(300), &mut fx); // dirty_range = [1, 2)
-    // Make oldest jump to 2 without expanding dirty_range past 2: first_active=1, scrollback=1 -> SCROLL -> first_active=2, scrollback=2 -> wait, let's test clamp_span & extract_command_output < oldest directly!
+    // Make oldest jump to 2 without expanding dirty_range past 2: first_active=1, scrollback=1 -> SCROLL -> first_active=2, scrollback=2 -> wait, let's test clamp_span & command_output_page < oldest directly!
     s_cl.on_pty_output(b"SCROLL", ts(301), wall(301), &mut fx); // first_active=2, scrollback=2
     s_cl.on_pty_output(b"CLEAR_SB", ts(302), wall(302), &mut fx); // oldest=2, max_line=5, cols=40 (max_col=39)!
 
@@ -2094,18 +2155,18 @@ fn session_security_hardening_and_audit_fixes() {
         k1,
         att_for(k1),
         RequestId::from_raw(1),
-        ClientMsg::CommandOutput { command_id: 1 },
+        ClientMsg::CommandOutput { command_id: 1, from: None },
         &mut fx,
     );
     s_co.handle_stream_msg(
         k1,
         att_for(k1),
         RequestId::from_raw(2),
-        ClientMsg::CommandOutput { command_id: 2 },
+        ClientMsg::CommandOutput { command_id: 2, from: None },
         &mut fx,
     );
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: None }, .. } if *req_id == RequestId::from_raw(1))));
-    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t) }, .. } if *req_id == RequestId::from_raw(2) && t == "3:0:3:39")));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: None, .. }, .. } if *req_id == RequestId::from_raw(1))));
+    assert!(fx.iter().any(|e| matches!(e, SessionEffect::Send { req_id, msg: BrokerMsg::CommandOutputReply { text: Some(t), .. }, .. } if *req_id == RequestId::from_raw(2) && t == "3:0:3:39")));
 
     // 9. Exhaustive clamp_span boundary table (oldest = 2, max_line = 5, max_col = 39)
     let ep_cl = s_cl.vt().meta().epoch;
@@ -2121,7 +2182,7 @@ fn session_security_hardening_and_audit_fixes() {
         let got = local_fx
             .into_iter()
             .find_map(|e| match e {
-                SessionEffect::Send { msg: BrokerMsg::TextReply { text }, .. } => Some(text),
+                SessionEffect::Send { msg: BrokerMsg::TextReply { text, .. }, .. } => Some(text),
                 _ => None,
             })
             .expect("TextReply");
@@ -2176,9 +2237,9 @@ fn status_clear_per_stream_held_buttons_and_resize_side_effects() {
     // 1. StatusTable Clear + ingest_update invariant enforcement (progress <= 100, non-empty optional strings)
     let mut table = StatusTable::new();
     let mut sfx = Vec::new();
-    table.ingest("state=blocked;kind=permission;progress=50;app=claude", wall(10), &mut sfx);
+    table.ingest_update(report("state=blocked;kind=permission;progress=50;app=claude"), wall(10), &mut sfx);
     assert!(table.root().is_some());
-    table.ingest("state=clear", wall(20), &mut sfx);
+    table.ingest_update(report("state=clear"), wall(20), &mut sfx);
     assert!(table.root().is_none());
 
     table.ingest_update(
@@ -2234,22 +2295,22 @@ fn status_clear_per_stream_held_buttons_and_resize_side_effects() {
         cell_px: CellPx::default(),
     };
     sess.handle_stream_msg(k1, att_for(k1), RequestId::from_raw(1), ClientMsg::Pointer(press0), &mut fx);
-    assert_eq!(sess.drain_pty_write(64), b"M1");
+    assert_eq!(drain_pty_write(&mut sess, 64), b"M1");
     // Stream k2 still has held_buttons == 0!
     sess.handle_stream_msg(k2, att_for(k2), RequestId::from_raw(2), ClientMsg::Pointer(move0), &mut fx);
-    assert_eq!(sess.drain_pty_write(64), b"M0");
+    assert_eq!(drain_pty_write(&mut sess, 64), b"M0");
     // Blur on k1 clears k1's held_buttons!
     sess.handle_stream_msg(k1, att_for(k1), RequestId::from_raw(3), ClientMsg::Focus { focused: false }, &mut fx);
-    let _ = sess.drain_pty_write(64);
+    let _ = drain_pty_write(&mut sess, 64);
     sess.handle_stream_msg(k1, att_for(k1), RequestId::from_raw(4), ClientMsg::Pointer(move0), &mut fx);
-    assert_eq!(sess.drain_pty_write(64), b"M0");
+    assert_eq!(drain_pty_write(&mut sess, 64), b"M0");
     // Detach removes held_buttons entry cleanly
     sess.handle_stream_msg(k1, att_for(k1), RequestId::from_raw(5), ClientMsg::Pointer(press0), &mut fx);
-    let _ = sess.drain_pty_write(64);
+    let _ = drain_pty_write(&mut sess, 64);
     sess.detach_stream(k1, &mut fx);
     sess.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, &mut fx);
     sess.handle_stream_msg(k1, att_for(k1), RequestId::from_raw(6), ClientMsg::Pointer(move0), &mut fx);
-    assert_eq!(sess.drain_pty_write(64), b"M0");
+    assert_eq!(drain_pty_write(&mut sess, 64), b"M0");
 
     // 3. Resize drains VtEvent::SyncOutput(false) and VtEvent::DeviceResponse immediately!
     let mut vt_rs = StubVt::new(40, 4);
@@ -2273,7 +2334,7 @@ fn status_clear_per_stream_held_buttons_and_resize_side_effects() {
         &mut fx,
     );
     assert!(!s_rs.is_sync_held(), "resize emitting SyncOutput(false) must release sync hold");
-    assert_eq!(s_rs.drain_pty_write(64), b"\x1b[48;10;20t");
+    assert_eq!(drain_pty_write(&mut s_rs, 64), b"\x1b[48;10;20t");
 }
 
 #[test]
@@ -2346,7 +2407,8 @@ fn session_machine_runtime_accessors_and_nonblocking_pty_peek_consume() {
     let mut fresh_vt = StubVt::new(100, 30);
     fresh_vt.epoch = 1; // lower than prev_epoch -> must be raised to prev_epoch + 1!
     fx.clear();
-    sess.restore_from_replay(
+    restore_from_replay(
+        &mut sess,
         fresh_vt,
         crate::session::RestoreKeyframe {
             cell_px: new_px,
@@ -2459,9 +2521,12 @@ fn review_mutants_rows_budget_clamp_rect_and_logical_line_expansion() {
     s.poll_timers(ts(500), &mut fx);
     assert_eq!(s.vt().last_search_range.get(), (1, 3));
     // Empty range (lo == hi) must return (lo, lo) untouched without underflowing `hi - 1`
-    assert_eq!(s.expand_to_logical_lines(2, 2, 0, 4), (2, 2));
-    assert_eq!(s.expand_to_logical_lines(1, 2, 0, 4), (1, 3));
-    assert_eq!(s.expand_to_logical_lines(2, 3, 0, 4), (1, 3));
+    assert_eq!(expand_to_logical_lines(s.vt(), 2, 2, 0, 4), (2, 2));
+    assert_eq!(expand_to_logical_lines(s.vt(), 1, 2, 0, 4), (1, 3));
+    assert_eq!(expand_to_logical_lines(s.vt(), 2, 3, 0, 4), (1, 3));
+    // Nothing follows the last row, though it can say that it wraps.
+    s.vt_mut().wrapped_logical = Some((3, 4));
+    assert_eq!(expand_to_logical_lines(s.vt(), 3, 4, 0, 4), (3, 4));
 
     // 4. budget_frame_rows keeps at least 1 row even when budget < row0, keeps exact-boundary rows,
     //    and returns deferred viewport row offsets when over budget!
@@ -2670,18 +2735,18 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     // 2. Prefix-based hierarchical Clear, ancestor app inheritance & propagation, identical-report dedup, on_session_exit.
     let mut table = StatusTable::new();
     let mut sfx = Vec::new();
-    table.ingest("state=working;app=claude;title=Root", wall(10), &mut sfx);
+    table.ingest_update(report("state=working;app=claude;title=Root"), wall(10), &mut sfx);
     assert_eq!(table.root().unwrap().app.as_deref(), Some("claude"));
     // Identical report is deduplicated -> zero effects, revision unchanged!
     sfx.clear();
     let rev_before = table.root().unwrap().changed;
-    table.ingest("state=working;app=claude;title=Root", wall(11), &mut sfx);
+    table.ingest_update(report("state=working;app=claude;title=Root"), wall(11), &mut sfx);
     assert!(sfx.is_empty(), "identical status report must be deduplicated");
     assert_eq!(table.root().unwrap().changed, rev_before);
 
     // Child without `app` inherits ancestor `app=claude` AND emits VerifyForeground!
     sfx.clear();
-    table.ingest("id=build;state=working", wall(12), &mut sfx);
+    table.ingest_update(report("id=build;state=working"), wall(12), &mut sfx);
     assert_eq!(table.get("build").unwrap().app.as_deref(), Some("claude"));
     assert!(
         sfx.iter()
@@ -2690,11 +2755,11 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
 
     // Grandchild inherits from nearest ancestor; sibling with explicit own_app stays independent.
     sfx.clear();
-    table.ingest("id=build/test;state=blocked;kind=permission", wall(13), &mut sfx);
+    table.ingest_update(report("id=build/test;state=blocked;kind=permission"), wall(13), &mut sfx);
     assert_eq!(table.get("build/test").unwrap().app.as_deref(), Some("claude"));
-    table.ingest("id=build/own;state=done;app=cargo", wall(14), &mut sfx);
+    table.ingest_update(report("id=build/own;state=done;app=cargo"), wall(14), &mut sfx);
     assert_eq!(table.get("build/own").unwrap().app.as_deref(), Some("cargo"));
-    table.ingest("id=builder;state=error", wall(15), &mut sfx);
+    table.ingest_update(report("id=builder;state=error"), wall(15), &mut sfx);
     assert_eq!(table.get("builder").unwrap().app.as_deref(), Some("claude"));
 
     // Updating root `own_app` propagates to inheriting descendants (`build`, `build/test`, `builder`) but NOT `build/own`!
@@ -2702,7 +2767,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     let build_rev_before = table.get("build").unwrap().changed;
     assert!(!table.apply_confirmation("build", build_rev_before, Confirmed::Unknown, &mut sfx));
     sfx.clear();
-    table.ingest("state=working;app=codex;title=Root", wall(16), &mut sfx);
+    table.ingest_update(report("state=working;app=codex;title=Root"), wall(16), &mut sfx);
     let root_rev = table.root().unwrap().changed;
     assert_eq!(table.get("build").unwrap().app.as_deref(), Some("codex"));
     assert!(table.get("build").unwrap().changed > root_rev, "descendant revision must strictly exceed ancestor");
@@ -2713,13 +2778,13 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     // Clearing root `own_app` (app=) clears inherited app on descendants, and setting a non-root
     // ancestor `own_app` propagates ONLY to its descendants (never to unrelated siblings like `builder`)!
     sfx.clear();
-    table.ingest("state=working;title=Root", wall(17), &mut sfx);
+    table.ingest_update(report("state=working;title=Root"), wall(17), &mut sfx);
     assert_eq!(table.get("build").unwrap().app, None);
     assert_eq!(table.get("build/test").unwrap().app, None);
     assert_eq!(table.get("builder").unwrap().app, None);
     assert_eq!(table.get("build/own").unwrap().app.as_deref(), Some("cargo"));
     sfx.clear();
-    table.ingest("id=build;state=working;app=make", wall(17), &mut sfx);
+    table.ingest_update(report("id=build;state=working;app=make"), wall(17), &mut sfx);
     assert_eq!(table.get("build/test").unwrap().app.as_deref(), Some("make"));
     assert_eq!(
         table.get("builder").unwrap().app,
@@ -2729,7 +2794,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
 
     // Hierarchical Clear: `id=build` clears `build`, `build/test`, `build/own` but leaves `builder` and root intact!
     sfx.clear();
-    table.ingest("id=build;state=clear", wall(18), &mut sfx);
+    table.ingest_update(report("id=build;state=clear"), wall(18), &mut sfx);
     assert!(table.get("build").is_none());
     assert!(table.get("build/test").is_none());
     assert!(table.get("build/own").is_none());
@@ -2738,8 +2803,8 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
 
     // on_session_exit clears active (`Working`/`Idle`/`Blocked`) and retains terminal (`Error`/`Done`).
     sfx.clear();
-    table.ingest("id=done1;state=done", wall(19), &mut sfx);
-    table.ingest("id=idle1;state=idle", wall(19), &mut sfx);
+    table.ingest_update(report("id=done1;state=done"), wall(19), &mut sfx);
+    table.ingest_update(report("id=idle1;state=idle"), wall(19), &mut sfx);
     sfx.clear();
     table.on_session_exit(&mut sfx);
     assert!(table.root().is_none(), "active root Working must clear on exit");
@@ -2749,7 +2814,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
 
     // Clear with empty id clears everything.
     sfx.clear();
-    table.ingest("state=clear", wall(20), &mut sfx);
+    table.ingest_update(report("state=clear"), wall(20), &mut sfx);
     assert!(table.is_empty());
 
     // 2b. MAX_STATUSES LRU eviction of an ancestor with `own_app` refreshes surviving descendants (`M1`):
@@ -2757,17 +2822,17 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         let mut ev_table = StatusTable::new();
         let mut efx = Vec::new();
         // Oldest non-root entry ("anc") declares `own_app = Some("oldapp")`.
-        ev_table.ingest("id=anc;state=working;app=oldapp", wall(1), &mut efx);
+        ev_table.ingest_update(report("id=anc;state=working;app=oldapp"), wall(1), &mut efx);
         // Newer descendant ("anc/child") inherits `app = Some("oldapp")` from "anc".
-        ev_table.ingest("id=anc/child;state=working", wall(2), &mut efx);
+        ev_table.ingest_update(report("id=anc/child;state=working"), wall(2), &mut efx);
         assert_eq!(ev_table.get("anc/child").unwrap().app.as_deref(), Some("oldapp"));
         // Fill remaining slots up to MAX_STATUSES, then insert a direct child of "anc" ("anc/new") to evict "anc":
         // "anc/new" MUST emit ONLY ONE Updated event with `app: None` (no transient double-Updated!).
         for i in 0..(MAX_STATUSES - 2) {
-            ev_table.ingest(&format!("id=pad{i};state=working"), wall(3 + i as u64), &mut efx);
+            ev_table.ingest_update(report(&format!("id=pad{i};state=working")), wall(3 + i as u64), &mut efx);
         }
         efx.clear();
-        ev_table.ingest("id=anc/new;state=working", wall(999), &mut efx);
+        ev_table.ingest_update(report("id=anc/new;state=working"), wall(999), &mut efx);
         assert!(ev_table.get("anc").is_none(), "oldest non-root ancestor must be evicted");
         assert_eq!(
             ev_table.get("anc/child").unwrap().app,
@@ -2809,8 +2874,8 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         // Emit working (same-chunk cleared by D;0 -> NO VerifyForeground!) + root done;app=claude + D;0:
         live_sess.vt_mut().next_events = vec![
             VtEvent::Osc133 { payload: String::from("C"), at: at(0) },
-            VtEvent::ProgramStatus(crate::status::parse_osc7501("id=w;state=working;app=foo").unwrap()),
-            VtEvent::ProgramStatus(crate::status::parse_osc7501("state=done;app=claude").unwrap()),
+            VtEvent::ProgramStatus(report("id=w;state=working;app=foo")),
+            VtEvent::ProgramStatus(report("state=done;app=claude")),
             VtEvent::Osc133 { payload: String::from("D;0"), at: at(1) },
         ];
         live_sess.on_pty_output(b"a", ts(2), wall(2), &mut lfx);
@@ -2884,8 +2949,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     assert!(fx.is_empty());
 
     // Claimed `app=claude` emits VerifyForeground and DEFERS WaitCondition::Status wakeup!
-    sess.vt_mut().next_events =
-        vec![VtEvent::ProgramStatus(crate::status::parse_osc7501("state=blocked;app=claude").unwrap())];
+    sess.vt_mut().next_events = vec![VtEvent::ProgramStatus(report("state=blocked;app=claude"))];
     sess.on_pty_output(b"x", ts(2), wall(2), &mut fx);
     assert!(
         !fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { .. }, .. })),
@@ -2931,8 +2995,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
 
     // Legitimate update confirmed Matched -> wakes all 3 waiting clients immediately!
     fx.clear();
-    sess.vt_mut().next_events =
-        vec![VtEvent::ProgramStatus(crate::status::parse_osc7501("state=blocked;kind=auth;app=claude").unwrap())];
+    sess.vt_mut().next_events = vec![VtEvent::ProgramStatus(report("state=blocked;kind=auth;app=claude"))];
     sess.on_pty_output(b"y", ts(5), wall(5), &mut fx);
     let changed2 = fx
         .iter()
@@ -2959,8 +3022,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         ts(6),
         &mut fx,
     );
-    sess.vt_mut().next_events =
-        vec![VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working;app=tool").unwrap())];
+    sess.vt_mut().next_events = vec![VtEvent::ProgramStatus(report("state=working;app=tool"))];
     sess.on_pty_output(b"z", ts(7), wall(7), &mut fx);
     let changed3 = fx
         .iter()
@@ -2978,7 +3040,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     );
     // Late waiter registered against an app-less status (`Confirmed::Unknown`) must also NOT wake!
     fx.clear();
-    sess.vt_mut().next_events = vec![VtEvent::ProgramStatus(crate::status::parse_osc7501("state=done").unwrap())];
+    sess.vt_mut().next_events = vec![VtEvent::ProgramStatus(report("state=done"))];
     sess.on_pty_output(b"w", ts(7), wall(7), &mut fx);
     assert!(!fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Waited { .. }, .. })));
     fx.clear();
@@ -3018,8 +3080,8 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         VtEvent::Title(String::from("ReplayedTitle")),
         VtEvent::Osc633 { payload: format!("V;S;11;{};ls", key.as_str()), at: at(2) },
         VtEvent::Osc633 { payload: format!("V;F;11;{};0;/replayed", key.as_str()), at: at(2) },
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working;app=agent").unwrap()),
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=sub;state=done;app=agent").unwrap()),
+        VtEvent::ProgramStatus(report("state=working;app=agent")),
+        VtEvent::ProgramStatus(report("id=sub;state=done;app=agent")),
     ];
     let prior_cmd = CommandRecord {
         id: 1,
@@ -3038,7 +3100,8 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         ReplayRecord::Marks { key: Some(key), last_seq: 15 },
     ];
     fx.clear();
-    sess.restore_from_replay(
+    restore_from_replay(
+        &mut sess,
         fresh,
         RestoreKeyframe {
             cell_px: CellPx { width: 8, height: 16 },
@@ -3070,6 +3133,15 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         ),
         "Seek with emit_status_events must broadcast changed Title"
     );
+    let cwds = |fx: &[SessionEffect]| -> Vec<String> {
+        fx.iter()
+            .filter_map(|e| match e {
+                SessionEffect::Send { msg: BrokerMsg::CwdChanged { cwd }, .. } => Some(cwd.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(cwds(&fx), ["/replayed"]);
     // Old root status cleared + replayed root & `sub` statuses emitted & exposed in active_statuses()!
     assert!(fx.iter().any(
         |e| matches!(e, SessionEffect::Send { msg: BrokerMsg::ProgramStatusCleared { id }, .. } if id.is_empty())
@@ -3100,14 +3172,15 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     let mut fresh2 = StubVt::new(60, 6);
     fresh2.epoch = 1;
     fresh2.next_events = vec![
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working").unwrap()),
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=keep;state=done").unwrap()),
+        VtEvent::ProgramStatus(report("state=working")),
+        VtEvent::ProgramStatus(report("id=keep;state=done")),
         VtEvent::Osc633 { payload: format!("V;S;12;{};echo", key.as_str()), at: at(2) },
         VtEvent::Osc633 { payload: format!("V;F;12;{};0;/stay", key.as_str()), at: at(2) },
     ];
     let tail_no_epoch = [ReplayRecord::Output { at_ms: wall(102), bytes: b"SEEK_TARGET row" }];
     fx.clear();
-    sess.restore_from_replay(
+    restore_from_replay(
+        &mut sess,
         fresh2,
         RestoreKeyframe {
             cell_px: CellPx { width: 9, height: 18 },
@@ -3127,6 +3200,7 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         fx.iter().any(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::Title { title }, .. } if title.is_empty())),
         "Seek clearing Title must broadcast empty Title"
     );
+    assert_eq!(cwds(&fx), ["/stay"]);
     assert_eq!(sess.active_statuses().len(), 1, "CommandFinished during replay must clear active statuses");
     assert_eq!(sess.active_statuses()[0].id, "keep");
     assert_eq!(sess.commands()[1].output_line, Some(2));
@@ -3135,6 +3209,21 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
         SessionEffect::Send { msg: BrokerMsg::SearchMatches { epoch, matches, .. }, .. }
         if *epoch == sess.vt().meta().epoch && !matches.is_empty()
     )));
+    let kept = RestoreKeyframe {
+        cell_px: CellPx { width: 9, height: 18 },
+        marks_mode: MarksMode::Keyed(key),
+        marks_last_seq: 11,
+        marks_active_vouched_seq: None,
+        marks_refused: 0,
+        last_cwd: Some("/stay".into()),
+        commands: vec![prior_cmd.clone()],
+    };
+    fx.clear();
+    restore_from_replay(&mut sess, StubVt::new(60, 6), kept.clone(), &[], true, &mut fx);
+    assert_eq!(cwds(&fx), [""; 0], "the directory is the one it was");
+    fx.clear();
+    restore_from_replay(&mut sess, StubVt::new(60, 6), RestoreKeyframe { last_cwd: None, ..kept }, &[], true, &mut fx);
+    assert_eq!(cwds(&fx), [""], "none is known there");
     // MarksTracker::restore_from_keyframe truncates > MAX_COMMANDS, normalizes multiple Running records,
     // and resists u64::MAX overflow panics (`B2`)!
     let mut many_cmds = Vec::with_capacity(MAX_COMMANDS + 3);
@@ -3214,10 +3303,8 @@ fn pr5_osc7501_full_parity_spoofing_rejection_and_transactional_restore() {
     // `finish_replay(..., ReplayFinish::Live)` (`B2`): finalizes stuck Running command, clears active statuses,
     // resets last_seq unconditionally (even for SAME marks_key!), and assigns non-colliding IDs!
     let mut live_vt = StubVt::new(40, 4);
-    live_vt.next_events = vec![
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working").unwrap()),
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=d;state=done").unwrap()),
-    ];
+    live_vt.next_events =
+        vec![VtEvent::ProgramStatus(report("state=working")), VtEvent::ProgramStatus(report("id=d;state=done"))];
     let (mut live_restore, live_replay) = SessionMachine::replaying(
         sid(92),
         live_vt,
@@ -3585,7 +3672,8 @@ fn text_matches_in_range_chunked_halves_on_max_string_truncation() {
     let mut fresh = StubVt::new(80, 24);
     fresh.fail_next_resize = true;
     fx.clear();
-    sess.restore_from_replay(
+    restore_from_replay(
+        &mut sess,
         fresh,
         RestoreKeyframe {
             cell_px: orig_px,
@@ -3624,7 +3712,8 @@ fn text_matches_in_range_chunked_halves_on_max_string_truncation() {
         end_line: Some(50_002),
     };
     fx.clear();
-    sess.restore_from_replay(
+    restore_from_replay(
+        &mut sess,
         ep_vt,
         RestoreKeyframe {
             cell_px: orig_px,
@@ -3682,8 +3771,8 @@ fn text_matches_in_range_chunked_halves_on_max_string_truncation() {
     // returns `true` iff `id == ""` AND `confirmed == Confirmed::Matched`.
     let mut table = crate::status::StatusTable::new();
     let mut sfx = Vec::new();
-    table.ingest("state=working;app=claude", wall(1), &mut sfx);
-    table.ingest("id=sub;state=working;app=claude", wall(2), &mut sfx);
+    table.ingest_update(report("state=working;app=claude"), wall(1), &mut sfx);
+    table.ingest_update(report("id=sub;state=working;app=claude"), wall(2), &mut sfx);
     let root_ch = table.get("").unwrap().changed;
     let sub_ch = table.get("sub").unwrap().changed;
     sfx.clear();
@@ -3754,11 +3843,6 @@ fn pr114_round6_cumulative_search_cap_and_text_of_oob() {
     }
 
     impl VtEngine for DenseSearchVt {
-        // Matches are counted per line, so where a logical line starts never moves one.
-        fn search_matches_overlap(&self) -> bool {
-            true
-        }
-
         fn feed(&mut self, bytes: &[u8], _events: &mut Vec<VtEvent>) {
             let cmd = core::str::from_utf8(bytes).unwrap_or("");
             if let Some(rest) = cmd.strip_prefix("ADD:") {
@@ -3999,7 +4083,7 @@ fn pr114_round6_cumulative_search_cap_and_text_of_oob() {
     );
     assert!(fx.iter().any(|e| matches!(
         e,
-        SessionEffect::Send { msg: BrokerMsg::TextReply { text }, .. } if text.is_empty()
+        SessionEffect::Send { msg: BrokerMsg::TextReply { text, .. }, .. } if text.is_empty()
     )));
 }
 
@@ -4027,9 +4111,7 @@ fn audit_b1_session_coalesces_state_events_per_feed_and_rate_limits_bursty_ones(
         events.push(VtEvent::Title(format!("title-{i}")));
         events.push(VtEvent::Cwd(format!("file://host/dir-{i}")));
         events.push(VtEvent::Progress { state: ProgressState::Running, percent: Some((i % 100) as u8) });
-        events.push(VtEvent::ProgramStatus(
-            crate::status::parse_osc7501(&format!("id=a;state=working;app=tool;msg=m{i}")).unwrap(),
-        ));
+        events.push(VtEvent::ProgramStatus(report(&format!("id=a;state=working;app=tool;message=m{i}"))));
         events.push(VtEvent::Bell);
         events.push(VtEvent::Notification { title: format!("n{i}"), body: String::from("b") });
         events.push(VtEvent::Clipboard { selection: String::from("c"), data: format!("d{i}") });
@@ -4072,8 +4154,8 @@ fn audit_b1_session_coalesces_state_events_per_feed_and_rate_limits_bursty_ones(
 
     // An ephemeral status created and cleared in the same feed cancels out completely (H7).
     sess.vt_mut().next_events = vec![
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=ephemeral;state=working;app=tool").unwrap()),
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=ephemeral;state=clear").unwrap()),
+        VtEvent::ProgramStatus(report("id=ephemeral;state=working;app=tool")),
+        VtEvent::ProgramStatus(report("id=ephemeral;state=clear")),
     ];
     fx.clear();
     sess.on_pty_output(b"NOOP", ts(20_000), wall(20_000), &mut fx);
@@ -4081,15 +4163,14 @@ fn audit_b1_session_coalesces_state_events_per_feed_and_rate_limits_bursty_ones(
     assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::ProgramStatusCleared { id } if id == "ephemeral")), 0);
 
     // A pre-existing status updated and cleared in the same feed sends only the clearing.
-    sess.vt_mut().next_events =
-        vec![VtEvent::ProgramStatus(crate::status::parse_osc7501("id=b;state=working;app=tool").unwrap())];
+    sess.vt_mut().next_events = vec![VtEvent::ProgramStatus(report("id=b;state=working;app=tool"))];
     fx.clear();
     sess.on_pty_output(b"NOOP", ts(21_000), wall(21_000), &mut fx);
     assert_eq!(sent(&fx, &|m| matches!(m, BrokerMsg::ProgramStatus(rec) if rec.id == "b")), 2);
 
     sess.vt_mut().next_events = vec![
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=b;state=done;app=tool").unwrap()),
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("id=b;state=clear").unwrap()),
+        VtEvent::ProgramStatus(report("id=b;state=done;app=tool")),
+        VtEvent::ProgramStatus(report("id=b;state=clear")),
     ];
     fx.clear();
     sess.on_pty_output(b"NOOP", ts(22_000), wall(22_000), &mut fx);
@@ -4188,6 +4269,44 @@ fn text_wait_resize_scans_in_shared_chunks_only_for_changed_grids() {
     session.vt().text_of_spans.borrow_mut().clear();
     resize(&mut session, 24);
     assert!(session.vt().text_of_spans.borrow().is_empty());
+    assert_eq!(session.next_deadline(), None);
+}
+
+/// Reflow can move every match, so a live search looks again after it: once for all the resizes of a window
+/// drag, and not for a resize that moves no line.
+#[test]
+fn a_live_search_looks_again_once_after_the_resizes_that_reflow() {
+    let mut session = SessionMachine::new(
+        sid(1),
+        StubVt::new(40, 4),
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let key = (conn(1), nz_stream(1));
+    let mut fx = Vec::new();
+    session.attach_stream(key, att_for(key), SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, &mut fx);
+    let send = |session: &mut SessionMachine<_>, msg| {
+        session.handle_stream_msg(key, att_for(key), RequestId::from_raw(3), msg, &mut Vec::new());
+    };
+    let resize = |cols, width| ClientMsg::ExplicitResize {
+        size: GridSize::new(cols, 4).unwrap(),
+        cell_px: CellPx { width, height: 16 },
+    };
+    send(&mut session, ClientMsg::SetSearch { query: "x".into(), case_sensitive: true });
+    let searched = session.vt().search_calls.get();
+
+    send(&mut session, resize(40, 9)); // Pixel geometry only.
+    assert_eq!(session.next_deadline(), None, "no line moved");
+
+    send(&mut session, resize(32, 9));
+    send(&mut session, resize(24, 9));
+    assert_eq!(session.vt().search_calls.get(), searched, "not while the window is dragged");
+    assert_eq!(session.next_deadline(), Some(ts(SEARCH_COALESCE_MS)));
+    fx.clear();
+    session.poll_timers(ts(SEARCH_COALESCE_MS), &mut fx);
+    let found = |e: &&SessionEffect| matches!(e, SessionEffect::Send { msg: BrokerMsg::SearchMatches { .. }, .. });
+    assert_eq!(fx.iter().filter(found).count(), 1, "{fx:?}");
     assert_eq!(session.next_deadline(), None);
 }
 
@@ -4314,7 +4433,7 @@ fn audit_b3_a_record_replayed_in_parts_is_the_record_replayed_whole() {
         ReplayRecord::Output { at_ms: wall(7), bytes: b"abcdef" },
         ReplayRecord::Resize { size: resized, cell_px: CellPx { width: 9, height: 18 } },
     ];
-    whole.restore_from_replay(fresh, keyframe(), &tail, false, &mut Vec::new());
+    restore_from_replay(&mut whole, fresh, keyframe(), &tail, false, &mut Vec::new());
 
     let mut parts = SessionMachine::new(
         sid(2),
@@ -4425,7 +4544,7 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
         })
         .count();
     assert_eq!(cmd_events, 64, "unvouched CommandStarted+CommandFinished must be capped at exact window limit");
-    assert!(sess.dropped_events() >= 136, "dropped unvouched command events must be counted");
+    assert_eq!(sess.dropped_events(), 0, "a command event past the limit is held, not dropped");
 
     // Unvouched CommandFinished is also capped at 64 per window!
     sess.vt_mut().next_events = (0..100)
@@ -4484,8 +4603,7 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
 
     // Direct `SessionMachine::pending_fg_verifications()` unit coverage (H5).
     assert!(keyed.pending_fg_verifications().is_empty());
-    keyed.vt_mut().next_events =
-        vec![VtEvent::ProgramStatus(crate::status::parse_osc7501("id=sub;state=working;app=claude").unwrap())];
+    keyed.vt_mut().next_events = vec![VtEvent::ProgramStatus(report("id=sub;state=working;app=claude"))];
     fx.clear();
     keyed.on_pty_output(b"ST_PEND", ts(200), wall(200), &mut fx);
     let pending = keyed.pending_fg_verifications();
@@ -4506,13 +4624,8 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
         CellPx::default(),
     );
     st_sess.attach_stream(k1, att_for(k1), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut fx);
-    st_sess.vt_mut().next_events = (0..300)
-        .map(|i| {
-            VtEvent::ProgramStatus(
-                crate::status::parse_osc7501(&format!("id=ephem-{i};state=working;title=t")).unwrap(),
-            )
-        })
-        .collect();
+    st_sess.vt_mut().next_events =
+        (0..300).map(|i| VtEvent::ProgramStatus(report(&format!("id=ephem-{i};state=working;title=t")))).collect();
     fx.clear();
     st_sess.on_pty_output(b"ST_FLOOD", ts(100), wall(100), &mut fx);
     let cleared = fx
@@ -4533,18 +4646,14 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
     let big_msg = "M".repeat(250);
     inherit_sess.vt_mut().next_events = (0..255)
         .map(|i| {
-            VtEvent::ProgramStatus(
-                crate::status::parse_osc7501(&format!("id=child/{i};state=working;title={big_msg};message={big_msg}"))
-                    .unwrap(),
-            )
+            VtEvent::ProgramStatus(report(&format!("id=child/{i};state=working;title={big_msg};message={big_msg}")))
         })
         .collect();
     inherit_sess.on_pty_output(b"INIT", ts(1_000), wall(1_000), &mut fx);
     let mut total_status_events = 0usize;
     for turn in 0..80u64 {
         let app = if turn % 2 == 0 { "appA" } else { "appB" };
-        inherit_sess.vt_mut().next_events =
-            vec![VtEvent::ProgramStatus(crate::status::parse_osc7501(&format!("state=working;app={app}")).unwrap())];
+        inherit_sess.vt_mut().next_events = vec![VtEvent::ProgramStatus(report(&format!("state=working;app={app}")))];
         fx.clear();
         inherit_sess.on_pty_output(b"TOGGLE", ts(20_000 + turn), wall(20_000 + turn), &mut fx);
         total_status_events +=
@@ -4554,11 +4663,9 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
         total_status_events < 255 * 80,
         "cross-turn status cascade must hit MAX_EVENT_BYTES_PER_WINDOW cap, got {total_status_events}"
     );
-    assert!(inherit_sess.dropped_events() > 0);
     // Reviewer #2 (H6/H7): `apply_status_confirmation` replies for all 256 inheriting statuses
     // MUST ALSO be gated by `MAX_EVENT_BYTES_PER_WINDOW` so fg_worker replies cannot bypass it!
     let mut confirm_broadcasts = 0usize;
-    let dropped_before = inherit_sess.dropped_events();
     let pending_all = inherit_sess.pending_fg_verifications();
     assert_eq!(pending_all.len(), 256);
     fx.clear();
@@ -4568,7 +4675,17 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
     confirm_broadcasts +=
         fx.iter().filter(|e| matches!(e, SessionEffect::Send { msg: BrokerMsg::ProgramStatus(_), .. })).count();
     assert_eq!(confirm_broadcasts, 0, "apply_status_confirmation must respect exhausted MAX_EVENT_BYTES_PER_WINDOW");
-    assert!(inherit_sess.dropped_events() > dropped_before);
+    assert_eq!(inherit_sess.dropped_events(), 0, "a status past the limit is held, not dropped");
+    fx.clear();
+    inherit_sess.poll_timers(ts(20_000 + BURST_EVENT_WINDOW_MS), &mut fx);
+    let resent: Vec<&StatusRecord> = fx
+        .iter()
+        .filter_map(|e| match e {
+            SessionEffect::Send { msg: BrokerMsg::ProgramStatus(rec), .. } => Some(&**rec),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resent, inherit_sess.active_statuses().iter().collect::<Vec<_>>(), "each status is sent as it now is");
 
     // 3. H8: FetchRows clamps `from_line < oldest_line` to `oldest_line`, and skips `extract_history_rows`
     //    entirely when the requested range is completely evicted (`effective_count == 0`).
@@ -4839,17 +4956,15 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
         .iter()
         .find_map(|e| match e {
             SessionEffect::Send { msg: BrokerMsg::SearchMatches { matches, truncated, .. }, .. } => {
-                Some((matches.len(), *truncated))
+                Some((matches.len(), matches[0].start.col, *truncated))
             }
             _ => None,
         })
         .expect("SearchMatches over MAX boundary");
-    assert_eq!(m7b_over, (apack_proto::MAX_SEARCH_MATCHES, true));
+    assert_eq!(m7b_over, (apack_proto::MAX_SEARCH_MATCHES, 2, true), "the two oldest matches are the ones cut");
 
-    // 7. M7c: Eviction + non-adjacent dirty range emits two disjoint SearchDeltas (head + dirty),
-    //    while eviction + adjacent dirty range merges into one combined SearchDelta!
+    // 7. Eviction and a changed range are two disjoint deltas, and the lines between them are not searched.
     let mut vt_m7c = StubVt::new(20, 4);
-    vt_m7c.non_overlapping = true;
     vt_m7c.first_active_line = 100;
     vt_m7c.scrollback = 50; // oldest = 50
     vt_m7c.dirty.full_dirty = false;
@@ -4879,14 +4994,10 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
             _ => None,
         })
         .collect();
-    // Expect: eviction [50, 55), head [55, 56), and dirty [100, 109) — NO single delta spanning 55..109!
-    assert_eq!(deltas.len(), 3, "expected eviction + head + disjoint dirty deltas, got {deltas:?}");
-    assert_eq!(deltas[0], (50, 55));
-    assert_eq!(deltas[1], (55, 56));
-    assert!(deltas[2].0 >= 100, "dirty delta must not merge across untouched middle lines: {deltas:?}");
+    assert_eq!(deltas, [(50, 55), (108, 109)]);
+    assert_eq!(m7c.vt().last_search_range.get(), (108, 109));
 
-    // Adjacent case (`head_hi >= lo`): eviction to 105 with zero scrollback so `oldest == first_active == 105`
-    // and dirty row 0 (`lo == 105 <= head_hi == 106`) merges head + dirty into ONE delta!
+    // The changed range may begin at the first line left.
     m7c.vt_mut().first_active_line = 106;
     m7c.vt_mut().scrollback = 0; // oldest = 106
     m7c.vt_mut().dirty = DirtyViewport { scroll_delta: 0, dirty_rows: vec![0], full_dirty: false };
@@ -4902,9 +5013,7 @@ fn audit8_slice2_event_budgets_fetch_rows_clamp_marks_clamp_and_search_deltas() 
             _ => None,
         })
         .collect();
-    assert_eq!(adj_deltas.len(), 2, "adjacent head + dirty must merge into 1 delta (+ eviction): {adj_deltas:?}");
-    assert_eq!(adj_deltas[0], (55, 106));
-    assert_eq!(adj_deltas[1].0, 106);
+    assert_eq!(adj_deltas, [(55, 106), (106, 107)]);
 }
 
 #[test]
@@ -5198,7 +5307,8 @@ fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
     target_vt.rows[0] = "SEEK_FOUND".into();
     target_vt.next_events = vec![VtEvent::Osc133 { payload: "A".into(), at: at(0) }];
     fx.clear();
-    s_seek.restore_from_replay(
+    restore_from_replay(
+        &mut s_seek,
         target_vt,
         crate::session::RestoreKeyframe {
             cell_px: CellPx::default(),
@@ -5244,10 +5354,8 @@ fn audit9_b2_h3_l3_deferred_status_bounded_wait_scans_and_multiline_wait() {
     let k_ev = (conn(2), nz_stream(1));
     live_base.attach_stream(k_ev, att_for(k_ev), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut r3_fx);
     let mut dead_vt = StubVt::new(80, 4);
-    dead_vt.next_events = vec![
-        VtEvent::Osc133 { payload: "A".into(), at: at(0) },
-        VtEvent::ProgramStatus(crate::status::parse_osc7501("state=working").unwrap()),
-    ];
+    dead_vt.next_events =
+        vec![VtEvent::Osc133 { payload: "A".into(), at: at(0) }, VtEvent::ProgramStatus(report("state=working"))];
     let pending_live_replay = live_base.restore_replaying(
         dead_vt,
         crate::session::RestoreKeyframe {
@@ -5388,7 +5496,9 @@ fn command_output_stops_where_the_command_did() {
             SessionMachine::new(sid(1), vt, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
         let mut fx = Vec::new();
         sess.on_pty_output(b"NOOP", ts(1), wall(1), &mut fx);
-        sess.extract_command_output(1)
+        let (text, next) = sess.command_output_page(1, None)?;
+        assert_eq!(next, None);
+        Some(text)
     };
     // At the start of a line nothing was printed on that line: the shell's next prompt is drawn there.
     assert_eq!(output(at(1), at(3)).as_deref(), Some("1:0:2:39"));
@@ -5404,6 +5514,78 @@ fn command_output_stops_where_the_command_did() {
     assert_eq!(output(at(1), on_alt(at(3))), None);
     assert_eq!(output(on_alt(at(1)), at(3)), None);
     assert_eq!(output(None, at(3)), None);
+}
+
+#[test]
+fn command_output_goes_on_from_a_cell_it_holds() {
+    let mut vt = StubVt::new(40, 6);
+    vt.next_events =
+        vec![VtEvent::Osc133 { payload: "C".into(), at: at(1) }, VtEvent::Osc133 { payload: "D;0".into(), at: at(4) }];
+    let mut sess = SessionMachine::new(sid(1), vt, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    sess.on_pty_output(b"NOOP", ts(1), wall(1), &mut Vec::new());
+    let page = |sess: &SessionMachine<StubVt>, line, col| {
+        sess.command_output_page(1, Some(CellPos { line, col })).map(|(text, _)| text)
+    };
+    assert_eq!(page(&sess, 2, 0).as_deref(), Some("2:0:3:39"));
+    assert_eq!(page(&sess, 2, 7).as_deref(), Some("2:7:3:39"));
+    assert_eq!(page(&sess, 0, 0).as_deref(), Some("1:0:3:39"), "nothing before the output is the command's");
+    assert_eq!(page(&sess, 4, 0).as_deref(), Some(""));
+
+    // The first lines leave the history while a client reads the rest
+    sess.vt_mut().first_active_line = 2;
+    assert_eq!(sess.command_output_page(1, None), None);
+    assert_eq!(page(&sess, 1, 0), None);
+    assert_eq!(page(&sess, 2, 0).as_deref(), Some("2:0:3:39"));
+}
+
+/// Pages name the epoch they were cut in, and a cell of another one is nothing to go on from.
+#[test]
+fn command_output_pages_belong_to_one_epoch() {
+    let (mut sess, key) = claimed_session_with_events();
+    let mut fx = Vec::new();
+    feed_events(&mut sess, quick_commands(1), 1, &mut fx);
+    let epoch = sess.vt().meta().epoch;
+    for (epoch, answered) in [(epoch, true), (epoch + 1, false)] {
+        fx.clear();
+        let from = Some(TextCursor { epoch, pos: CellPos { line: 0, col: 0 } });
+        let ask = ClientMsg::CommandOutput { command_id: 1, from };
+        sess.handle_stream_msg(key, att_for(key), RequestId::from_raw(1), ask, &mut fx);
+        let [SessionEffect::Send { msg, .. }] = fx.as_slice() else { panic!("one answer: {fx:?}") };
+        match msg {
+            BrokerMsg::CommandOutputReply { text: Some(_), next: None } => assert!(answered),
+            BrokerMsg::Error { code: ErrorCode::StaleEpoch, .. } => assert!(!answered),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn subscribers_are_told_of_a_recording_only_when_its_state_changes() {
+    use apack_proto::types::RecordingState::{Active, Failed, Off};
+    let mut sess = SessionMachine::new(
+        sid(1),
+        StubVt::new(40, 6),
+        ResizePolicy::LatestActive,
+        MarksMode::Claimed,
+        CellPx::default(),
+    );
+    let mut fx = Vec::new();
+    for (stream, flags) in [(1, SubFlags::EVENTS), (2, SubFlags::RAW_OUTPUT)] {
+        let key = (conn(1), nz_stream(stream));
+        sess.attach_stream(key, att_for(key), SubFlags::from_bits(flags).unwrap(), None, &mut fx);
+    }
+    fx.clear();
+    for (state, news) in [(Off, false), (Active, true), (Active, false), (Failed, true), (Failed, false), (Off, true)] {
+        sess.set_recording(state, &mut fx);
+        let told: Vec<_> = fx
+            .drain(..)
+            .map(|effect| match effect {
+                SessionEffect::Send { stream_id, msg: BrokerMsg::Recording { state }, .. } => (stream_id.raw(), state),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(told, if news { vec![(1, state)] } else { vec![] });
+    }
 }
 
 #[test]
@@ -5444,4 +5626,321 @@ fn an_engine_is_asked_to_keep_only_the_places_commands_name() {
     sess.replay_record(&ReplayRecord::Output { at_ms: wall(3), bytes: b"NOOP" });
     sess.replay_record(&ReplayRecord::Output { at_ms: wall(4), bytes: b"NOOP" });
     assert_eq!(sess.vt().retained, [kept]);
+}
+
+/// What a client that applies every event it is sent knows of a session.
+#[derive(Debug, Default, PartialEq)]
+struct Told {
+    title: String,
+    cwd: String,
+    statuses: BTreeMap<String, StatusRecord>,
+    commands: Vec<CommandRecord>,
+}
+
+impl Told {
+    /// What a client has to end up with.
+    fn all_of(sess: &SessionMachine<StubVt>) -> Self {
+        Self {
+            title: sess.title().into(),
+            cwd: sess.cwd().unwrap_or_default().into(),
+            statuses: sess.active_statuses().into_iter().map(|rec| (rec.id.clone(), rec)).collect(),
+            commands: sess.commands(),
+        }
+    }
+
+    /// Applies the events of `fx` to one subscriber as `@apackdev/terminal-view` does, answering how many
+    /// there were.
+    fn apply(&mut self, key: (ConnId, NonZeroStreamId), fx: &mut Vec<SessionEffect>) -> usize {
+        let mut events = 0;
+        for e in fx.drain(..) {
+            let SessionEffect::Send { conn, stream_id, req_id: RequestId::PUSH, msg, .. } = e else { continue };
+            if (conn, stream_id) != (key.0, key.1.as_stream_id()) {
+                continue;
+            }
+            events += 1;
+            match msg {
+                BrokerMsg::Title { title } => self.title = title,
+                BrokerMsg::CwdChanged { cwd } => self.cwd = cwd,
+                BrokerMsg::ProgramStatus(rec) => {
+                    self.statuses.insert(rec.id.clone(), *rec);
+                }
+                BrokerMsg::ProgramStatusCleared { id } => {
+                    self.statuses.remove(&id);
+                }
+                BrokerMsg::CommandStarted(rec) | BrokerMsg::CommandFinished(rec) => {
+                    match self.commands.iter_mut().find(|c| c.id == rec.id) {
+                        Some(known) => *known = *rec,
+                        None => self.commands.push(*rec),
+                    }
+                    if self.commands.len() > MAX_COMMANDS {
+                        self.commands.remove(0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        events
+    }
+}
+
+/// A session whose shell integration has no key, and one `SUB_EVENTS` subscriber.
+fn claimed_session_with_events() -> (SessionMachine<StubVt>, (ConnId, NonZeroStreamId)) {
+    let vt = StubVt::new(40, 4);
+    let mut sess = SessionMachine::new(sid(1), vt, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    let key = (conn(1), nz_stream(1));
+    sess.attach_stream(key, att_for(key), SubFlags::from_bits(SubFlags::EVENTS).unwrap(), None, &mut Vec::new());
+    (sess, key)
+}
+
+fn feed_events(sess: &mut SessionMachine<StubVt>, events: Vec<VtEvent>, now: u64, fx: &mut Vec<SessionEffect>) {
+    sess.vt_mut().next_events = events;
+    sess.on_pty_output(b"NOOP", ts(now), wall(now), fx);
+}
+
+/// `count` commands that start and finish at once.
+fn quick_commands(count: usize) -> Vec<VtEvent> {
+    let mark = |payload: &str| VtEvent::Osc133 { payload: payload.into(), at: at(0) };
+    (0..count).flat_map(|_| [mark("C"), mark("D;0")]).collect()
+}
+
+/// More commands than the limit allows in a second: clients hear of the rest in the seconds that follow,
+/// in the order they ran, and end up with the session's own list.
+#[test]
+fn commands_past_the_limit_are_told_of_when_the_next_window_opens() {
+    let window = BURST_EVENT_WINDOW_MS;
+    let (mut sess, key) = claimed_session_with_events();
+    let (mut told, mut fx) = (Told::default(), Vec::new());
+
+    feed_events(&mut sess, quick_commands(40), 100, &mut fx);
+    assert_eq!(told.apply(key, &mut fx), 64);
+    assert_eq!(told.commands, sess.commands()[..32]);
+    assert_eq!(sess.next_deadline(), Some(ts(100 + window)));
+
+    // One that runs meanwhile waits behind them
+    feed_events(&mut sess, quick_commands(1), 101, &mut fx);
+    sess.poll_timers(ts(100 + window - 1), &mut fx);
+    assert_eq!(told.apply(key, &mut fx), 0);
+
+    // Each is told of once, as it now is
+    sess.poll_timers(ts(100 + window), &mut fx);
+    assert_eq!(told.apply(key, &mut fx), 9);
+    assert_eq!(told, Told::all_of(&sess));
+    assert_eq!(sess.next_deadline(), None, "nothing waits any more");
+
+    // What is held has windows of its own to pass, a limit's worth in each
+    feed_events(&mut sess, quick_commands(100), 10_000, &mut fx);
+    let mut sent = vec![told.apply(key, &mut fx)];
+    while let Some(deadline) = sess.next_deadline() {
+        sess.poll_timers(deadline, &mut fx);
+        sent.push(told.apply(key, &mut fx));
+    }
+    assert_eq!(sent, [64, 64, 4]);
+    assert_eq!(told, Told::all_of(&sess));
+
+    // Output in the next window sends what is held as well as the timer would
+    feed_events(&mut sess, quick_commands(33), 20_000, &mut fx);
+    let mark = VtEvent::Osc133 { payload: "C".into(), at: at(0) };
+    feed_events(&mut sess, vec![mark], 20_000 + window, &mut fx);
+    assert_eq!(told.apply(key, &mut fx), 64 + 2);
+    assert_eq!(told, Told::all_of(&sess));
+    assert_eq!(told.commands.last().unwrap().outcome, CommandOutcome::Running);
+    assert_eq!(sess.next_deadline(), None);
+
+    // More than the session keeps: those it let go of are not told of
+    feed_events(&mut sess, quick_commands(3 * MAX_COMMANDS), 30_000, &mut fx);
+    let mut sent = vec![told.apply(key, &mut fx)];
+    while let Some(deadline) = sess.next_deadline() {
+        sess.poll_timers(deadline, &mut fx);
+        sent.push(told.apply(key, &mut fx));
+    }
+    assert_eq!(sent, [64, 64, 64, 64, 64]);
+    assert_eq!(told, Told::all_of(&sess));
+    assert_eq!(sess.dropped_events(), 0);
+}
+
+/// Nothing comes after an exit, so all state held back is told before it. Of the commands only the end of the
+/// running one is: the broker sends the whole list with the exit, once for every stream.
+#[test]
+fn an_exit_tells_the_state_the_limit_held_back() {
+    let (mut sess, key) = claimed_session_with_events();
+    let (mut told, mut fx) = (Told::default(), Vec::new());
+    let mut events = quick_commands(100);
+    events.push(VtEvent::Osc133 { payload: "C".into(), at: at(0) });
+    feed_events(&mut sess, events, 100, &mut fx);
+    spend_event_bytes(&mut sess, 101, &mut fx);
+    let done = report("id=job;state=done;message=ok");
+    feed_events(&mut sess, vec![VtEvent::Title("late".into()), VtEvent::ProgramStatus(done)], 102, &mut fx);
+    told.apply(key, &mut fx);
+    assert_eq!((told.title.as_str(), told.statuses.len(), told.commands.len()), ("", 0, 32));
+
+    sess.on_process_exit(Some(0), None, Vec::new(), wall(200), &mut fx);
+    assert!(matches!(fx.last(), Some(SessionEffect::Send { msg: BrokerMsg::Exited { .. }, .. })), "{:?}", fx.last());
+    told.apply(key, &mut fx);
+    let all = Told::all_of(&sess);
+    assert_eq!((told.title.as_str(), told.commands.len()), ("late", 33));
+    assert_eq!(told.statuses["job"].message.as_deref(), Some("ok"));
+    assert_eq!(told.commands.last(), all.commands.last());
+    assert_ne!(told.commands.last().unwrap().outcome, CommandOutcome::Running);
+    assert_eq!(told, Told { commands: told.commands.clone(), ..all });
+    assert_eq!(sess.next_deadline(), None);
+}
+
+/// Has a program fill what is left of this window's event bytes with clipboard text, to the last byte.
+fn spend_event_bytes(sess: &mut SessionMachine<StubVt>, now: u64, fx: &mut Vec<SessionEffect>) {
+    let clip = |len: usize| VtEvent::Clipboard { selection: "c".into(), data: "x".repeat(len) };
+    // Halving steps, each refused when it no longer fits
+    let mut len = apack_proto::MAX_STRING_BYTES;
+    let mut events = Vec::new();
+    while len > 0 {
+        events.extend([clip(len), clip(len)]);
+        len /= 2;
+    }
+    for pair in events.chunks(2) {
+        feed_events(sess, pair.to_vec(), now, fx);
+    }
+}
+
+/// Once a window's bytes are spent, clients hear in the next one of the state as it then is, and nothing of
+/// what came and went between.
+#[test]
+fn state_past_the_byte_limit_is_told_as_it_is_when_the_next_window_opens() {
+    let window = BURST_EVENT_WINDOW_MS;
+    let (mut sess, key) = claimed_session_with_events();
+    let (mut told, mut fx) = (Told::default(), Vec::new());
+    let status = |spec: &str| VtEvent::ProgramStatus(report(spec));
+    let progress = |state, percent| VtEvent::Progress { state, percent };
+    feed_events(&mut sess, vec![status("id=kept;state=done"), status("id=gone;state=done")], 0, &mut fx);
+    told.apply(key, &mut fx);
+    assert_eq!(told, Told::all_of(&sess));
+
+    spend_event_bytes(&mut sess, 5_000, &mut fx);
+    fx.clear();
+    let first = vec![
+        VtEvent::Title("one".into()),
+        VtEvent::Cwd("/one".into()),
+        progress(ProgressState::Running, Some(10)),
+        status("id=kept;state=error"),
+        status("id=gone;state=clear"),
+        status("id=new;state=working"),
+        status("id=brief;state=working"),
+    ];
+    feed_events(&mut sess, first, 5_001, &mut fx);
+    // A clear is never held back: its id cost more to announce
+    let [SessionEffect::Send { msg: BrokerMsg::ProgramStatusCleared { id }, .. }] = fx.as_slice() else {
+        panic!("only the clear fits: {fx:?}")
+    };
+    assert_eq!(id, "gone");
+    told.apply(key, &mut fx);
+    assert_eq!(sess.next_deadline(), Some(ts(5_000 + window)));
+
+    let second = vec![
+        VtEvent::Title("two".into()),
+        VtEvent::Cwd("/two".into()),
+        progress(ProgressState::Running, Some(20)),
+        status("id=new;state=blocked;kind=auth"),
+        status("id=brief;state=clear"),
+    ];
+    feed_events(&mut sess, second, 5_002, &mut fx);
+    assert_eq!(fx, [], "`brief` was never announced, so its end is not either");
+
+    sess.poll_timers(ts(5_000 + window), &mut fx);
+    let shown: Vec<_> = fx
+        .iter()
+        .filter_map(|e| match e {
+            SessionEffect::Send { msg: BrokerMsg::Progress { state, percent }, .. } => Some((*state, *percent)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown, [(ProgressState::Running, Some(20))]);
+    assert_eq!(told.apply(key, &mut fx), 5, "title, directory, progress and two statuses, once each");
+    assert_eq!(told, Told::all_of(&sess));
+    assert_eq!((told.title.as_str(), told.cwd.as_str()), ("two", "/two"));
+    assert_eq!(sess.next_deadline(), None);
+
+    // Cleared, an id is no longer known, so one that comes and goes again is not mentioned
+    feed_events(&mut sess, vec![status("id=gone;state=done"), status("id=gone;state=clear")], 9_000, &mut fx);
+    assert_eq!(fx, []);
+
+    // A confirmation past the limit is told later too
+    feed_events(&mut sess, vec![status("id=new;state=working;app=tool")], 9_001, &mut fx);
+    spend_event_bytes(&mut sess, 9_002, &mut fx);
+    told.apply(key, &mut fx);
+    let (id, changed, _) = sess.pending_fg_verifications().remove(0);
+    sess.apply_status_confirmation(&id, changed, Confirmed::Matched, ts(9_003), &mut fx);
+    assert_eq!(told.apply(key, &mut fx), 0);
+    sess.poll_timers(sess.next_deadline().unwrap(), &mut fx);
+    assert_eq!(told.apply(key, &mut fx), 1);
+    assert_eq!(told.statuses["new"].confirmed, Confirmed::Matched);
+    assert_eq!(told, Told::all_of(&sess));
+}
+
+/// A client learns every status in the table when it attaches, also one whose update waits for the next
+/// window, so it has to hear when that one goes.
+#[test]
+fn a_client_that_attached_while_a_status_was_held_hears_of_its_end() {
+    let (mut sess, key) = claimed_session_with_events();
+    let mut fx = Vec::new();
+    let status = |spec: &str| VtEvent::ProgramStatus(report(spec));
+    for (flags, hears) in [(SubFlags::VIEW, false), (SubFlags::EVENTS, true)] {
+        let now = if hears { 5_000 } else { 1_000 };
+        spend_event_bytes(&mut sess, now, &mut fx);
+        feed_events(&mut sess, vec![status("id=held;state=working")], now, &mut fx);
+        let late = (conn(2), nz_stream(1));
+        sess.attach_stream(late, att_for(late), SubFlags::from_bits(flags).unwrap(), None, &mut fx);
+        fx.clear();
+        feed_events(&mut sess, vec![status("id=held;state=clear")], now, &mut fx);
+        let cleared = |to: (ConnId, NonZeroStreamId)| {
+            fx.iter().any(|e| {
+                matches!(e, SessionEffect::Send { conn, msg: BrokerMsg::ProgramStatusCleared { id }, .. }
+                    if *conn == to.0 && id == "held")
+            })
+        };
+        assert_eq!((cleared(late), cleared(key)), (hears, hears));
+    }
+}
+
+/// A view that takes no frame for a while is behind, not starved: holds keep covering whole updates for it.
+/// Only holds that follow each other with no chance to send a frame between them share one limit, whether they
+/// come in one feed or in several of one read.
+#[test]
+fn a_view_that_lags_does_not_use_up_the_time_of_later_holds() {
+    let vt = StubVt::new(40, 4);
+    let mut sess = SessionMachine::new(sid(1), vt, ResizePolicy::LatestActive, MarksMode::Claimed, CellPx::default());
+    let key = (conn(1), nz_stream(1));
+    let mut fx = Vec::new();
+    sess.attach_stream(key, att_for(key), SubFlags::from_bits(SubFlags::VIEW).unwrap(), None, &mut fx);
+    let (hold, release) = (VtEvent::SyncOutput(true), VtEvent::SyncOutput(false));
+    for start in [0, 5_000] {
+        feed_events(&mut sess, vec![hold.clone()], start, &mut fx);
+        assert!(sess.is_sync_held(), "at {start} ms, though no frame was taken");
+        assert_eq!(sess.next_deadline(), Some(ts(start + SYNC_HOLD_MAX_MS)));
+        feed_events(&mut sess, vec![release.clone()], start + 10, &mut fx);
+        assert!(!sess.is_sync_held());
+    }
+
+    feed_events(&mut sess, vec![hold.clone()], 9_000, &mut fx);
+    feed_events(&mut sess, vec![release.clone(), hold.clone()], 9_900, &mut fx);
+    assert_eq!(sess.next_deadline(), Some(ts(9_000 + SYNC_HOLD_MAX_MS)));
+    feed_events(&mut sess, vec![release.clone()], 9_950, &mut fx);
+    feed_events(&mut sess, vec![hold.clone()], 9_950, &mut fx);
+    assert_eq!(sess.next_deadline(), Some(ts(9_000 + SYNC_HOLD_MAX_MS)));
+    feed_events(&mut sess, vec![release], 10_000, &mut fx);
+    feed_events(&mut sess, vec![hold], 10_000, &mut fx);
+    assert!(!sess.is_sync_held(), "the screen has been held back for as long as it may be");
+}
+
+#[test]
+fn clients_are_told_that_the_shell_has_no_directory_any_more() {
+    let (mut sess, _) = claimed_session_with_events();
+    let mut fx = Vec::new();
+    for (now, cwd, told) in [(1, "/work", Some("/work")), (2, "", Some("")), (3, "", None)] {
+        fx.clear();
+        feed_events(&mut sess, vec![VtEvent::Cwd(cwd.into())], now, &mut fx);
+        let sent = fx.iter().find_map(|effect| match effect {
+            SessionEffect::Send { msg: BrokerMsg::CwdChanged { cwd }, .. } => Some(cwd.as_str()),
+            _ => None,
+        });
+        assert_eq!(sent, told);
+    }
+    assert_eq!(sess.cwd(), None);
 }

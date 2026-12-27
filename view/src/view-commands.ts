@@ -21,6 +21,16 @@ function sameCommand(a: CommandRecord, b: CommandRecord): boolean {
 }
 
 /**
+ * What a command printed on its last line when it ended that with no newline, so the shell's prompt follows on the
+ * same row: what `output`, all it printed, has after `lines`, the text of the rows before that one.
+ */
+export function unendedLine(output: string, lines: string): string {
+  if (!output.startsWith(lines)) return ''
+  const rest = output.slice(lines.length).replace(/^\n+/, '')
+  return rest.includes('\n') ? '' : rest
+}
+
+/**
  * Owns shell command prompt indexing/navigation and folded-line header synthesis/caching.
  */
 export class CommandFoldController {

@@ -1,8 +1,9 @@
-//! Bounded, non-blocking background reaper for asynchronously closed [`WalHandle`] worker threads.
+//! Non-blocking background reaper for asynchronously closed [`WalHandle`] worker threads.
 //!
 //! Ensures session exit/teardown on a hot shard thread never blocks on a 30-second flush barrier
-//! or hung NFS/USB disk `join()`, while still reaping healthy workers promptly and capping
-//! retained handles under permanent I/O stalls.
+//! or hung NFS/USB disk `join()`, while still reaping healthy workers promptly. Every worker still
+//! running is held on to, however many: a handle is a few words beside the thread it stands for,
+//! and one let go of could not be waited for when the broker stops.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -10,9 +11,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::WalHandle;
-
-/// Default maximum number of in-flight closing WAL worker handles tracked per [`WalReaper`].
-pub const MAX_REAP_HANDLES: usize = 64;
 
 const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(5);
@@ -26,7 +24,6 @@ struct ReaperState {
 struct ReaperInner {
     state: Mutex<ReaperState>,
     cv: Condvar,
-    max_handles: usize,
 }
 
 impl ReaperInner {
@@ -56,7 +53,7 @@ impl Drop for ReaperGuard {
     }
 }
 
-/// Bounded non-blocking reaper that joins asynchronously closed WAL worker threads off-shard.
+/// Non-blocking reaper that joins asynchronously closed WAL worker threads off-shard.
 #[derive(Clone)]
 pub struct WalReaper {
     inner: Arc<ReaperInner>,
@@ -65,7 +62,7 @@ pub struct WalReaper {
 
 impl std::fmt::Debug for WalReaper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WalReaper").field("max_handles", &self.inner.max_handles).finish_non_exhaustive()
+        f.debug_struct("WalReaper").finish_non_exhaustive()
     }
 }
 
@@ -76,17 +73,11 @@ impl Default for WalReaper {
 }
 
 impl WalReaper {
-    /// Creates a new reaper bounded to [`MAX_REAP_HANDLES`] pending worker handles.
+    /// Creates a reaper with no workers to wait for.
     pub fn new() -> Self {
-        Self::with_max_handles(MAX_REAP_HANDLES)
-    }
-
-    /// Creates a new reaper bounded to at most `max_handles` (clamped `>= 1`) pending handles.
-    pub fn with_max_handles(max_handles: usize) -> Self {
         let inner = Arc::new(ReaperInner {
             state: Mutex::new(ReaperState { pending: VecDeque::new(), shutting_down: false, started: false }),
             cv: Condvar::new(),
-            max_handles: max_handles.max(1),
         });
         let guard = Arc::new(ReaperGuard(Arc::clone(&inner)));
         Self { inner, _guard: guard }
@@ -98,14 +89,11 @@ impl WalReaper {
     }
 
     /// Accepts a detached worker `JoinHandle` without blocking, reaping any already-finished
-    /// siblings and detaching the oldest handle if the bounded capacity is reached.
+    /// siblings.
     pub fn reap(&self, handle: JoinHandle<()>) {
         let (finished, spawn_reaper) = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let finished = ReaperInner::take_finished_locked(&mut state);
-            while state.pending.len() >= self.inner.max_handles {
-                let _ = state.pending.pop_front();
-            }
             state.pending.push_back(handle);
             let spawn_reaper = !state.started;
             if spawn_reaper {

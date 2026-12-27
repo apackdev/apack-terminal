@@ -69,6 +69,8 @@ pub enum CloseReason {
     Unauthorized,
     /// Connection's outbound queue hit its hard byte cap.
     SlowReader,
+    /// Its client is back on another connection, which has taken its lease over.
+    Superseded,
 }
 
 /// Side effect emitted by [`BrokerCore`] for the OS transport reactor or session shards to execute.
@@ -99,6 +101,9 @@ pub enum BrokerAction {
         req_id: RequestId,
         /// Validated spawn specification.
         spec: Box<SpawnSpec>,
+        /// How many times the non-kept sessions had been torn down when the request arrived. The caller hands
+        /// it back to [`BrokerCore::register_spawned_session`] once the session is up.
+        teardowns: u64,
     },
     /// Terminate a live session.
     KillSession {
@@ -359,6 +364,8 @@ pub struct BrokerCore {
     leases: LeaseTable,
     conns: BTreeMap<ConnId, ConnState>,
     sessions: BTreeMap<SessionId, SessionRecord>,
+    /// [`BrokerAction::TeardownNonKeptSessions`] sent so far. One sent while a session is starting misses it.
+    teardowns: u64,
     shard_telemetry: ShardTelemetry,
     total_throttled_us: u64,
 }
@@ -380,6 +387,7 @@ impl BrokerCore {
             leases: LeaseTable::new(),
             conns: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            teardowns: 0,
             shard_telemetry: ShardTelemetry::default(),
             total_throttled_us: 0,
         }
@@ -524,6 +532,31 @@ impl BrokerCore {
         rewound: bool,
         actions: &mut Vec<BrokerAction>,
     ) {
+        self.register(session, lifetime, rewound, false, actions);
+    }
+
+    /// Registers the session a [`BrokerAction::SpawnSession`] asked for, `teardowns` being that action's. A
+    /// teardown of the non-kept sessions since then did not see this one, so it is torn down here instead:
+    /// whether a session outlives its client does not depend on how long its program took to start.
+    pub fn register_spawned_session(
+        &mut self,
+        session: SessionId,
+        kept: bool,
+        teardowns: u64,
+        actions: &mut Vec<BrokerAction>,
+    ) {
+        let lifetime = if kept { SessionLifetime::Kept } else { SessionLifetime::LeaseBound };
+        self.register(session, lifetime, false, teardowns != self.teardowns, actions);
+    }
+
+    fn register(
+        &mut self,
+        session: SessionId,
+        lifetime: SessionLifetime,
+        rewound: bool,
+        missed_teardown: bool,
+        actions: &mut Vec<BrokerAction>,
+    ) {
         self.sessions.insert(session, SessionRecord { lifetime, rewound, pty_paused: false });
         let orphaned = match lifetime {
             SessionLifetime::Kept => false,
@@ -531,14 +564,21 @@ impl BrokerCore {
                 !self.conns.contains_key(&owner) && !self.leases.is_session_pinned(session)
             }
             SessionLifetime::LeaseBound => {
-                !self.has_ready_connections()
-                    && !self.leases.has_active_broker_lease()
-                    && !self.leases.is_session_pinned(session)
+                missed_teardown
+                    || (!self.has_ready_connections()
+                        && !self.leases.has_active_broker_lease()
+                        && !self.leases.is_session_pinned(session))
             }
         };
         if orphaned {
             actions.push(BrokerAction::TeardownSession(session));
         }
+    }
+
+    /// Sends the teardown of every non-kept session, and counts it for the sessions still starting.
+    fn teardown_non_kept(&mut self, actions: &mut Vec<BrokerAction>) {
+        self.teardowns += 1;
+        actions.push(BrokerAction::TeardownNonKeptSessions);
     }
 
     /// Updates a non-rewound session's kept state (`Kept` vs `LeaseBound`).
@@ -865,7 +905,7 @@ impl BrokerCore {
             changes.unpinned_sessions.into_iter().filter(|sid| !conn_bound_victims.contains(sid)).collect();
         self.emit_unpinned_actions(remaining_unpinned, actions);
         if changes.teardown_non_kept || (!self.has_ready_connections() && !self.leases.has_active_broker_lease()) {
-            actions.push(BrokerAction::TeardownNonKeptSessions);
+            self.teardown_non_kept(actions);
         }
         actions.push(BrokerAction::CloseConn { conn, reason, final_error, drained });
     }
@@ -899,7 +939,7 @@ impl BrokerCore {
                 BrokerTimer::LeaseGrace(lease_id) => {
                     let changes = self.leases.on_grace_expired(lease_id, timer_id);
                     if changes.teardown_non_kept {
-                        actions.push(BrokerAction::TeardownNonKeptSessions);
+                        self.teardown_non_kept(actions);
                     }
                 }
             }
@@ -1180,58 +1220,6 @@ impl BrokerCore {
             pacer.on_send(bytes as u32, now);
         }
         actions.push(BrokerAction::OutboundReady(conn));
-    }
-
-    /// Publishes a non-droppable final exit `FrameUpdate` on the ordered `Event` (P2) lane so it
-    /// is never discarded by pacer backpressure, `SessionEnded` P1 cleanup, or `Exited` ordering,
-    /// draining strictly ahead of `Exited` and `StreamClosed`.
-    pub fn publish_final_frame(
-        &mut self,
-        conn: ConnId,
-        stream_id: NonZeroStreamId,
-        attachment_id: StreamAttachmentId,
-        mut frame: Box<FrameUpdate>,
-        now: TimestampMs,
-        actions: &mut Vec<BrokerAction>,
-    ) {
-        frame.full_sync = true;
-        let overflowed = {
-            let Some(state) = self.conns.get_mut(&conn) else {
-                return;
-            };
-            let Some(stream) = state.streams.get_mut(&stream_id) else {
-                return;
-            };
-            if stream.attachment_id != attachment_id {
-                return;
-            }
-            let Some(pacer) = stream.frame_pacer.as_mut() else {
-                return;
-            };
-            // Drop any stale conflatable P1 frame for this stream before enqueueing the ordered final snapshot.
-            state.outbound.remove_stream_frames(stream_id.as_stream_id(), &mut state.budget);
-            frame.scroll_delta = 0;
-            frame.seq = pacer.peek_next_seq();
-            let encoded_bytes = degrade_frame_to_wire_cap(&mut frame);
-            let frame_u32 = u32::try_from(encoded_bytes).unwrap_or(u32::MAX);
-            let res = state.outbound.push_ordered(
-                OutboundPriority::Event,
-                stream_id.as_stream_id(),
-                RequestId::PUSH,
-                BrokerMsg::Frame(frame),
-                encoded_bytes,
-                &mut state.budget,
-            );
-            if res.is_ok() {
-                let _ = pacer.on_send(frame_u32, now);
-            }
-            res.is_err()
-        };
-        if overflowed {
-            self.close_connection(conn, CloseReason::SlowReader, now, actions);
-        } else {
-            actions.push(BrokerAction::OutboundReady(conn));
-        }
     }
 
     /// Attempts to publish a `FrameUpdate` on `(conn, stream_id)` for `attachment_id` respecting
@@ -1568,23 +1556,17 @@ impl BrokerCore {
                         if let Some(timer) = outcome.cancelled_timer {
                             self.timers.cancel(timer);
                         }
+                        // A client that came back before its dead connection was noticed: what that one still
+                        // holds (a paused session, the size of a screen nobody sees) goes with it.
+                        if let Some(old) = outcome.taken_from {
+                            self.close_connection(old, CloseReason::Superseded, now, actions);
+                        }
                         self.enqueue_message(
                             conn,
                             StreamId::CONTROL,
                             req_id,
                             OutboundPriority::Control,
                             BrokerMsg::LeaseAck { lease_id: outcome.lease_id.get(), resumed: outcome.resumed },
-                            now,
-                            actions,
-                        );
-                    }
-                    Err(LeaseError::TokenInUse) => {
-                        self.send_error(
-                            conn,
-                            StreamId::CONTROL,
-                            req_id,
-                            ErrorCode::Busy,
-                            "resume token already active on another connection",
                             now,
                             actions,
                         );
@@ -1620,7 +1602,7 @@ impl BrokerCore {
                     Ok(changes) => {
                         self.emit_unpinned_actions(changes.unpinned_sessions, actions);
                         if changes.teardown_non_kept {
-                            actions.push(BrokerAction::TeardownNonKeptSessions);
+                            self.teardown_non_kept(actions);
                         }
                         self.enqueue_message(
                             conn,
@@ -1645,7 +1627,9 @@ impl BrokerCore {
                     }
                 }
             }
-            ClientMsg::Spawn(spec) => actions.push(BrokerAction::SpawnSession { conn, req_id, spec }),
+            ClientMsg::Spawn(spec) => {
+                actions.push(BrokerAction::SpawnSession { conn, req_id, spec, teardowns: self.teardowns });
+            }
             ClientMsg::Kill { session } => {
                 if !self.sessions.contains_key(&session) {
                     self.send_error(

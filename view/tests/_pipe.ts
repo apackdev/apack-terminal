@@ -21,6 +21,9 @@ export class Pipe {
   private readonly dataHandlers = new Set<(chunk: Uint8Array) => void>()
   private readonly closeHandlers = new Set<() => void>()
 
+  /** Answers a message in place of the pipe when it returns true */
+  answer?: (streamId: number, reqId: number, msg: ClientMsg) => boolean
+
   /** Set to make the next write throw, as a broken transport does */
   failWrites = false
   /** How many times the client asked the transport to close */
@@ -35,6 +38,7 @@ export class Pipe {
         const msg = decodeClientMsg(f.header.msgType, f.payload)
         this.sent.push({ streamId: f.header.streamId, reqId: f.header.reqId, msg })
         const reqId = f.header.reqId
+        if (this.answer?.(f.header.streamId, reqId, msg)) continue
         if (msg.kind === 'hello') {
           this.push(CONTROL_STREAM_ID, reqId, {
             kind: 'helloOk', protocolVersion: PROTOCOL_VERSION, serverNonce: new Uint8Array(32),

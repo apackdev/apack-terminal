@@ -108,22 +108,15 @@ fn committed_seeds_exercise_deep_parser_branches() {
     use std::num::NonZeroU16;
     use std::sync::{Arc, Mutex};
 
-    use apack_core::status::parse_osc7501;
     use apack_core::vt::{ProgramStatusUpdate, VtEngine, VtEvent};
     use apack_proto::types::{CellPx, GridSize};
+    use apack_sim::mock_vt::MockVt;
     use apack_vt_ghostty::{GhosttyConfig, GhosttyEngine, ImageStore};
     use apack_wal::format::scan_segment;
 
     let seeds_root = repo_root().join("fuzz").join("seeds");
 
-    // 1. `osc7501_raw_payload` must actually parse a structured status update.
-    let raw_osc7501 = fs::read_to_string(seeds_root.join("v2_vt").join("osc7501_raw_payload")).expect("read seed");
-    assert!(
-        matches!(parse_osc7501(&raw_osc7501), Some(ProgramStatusUpdate::Set { .. })),
-        "osc7501_raw_payload seed must parse into ProgramStatusUpdate::Set"
-    );
-
-    // 2. WAL seeds must exercise the 72-byte SHA-256 `SegmentFooter`, complete sealed scan, and torn-tail truncation.
+    // 1. WAL seeds must exercise the 72-byte SHA-256 `SegmentFooter`, complete sealed scan, and torn-tail truncation.
     let footer_bytes = fs::read(seeds_root.join("v2_wal").join("segment_footer_v2")).expect("read footer seed");
     assert_eq!(footer_bytes.len(), apack_wal::SEGMENT_FOOTER_LEN, "segment_footer_v2 must be 72 bytes");
     apack_wal::SegmentFooter::decode(&footer_bytes).expect("segment_footer_v2 must decode cleanly");
@@ -141,7 +134,7 @@ fn committed_seeds_exercise_deep_parser_branches() {
         "torn_tail_segment must truncate strictly inside trailing partial record"
     );
 
-    // 3. `v2_vt` seeds must actually exercise OSC 7501 ProgramStatus, OSC 633, scrollback history, and live images.
+    // 2. `v2_vt` seeds must actually exercise OSC 7501 ProgramStatus, OSC 633, scrollback history, and live images.
     let make_vt = || {
         GhosttyEngine::new(GhosttyConfig {
             size: GridSize { cols: NonZeroU16::new(80).unwrap(), rows: NonZeroU16::new(24).unwrap() },
@@ -150,6 +143,7 @@ fn committed_seeds_exercise_deep_parser_branches() {
             allow_images: true,
             terminfo_name: String::from("xterm-256color"),
             image_store: Some(Arc::new(Mutex::new(ImageStore::new(1 << 20)))),
+            host_name: String::from("host"),
         })
         .expect("construct GhosttyEngine")
     };
@@ -163,6 +157,12 @@ fn committed_seeds_exercise_deep_parser_branches() {
         ev_osc.iter().any(|e| matches!(e, VtEvent::ProgramStatus(ProgramStatusUpdate::Set { .. }))),
         "osc seed must trigger cb_program_status Set"
     );
+    // The simulator's engine, which the status target drives, reads a report as the terminal does.
+    let mut ev_mock = Vec::new();
+    MockVt::new(GridSize::new(80, 24).unwrap(), 256).feed(&osc_bytes, &mut ev_mock);
+    ev_mock.retain(|e| matches!(e, VtEvent::ProgramStatus(_)));
+    ev_osc.retain(|e| matches!(e, VtEvent::ProgramStatus(_) | VtEvent::Osc633 { .. }));
+    assert!(ev_mock.iter().all(|e| ev_osc.contains(e)) && ev_mock.len() == 2, "{ev_mock:?} for {ev_osc:?}");
     assert!(ev_osc.iter().any(|e| matches!(e, VtEvent::Osc633 { .. })), "osc seed must trigger OSC 633 sanitization");
 
     let mut vt_sb = make_vt();
@@ -177,7 +177,7 @@ fn committed_seeds_exercise_deep_parser_branches() {
     vt_img.feed(&img_bytes, &mut ev_img);
     assert!(!vt_img.images().is_empty(), "kitty_inline_direct_and_delete seed must retain a live placed image");
 
-    // 4. Every committed `v2_vt` seed that exports cleanly must round-trip through `restore_snapshot`
+    // 3. Every committed `v2_vt` seed that exports cleanly must round-trip through `restore_snapshot`
     //    without panicking or corrupting geometry (covered here under Linux ASan, macOS, and Windows).
     let mut restored_count = 0usize;
     let mut vt_seeds: Vec<PathBuf> = fs::read_dir(seeds_root.join("v2_vt"))
@@ -229,7 +229,7 @@ fn committed_seeds_exercise_deep_parser_branches() {
     let restore = fs::read(seeds_root.join("v2_marks").join("keyed_restore")).expect("read keyed_restore");
     assert_eq!(restore[0] & 3, 3, "keyed_restore runs keyed and restores");
     let machine_commands = {
-        use apack_core::session::{ReplayRecord, RestoreKeyframe, SessionMachine};
+        use apack_core::session::{ReplayFinish, ReplayRecord, RestoreKeyframe, SessionMachine};
         use apack_proto::codec::Reader;
         use apack_proto::types::{CommandRecord, ResizePolicy, SessionId};
         let mut r = Reader::new(&restore[1..]);
@@ -247,9 +247,12 @@ fn committed_seeds_exercise_deep_parser_branches() {
             last_cwd: None,
             commands,
         };
-        let tail = [ReplayRecord::Output { at_ms: apack_core::time::WallMs::from_millis(2), bytes: output }];
-        SessionMachine::from_replay(SessionId::new(1).unwrap(), make_vt(), ResizePolicy::LatestActive, keyframe, &tail)
-            .commands()
+        let record = ReplayRecord::Output { at_ms: apack_core::time::WallMs::from_millis(2), bytes: output };
+        let id = SessionId::new(1).unwrap();
+        let (mut machine, replay) = SessionMachine::replaying(id, make_vt(), ResizePolicy::LatestActive, keyframe);
+        machine.replay_record(&record);
+        machine.finish_replay(replay, ReplayFinish::Historical, &mut Vec::new());
+        machine.commands()
     };
     let exits: Vec<i32> = machine_commands
         .iter()
@@ -277,6 +280,7 @@ fn restore_snapshot_rejects_corrupted_and_mutated_bytes_safely() {
         allow_images: true,
         terminfo_name: String::from("xterm-256color"),
         image_store: Some(Arc::new(Mutex::new(ImageStore::new(1 << 20)))),
+        host_name: String::from("host"),
     })
     .expect("construct GhosttyEngine");
     let mut ev = Vec::new();
@@ -534,6 +538,8 @@ fn regenerate_fuzz_seeds() {
             primary_rows: vec![sample_row],
             alt_rows: Vec::new(),
             images: Vec::new(),
+            primary_cursor: None,
+            primary_images: Vec::new(),
             marks_key: Some(marks_key),
             marks_last_seq: 3,
             marks_active_vouched_seq: None,
@@ -622,11 +628,6 @@ fn regenerate_fuzz_seeds() {
         osc7501_title_b64, osc7501_msg_b64
     );
     write_seed("v2_vt", "osc_7501_titles_hyperlinks_palette", osc_stream.as_bytes());
-    write_seed(
-        "v2_vt",
-        "osc7501_raw_payload",
-        b"id=agent1;state=blocked;kind=permission;progress=50;app=claude;title=Waiting;message=Approve run",
-    );
     write_seed(
         "v2_vt",
         "dcs_xtgettcap_decrqss",
@@ -822,7 +823,7 @@ fn regenerate_fuzz_seeds() {
                 (1, &[6, 32]),                           // OutputCredit
                 (3, &[]),                                // pop_outbound
                 (1, &[4, 1]),                            // SetKept
-                (4, &[1, 1]),                            // publish_final_frame oversized
+                (4, &[1, 1]),                            // publish_final_view oversized
                 (2, &[20]),                              // poll_timers
                 (1, &[1]),                               // Detach
                 (3, &[]),                                // pop_outbound
@@ -854,15 +855,15 @@ fn regenerate_fuzz_seeds() {
         &core_ops(
             0x01, // MinFit
             &[
-                (1, b"state=working;app=claude-code;title=Root"),
-                (1, b"id=build;state=blocked;kind=permission;progress=50;message=Approve"),
-                (1, b"id=build/test;state=done;progress=100"),
+                (1, b"\x02\0\0\0claude-code\0Root"),    // working
+                (1, b"\x04\x01\x32build\0\0\0Approve"), // blocked, permission, 50%
+                (1, b"\x03\0\x64build/test"),           // done, 100%
                 (2, b"claude-code\0/usr/bin/node\0--no-warnings\0claude.js"),
                 (3, &[0]), // clear_active_on_command_finished -> freezes done record
-                (1, b"state=working;app=other"),
-                (1, b"id=build/test;state=working"), // unfreezes
+                (1, b"\x02\0\0\0other"),
+                (1, b"\x02\0\0build/test"), // working: unfreezes
                 (2, b"other\0python3\0-m\0other"),
-                (13, b"state=blocked;kind=auth;app=claude"),
+                (13, b"state=blocked:kind=auth:app=claude"),
                 (5, &[2]), // WaitCondition::Status(Blocked)
                 (2, b"claude\0claude"),
                 (8, &[]),  // try_publish_view
@@ -910,6 +911,7 @@ fn snapshot_seed_vt() -> apack_vt_ghostty::GhosttyEngine {
         allow_images: true,
         terminfo_name: String::from("xterm-256color"),
         image_store: Some(Arc::new(Mutex::new(apack_vt_ghostty::ImageStore::new(1 << 20)))),
+        host_name: String::from("host"),
     })
     .expect("construct GhosttyEngine")
 }

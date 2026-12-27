@@ -22,26 +22,29 @@ use crate::directory::{
     segment_filename,
 };
 use crate::format::{
-    EngineCheckpoint, FORMAT_VERSION, GapReason, KeyframeV2, MAX_ENGINE_SNAPSHOT_BYTES, MAX_RECORD_PAYLOAD,
-    MAX_VISUAL_ALT_ROWS, MAX_VISUAL_IMAGES, MAX_VISUAL_PRIMARY_ROWS, META_LEN, META_MAGIC, MIN_RECORD_LEN,
-    RECORD_FLAG_ZLIB, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, RecordingMeta, SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC,
-    SegmentFooter, VisualKeyframe, WalRecord, check_payload_limit, decode_one_record, encode_framed_record,
-    hash_segment_records, is_oversized_engine_snapshot, needs_zlib_limit_check, scan_segment,
+    EngineCheckpoint, FORMAT_VERSION, GapReason, KeyframeV2, MAX_CHECKPOINT_BLOBS, MAX_ENGINE_SNAPSHOT_BYTES,
+    MAX_RECORD_PAYLOAD, MAX_VISUAL_ALT_ROWS, MAX_VISUAL_IMAGES, MAX_VISUAL_PRIMARY_ROWS, META_LEN, META_MAGIC,
+    MIN_RECORD_LEN, RECORD_FLAG_ZLIB, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, RecordingMeta, SEGMENT_FOOTER_LEN,
+    SEGMENT_FOOTER_MAGIC, SegmentFooter, VisualKeyframe, WalRecord, check_payload_limit, decode_one_record,
+    encode_framed_record, hash_segment_records, is_oversized_engine_snapshot, needs_zlib_limit_check, scan_segment,
 };
 use crate::reader::{WalReader, read_sealed_header_and_footer, try_read_footer};
-use crate::reaper::{MAX_REAP_HANDLES, WalReaper, global_reaper};
+use crate::reaper::{WalReaper, global_reaper};
 use crate::safe_fs::{
     WIN_FILE_ATTRIBUTE_REPARSE_POINT, check_file_size, open_regular_rw, read_regular_file_bounded, sync_dir,
     validate_lstat, validate_reparse_attributes, validate_unix_dir_owner_mode,
 };
 use crate::writer::{
-    MAX_CONTROL_QUEUE_LEN, RolloverHint, WalConfig, WalHandle, WalWorker, WalWriter, should_worker_wait,
-    try_reserve_backlog, try_reserve_blob_backlog,
+    CommandQueue, MAX_CONTROL_QUEUE_LEN, QUEUED_COMMAND_BYTES, RolloverHint, WalConfig, WalHandle, WalWorker,
+    WalWriter, WorkerCmd, should_worker_wait, try_reserve_backlog, try_reserve_blob_backlog,
 };
 use crate::{
     DEFAULT_BUDGET_BYTES, DEFAULT_MAX_BACKLOG_BYTES, DEFAULT_MAX_NON_GROUND_BYTES, DEFAULT_SEGMENT_TARGET_BYTES,
     MAX_BLOB_FILE_BYTES, MAX_SEGMENT_FILE_BYTES, MIN_SEGMENT_TARGET_BYTES, WalError,
 };
+
+mod layout;
+mod recovery;
 
 fn sample_marks_key() -> MarksKey {
     MarksKey::parse(b"0123456789abcdef0123456789abcdef").expect("valid key")
@@ -102,6 +105,8 @@ fn sample_keyframe(blob_a: Option<BlobHash>, blob_b: Option<BlobHash>, abi: Opti
         primary_rows,
         alt_rows: Vec::new(),
         images,
+        primary_cursor: None,
+        primary_images: Vec::new(),
         marks_key: Some(sample_marks_key()),
         marks_last_seq: 7,
         marks_active_vouched_seq: Some(7),
@@ -122,6 +127,7 @@ fn sample_keyframe(blob_a: Option<BlobHash>, blob_b: Option<BlobHash>, abi: Opti
     let engine = abi.map(|engine_abi_hash| EngineCheckpoint {
         engine_abi_hash,
         snapshot_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4],
+        blobs: Vec::new(),
     });
     KeyframeV2 { visual, engine }
 }
@@ -650,7 +656,7 @@ fn rollover_budget_eviction_pin_protection_live_blob_safety_and_gc() {
     assert!(rec_dir.join("seg-000001.apks").exists());
     assert!(rec_dir.join("seg-000002.apks").exists());
     drop(reader_pinning_seg1);
-    let ev3 = writer.evict_to_budget().unwrap();
+    let ev3 = writer.evict_to_budget();
     assert_eq!(ev3.evicted_segments, 2);
     assert_eq!(ev3.swept_blobs, 2); // blob1 + blob2 swept once seg-1 and seg-2 are gone!
     assert!(!rec_dir.join("seg-000001.apks").exists());
@@ -767,17 +773,21 @@ fn non_ground_run_cap_emits_explicit_gap_marker_and_no_active_does_not_advance_c
     writer.record_output(110, &[b'x'; 80], false).unwrap();
     writer.record_output(120, &[b'y'; 50], false).unwrap();
     writer.record_output(130, &[b'z'; 70], false).unwrap();
-    writer.record_output(140, b"back", true).unwrap();
+    assert_eq!(writer.record_output(140, b"back", true).unwrap(), RolloverHint::NeedKeyframe);
+    assert_eq!(writer.record_output(150, b"whole", true).unwrap(), RolloverHint::Continue);
     writer.seal_active().unwrap();
     drop(writer);
 
     let reader = WalReader::open(&rec_dir, &registry).unwrap();
     let latest = reader.latest_segment_records().unwrap().unwrap();
     assert_eq!(latest.keyframe_at_ms, 100, "earlier errors must not have advanced clock to 9999");
-    assert_eq!(latest.tail_records.len(), 3);
+    assert_eq!(latest.tail_records.len(), 4);
     assert_eq!(latest.tail_records[0].record, WalRecord::Output(vec![b'x'; 80]));
+    assert_eq!(latest.tail_records[1].at_ms, 130, "the loss is dated at the last chunk before the one at ground");
     assert_eq!(latest.tail_records[1].record, WalRecord::Gap { dropped_bytes: 120, reason: GapReason::NonGroundCap });
-    assert_eq!(latest.tail_records[2].record, WalRecord::Output(b"back".to_vec()));
+    // The chunk that ended the run begins with the rest of a sequence that is not there.
+    assert_eq!(latest.tail_records[2].record, WalRecord::Gap { dropped_bytes: 4, reason: GapReason::NonGroundCap });
+    assert_eq!(latest.tail_records[3].record, WalRecord::Output(b"whole".to_vec()));
 }
 
 #[test]
@@ -786,7 +796,7 @@ fn seek_keeps_each_output_timestamp_even_when_the_worker_is_backlogged() {
     let dir = tmp.path().join("queued-output");
     let registry = RecordingRegistry::new();
     let writer = WalWriter::open_or_create(&dir, [6; 16], 100, WalConfig::default(), registry.clone()).unwrap();
-    let handle = WalWorker::spawn(writer);
+    let handle = WalWorker::spawn(writer).unwrap();
     assert!(handle.start_segment(100, sample_keyframe(None, None, None)));
     for byte in 1..=64u8 {
         assert!(handle.write_output(100 + u64::from(byte), vec![byte], true));
@@ -841,7 +851,7 @@ fn worker_flush_and_shutdown_persist_pending_loss_without_resetting_the_run() {
     let registry = RecordingRegistry::new();
     let config = WalConfig { max_non_ground_bytes: 2, ..WalConfig::default() };
     let writer = WalWriter::open_or_create(&dir, [6; 16], 100, config, registry.clone()).unwrap();
-    let handle = WalWorker::spawn(writer);
+    let handle = WalWorker::spawn(writer).unwrap();
     assert!(handle.start_segment(100, sample_keyframe(None, None, None)));
     assert!(handle.write_output(110, b"abc".to_vec(), false));
     handle.flush_barrier().unwrap();
@@ -871,7 +881,7 @@ fn worker_flush_reports_an_unwritten_gap_until_rollover() {
     writer.seal_active_capped(full).unwrap();
 
     let (wake, wakes) = std::sync::mpsc::channel();
-    let handle = WalWorker::spawn_with_rollover_wake(writer, move || wake.send(()).unwrap());
+    let handle = WalWorker::spawn_with_wake(writer, move || wake.send(()).unwrap()).unwrap();
     assert!(handle.flush_barrier().is_err());
     assert!(handle.flush_barrier().is_err());
     assert_eq!(wakes.try_iter().count(), 1, "one wake for one outstanding request");
@@ -913,10 +923,10 @@ fn async_worker_preserves_gap_order_reports_rollover_and_sheds_backlog() {
     let rec_dir = tmp.path().join("worker-rec");
     let registry = RecordingRegistry::new();
     let cfg =
-        WalConfig { segment_target_bytes: MIN_SEGMENT_TARGET_BYTES, max_backlog_bytes: 5_000, ..WalConfig::default() };
+        WalConfig { segment_target_bytes: MIN_SEGMENT_TARGET_BYTES, max_backlog_bytes: 8_000, ..WalConfig::default() };
 
     let writer = WalWriter::open_or_create(&rec_dir, [6; 16], 1_000, cfg, registry.clone()).unwrap();
-    let handle = WalWorker::spawn(writer);
+    let handle = WalWorker::spawn(writer).unwrap();
     assert!(!handle.is_failed());
     assert!(!handle.rollover_needed());
     assert!(!handle.take_rollover_needed());
@@ -932,9 +942,9 @@ fn async_worker_preserves_gap_order_reports_rollover_and_sheds_backlog() {
     assert!(handle.write_resize(1_020, GridSize::new(90, 30).unwrap(), CellPx { width: 8, height: 16 }));
     assert!(handle.write_marks(1_030, Some(sample_marks_key()), 4));
 
-    // Oversized output > max_backlog_bytes (5000) is shed in chronological order (after t=1030, never before!)
-    assert!(!handle.write_output(1_040, vec![b'!'; 6_000], true));
-    assert!(!handle.write_output(1_045, vec![b'?'; 6_000], true)); // coalesces into same tail BacklogGap!
+    // Oversized output > max_backlog_bytes (8000) is shed in chronological order (after t=1030, never before!)
+    assert!(!handle.write_output(1_040, vec![b'!'; 9_000], true));
+    assert!(!handle.write_output(1_045, vec![b'?'; 9_000], true)); // coalesces into same tail BacklogGap!
     assert!(handle.write_output(1_050, vec![b'R'; 4_500], true)); // triggers RolloverHint::NeedKeyframe!
     handle.flush_barrier_timeout(Duration::MAX).unwrap();
     assert!(handle.rollover_needed(), "rollover_needed observes pending hint non-destructively");
@@ -949,14 +959,14 @@ fn async_worker_preserves_gap_order_reports_rollover_and_sheds_backlog() {
     let reader = WalReader::open(&rec_dir, &registry).unwrap();
     assert_eq!(reader.read_blob(blob_hash, ImageEncoding::Png).unwrap(), blob_data);
     let latest = reader.latest_segment_records().unwrap().unwrap();
-    // Exact chronological order: Output(1010), Resize(1020), Marks(1030), Gap(1045, 12000), Output(1050)
+    // Exact chronological order: Output(1010), Resize(1020), Marks(1030), Gap(1045, 18000), Output(1050)
     assert_eq!(latest.tail_records.len(), 5);
     assert_eq!(latest.tail_records[0].at_ms, 1_010);
     assert_eq!(latest.tail_records[1].at_ms, 1_020);
     assert_eq!(latest.tail_records[2].at_ms, 1_030);
     assert_eq!(
         latest.tail_records[3].record,
-        WalRecord::Gap { dropped_bytes: 12_000, reason: GapReason::BacklogOverflow }
+        WalRecord::Gap { dropped_bytes: 18_000, reason: GapReason::BacklogOverflow }
     );
     assert_eq!(latest.tail_records[4].at_ms, 1_050);
 }
@@ -1239,7 +1249,7 @@ fn non_ground_exact_boundary_rollover_gate_and_budget_exact_boundary() {
 
     let exact_cfg = WalConfig { budget_bytes: exact_total, ..cfg };
     let mut w2 = WalWriter::open_or_create(&rec_dir, [10; 16], 100, exact_cfg, registry.clone()).unwrap();
-    let ev = w2.evict_to_budget().unwrap();
+    let ev = w2.evict_to_budget();
     assert_eq!(ev.evicted_segments, 0);
     assert!(rec_dir.join("seg-000001.apks").exists());
 
@@ -1257,14 +1267,30 @@ fn should_worker_wait_truth_table() {
 }
 
 #[test]
+fn a_queued_command_is_charged_what_the_queue_takes_for_it() {
+    let mut queue = CommandQueue::new();
+    let mut dearest = 0;
+    for queued in 1..=5_000 {
+        queue.push_back((0, WorkerCmd::Seal));
+        let taken = queue.capacity() * std::mem::size_of_val(&queue[0]);
+        // The first few get a buffer of the smallest size there is.
+        if queued > 4 {
+            assert!(taken <= queued * QUEUED_COMMAND_BYTES, "{queued} commands take {taken} bytes");
+            dearest = dearest.max(taken / queued);
+        }
+    }
+    assert!(dearest > QUEUED_COMMAND_BYTES * 9 / 10, "charged {QUEUED_COMMAND_BYTES}, but at most {dearest} are taken");
+}
+
+#[test]
 fn worker_backlog_accounting_failure_propagation_and_drop_cleanup() {
     let tmp = tempdir().unwrap();
 
     let rec1 = tmp.path().join("worker-bounds");
     let registry = RecordingRegistry::new();
-    let cfg = WalConfig { max_backlog_bytes: 100, ..WalConfig::default() };
+    let cfg = WalConfig { max_backlog_bytes: 100 + QUEUED_COMMAND_BYTES, ..WalConfig::default() };
     let writer1 = WalWriter::open_or_create(&rec1, [11; 16], 100, cfg, registry.clone()).unwrap();
-    let h1 = WalWorker::spawn(writer1);
+    let h1 = WalWorker::spawn(writer1).unwrap();
     assert!(h1.start_segment(100, sample_keyframe(None, None, None)));
     h1.flush_barrier_timeout(Duration::from_secs(2)).unwrap();
     assert!(h1.write_output(110, vec![b'x'; 100], true));
@@ -1285,21 +1311,30 @@ fn worker_backlog_accounting_failure_propagation_and_drop_cleanup() {
     assert!(slice.tail_records.iter().any(|r| matches!(r.record, WalRecord::Resize { .. })));
     assert!(slice.tail_records.iter().any(|r| matches!(r.record, WalRecord::Marks { last_seq: 5, .. })));
 
-    // Worker sticky failure propagation (invalid keyframe past validate_bounds fails worker cleanly).
+    // Output there was no room for before the first segment is no failure: the keyframe to come has it.
+    let early = tmp.path().join("worker-early");
+    let cfg = WalConfig { max_backlog_bytes: 100, ..WalConfig::default() };
+    let writer = WalWriter::open_or_create(&early, [13; 16], 100, cfg, registry.clone()).unwrap();
+    let handle = WalWorker::spawn(writer).unwrap();
+    assert!(!handle.write_output(100, vec![b'x'; 101], true));
+    handle.flush_barrier_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!handle.is_failed());
+    assert!(handle.start_segment(110, sample_keyframe(None, None, None)));
+    handle.flush_barrier_timeout(Duration::from_secs(2)).unwrap();
+    drop(handle);
+    let slice = WalReader::open(&early, &registry).unwrap().latest_segment_records().unwrap().unwrap();
+    assert_eq!(slice.tail_records, []);
+
+    // Worker failure propagation (invalid keyframe past validate_bounds fails worker cleanly).
     let rec2 = tmp.path().join("worker-fail");
     let writer2 = WalWriter::open_or_create(&rec2, [12; 16], 100, WalConfig::default(), registry.clone()).unwrap();
-    let h2 = WalWorker::spawn(writer2);
+    let h2 = WalWorker::spawn(writer2).unwrap();
     let mut bad_kf = sample_keyframe(None, None, None);
     bad_kf.visual.last_cwd = Some("x".repeat(apack_proto::MAX_STRING_BYTES + 1));
     assert!(h2.start_segment(100, bad_kf));
     assert!(h2.flush_barrier_timeout(Duration::from_secs(2)).is_err());
     assert!(h2.is_failed());
-    assert!(!h2.write_output(110, b"no".to_vec(), true));
-    assert!(!h2.write_resize(110, GridSize::new(80, 24).unwrap(), CellPx::default()));
-    assert!(!h2.write_marks(110, None, 0));
-    assert!(!h2.write_blob(ImageEncoding::Png, b"no".to_vec()));
-    assert!(!h2.seal());
-    assert!(!h2.start_segment(110, sample_keyframe(None, None, None)));
+    assert!(!h2.start_segment(110, sample_keyframe(None, None, None)), "the worker has not asked for another yet");
     assert!(h2.shutdown().is_err());
     assert!(!registry.is_claimed(&rec2));
 
@@ -1393,7 +1428,7 @@ fn remaining_edge_cases_and_helper_invariants() {
     // Small output on WalWorker must NOT set rollover_needed
     let small_dir = tmp.path().join("small-worker");
     let sw = WalWriter::open_or_create(&small_dir, [15; 16], 100, WalConfig::default(), registry).unwrap();
-    let sh = WalWorker::spawn(sw);
+    let sh = WalWorker::spawn(sw).unwrap();
     assert!(sh.start_segment(100, sample_keyframe(None, None, None)));
     assert!(sh.write_output(110, b"tiny".to_vec(), true));
     sh.flush_barrier_timeout(Duration::from_secs(2)).unwrap();
@@ -1480,15 +1515,9 @@ fn wal_handle_coalesces_small_outputs_and_never_drops_seal() {
     let dir = tmp.path().join("coalesce-seal");
     let registry = RecordingRegistry::new();
     let w = WalWriter::open_or_create(&dir, [23; 16], 100, WalConfig::default(), registry.clone()).unwrap();
-    let h = WalWorker::spawn(w);
+    let h = WalWorker::spawn(w).unwrap();
     assert!(h.start_segment(100, sample_keyframe(None, None, None)));
-    // Unit-check empty-output control-slot release on coalescing + non-output hard segment cap.
-    let mut ctrl = 3usize;
-    crate::writer::release_empty_output_control_slot(5, &mut ctrl);
-    assert_eq!(ctrl, 3, "coalescing onto non-empty output must not decrement control_queued");
-    crate::writer::release_empty_output_control_slot(0, &mut ctrl);
-    assert_eq!(ctrl, 2, "coalescing onto empty output must release its control slot");
-
+    // Unit-check non-output hard segment cap.
     let sz = GridSize::new(80, 24).unwrap();
     let px = CellPx { width: 8, height: 16 };
     let cap_dir = tmp.path().join("cap-non-output");
@@ -1664,14 +1693,22 @@ fn seam4_sha256_footer_tail_validation_safe_rw_wal_blob_and_control_rollover_hin
     fs::write(&seg1_path, &seg1_orig).unwrap();
 
     // Finding 1 regression: while a WalReader pins an unsealed/spoofed segment, WalWriter::open_or_create
-    // MUST refuse with AlreadyClaimed rather than promoting an unsealed segment into `closed`!
+    // MUST refuse once it has waited for the reader, rather than promoting an unsealed segment into `closed`!
     {
         let reader = WalReader::open(&spoof_dir, &registry).unwrap();
         assert!(!reader.segments()[1].sealed);
         let _pinned_tail = reader.pin_latest().unwrap().unwrap();
         assert!(matches!(
-            WalWriter::open_or_create(&spoof_dir, [31; 16], 100, WalConfig::default(), registry.clone()),
-            Err(WalError::AlreadyClaimed)
+            WalWriter::open_or_create_within(
+                &spoof_dir,
+                [31; 16],
+                100,
+                WalConfig::default(),
+                registry.clone(),
+                MAX_SEGMENT_FILE_BYTES,
+                Duration::from_millis(20),
+            ),
+            Err(WalError::Timeout)
         ));
     }
 
@@ -1718,7 +1755,7 @@ fn seam4_sha256_footer_tail_validation_safe_rw_wal_blob_and_control_rollover_hin
 
     let blob_dir = tmp.path().join("blob-worker");
     let bw = WalWriter::open_or_create(&blob_dir, [32; 16], 100, WalConfig::default(), registry.clone()).unwrap();
-    let mut bh = WalWorker::spawn(bw);
+    let mut bh = WalWorker::spawn(bw).unwrap();
     assert!(!bh.write_blob(ImageEncoding::Png, Vec::new()), "empty blob must be rejected at handle");
     assert!(!bh.is_failed(), "empty blob rejection must never brick WalWorker");
     assert!(bh.start_segment(100, sample_keyframe(None, None, None)));
@@ -1767,13 +1804,12 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
     let tmp = tempdir().unwrap();
     let registry = RecordingRegistry::new();
 
-    // 1. H1: Non-blocking `close_async_into` + `WalReaper` bounded cap + background reaping + clean drop.
+    // 1. H1: Non-blocking `close_async_into` + `WalReaper` background reaping + clean drop.
     assert!(std::ptr::eq(global_reaper(), global_reaper()), "global_reaper must return the same singleton");
-    let reaper = WalReaper::with_max_handles(2);
+    let reaper = WalReaper::new();
     let reaper_probe = reaper.probe();
     assert!(format!("{reaper:?}").contains("WalReaper"));
     let _default_reaper = WalReaper::default();
-    assert_eq!(MAX_REAP_HANDLES, 64);
 
     let (tx1, rx1) = mpsc::channel();
     let blocked1 = WalHandle::spawn_test_blocked(rx1);
@@ -1783,12 +1819,12 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
     assert!(!reaper.drain_bounded(Duration::from_millis(30)), "drain_bounded must return false while worker is hung");
     assert_eq!(reaper.pending_count(), 1);
 
-    // Enqueue 2 more hung workers -> bounded cap=2 detaches the oldest so pending_count never exceeds 2.
+    // Every hung worker is kept, so that a drain waits for each of them.
     let (tx2, rx2) = mpsc::channel();
     let (tx3, rx3) = mpsc::channel();
     reaper.close_async(WalHandle::spawn_test_blocked(rx2));
     reaper.close_async(WalHandle::spawn_test_blocked(rx3));
-    assert_eq!(reaper.pending_count(), 2);
+    assert_eq!(reaper.pending_count(), 3);
 
     // Unblock all 3 workers and confirm the background reaper loop itself reaps them (raw_pending_len == 0).
     let _ = tx1.send(());
@@ -1820,7 +1856,7 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
     // Standalone `WalHandle::close_async` on a real writer seals/finishes and releases WriterClaim asynchronously.
     let async_dir = tmp.path().join("async-close");
     let writer = WalWriter::open_or_create(&async_dir, [41; 16], 100, WalConfig::default(), registry.clone()).unwrap();
-    let handle = WalWorker::spawn(writer);
+    let handle = WalWorker::spawn(writer).unwrap();
     assert!(handle.start_segment(100, sample_keyframe(None, None, None)));
     assert!(handle.write_output(110, b"async-sealed".to_vec(), true));
     assert!(handle.seal());
@@ -1889,6 +1925,7 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
     over_bound.engine = Some(EngineCheckpoint {
         engine_abi_hash: [0x77; 32],
         snapshot_bytes: vec![0u8; MAX_ENGINE_SNAPSHOT_BYTES + 1],
+        blobs: Vec::new(),
     });
     assert!(over_bound.degrade_to_limits(1 << 24, 1 << 24));
     assert_eq!(over_bound.visual.images.len(), MAX_VISUAL_IMAGES);
@@ -1925,6 +1962,17 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
     assert!(over_img_only.degrade_to_limits(1 << 24, 1 << 24));
     assert_eq!(over_img_only.visual.images.len(), MAX_VISUAL_IMAGES);
 
+    let checkpoint = |blobs: usize| EngineCheckpoint {
+        engine_abi_hash: [0x77; 32],
+        snapshot_bytes: vec![1, 2, 3],
+        blobs: vec![hash_blob(b"named"); blobs],
+    };
+    let mut over_named = sample_keyframe(None, None, None);
+    over_named.engine = Some(checkpoint(MAX_CHECKPOINT_BLOBS + 1));
+    assert!(over_named.degrade_to_limits(1 << 24, 1 << 24));
+    assert_eq!(over_named.engine.as_ref(), Some(&checkpoint(MAX_CHECKPOINT_BLOBS)));
+    assert!(!over_named.degrade_to_limits(1 << 24, 1 << 24), "as many as are allowed stay");
+
     let mut unchanged = small_kf.clone();
     assert!(!unchanged.degrade_to_limits(small_raw_len, 1 << 20), "already-fitting keyframe must not degrade");
     assert_eq!(unchanged, small_kf);
@@ -1944,7 +1992,8 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
             pieces: Vec::new(),
         })
         .collect();
-    hist_kf.engine = Some(EngineCheckpoint { engine_abi_hash: [0x33; 32], snapshot_bytes: vec![0xAA; 64] });
+    hist_kf.engine =
+        Some(EngineCheckpoint { engine_abi_hash: [0x33; 32], snapshot_bytes: vec![0xAA; 64], blobs: Vec::new() });
     assert!(hist_kf.estimated_memory_bytes() > small_est);
     let mut keep_two_kf = hist_kf.clone();
     keep_two_kf.visual.primary_rows.drain(..1);
@@ -1977,7 +2026,8 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
             pieces: Vec::new(),
         },
     ];
-    eng_kf.engine = Some(EngineCheckpoint { engine_abi_hash: [0x44; 32], snapshot_bytes: vec![0xBB; 1024] });
+    eng_kf.engine =
+        Some(EngineCheckpoint { engine_abi_hash: [0x44; 32], snapshot_bytes: vec![0xBB; 1024], blobs: Vec::new() });
     let mut no_eng = eng_kf.clone();
     no_eng.engine = None;
     let no_eng_raw = no_eng.encode_uncompressed().len();
@@ -2092,10 +2142,11 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
 
     // 4. Keyframe backlog charging (`start_segment`) + `write_output_atomic` + `record_backlog_gap`.
     let bl_dir = tmp.path().join("backlog-atomic");
-    let bl_cfg = WalConfig { max_backlog_bytes: 200, ..WalConfig::default() };
+    let bl_cap = 200 + 2 * QUEUED_COMMAND_BYTES;
+    let bl_cfg = WalConfig { max_backlog_bytes: bl_cap, ..WalConfig::default() };
     let bl_writer = WalWriter::open_or_create(&bl_dir, [42; 16], 100, bl_cfg, registry.clone()).unwrap();
-    let bl_handle = WalWorker::spawn(bl_writer);
-    assert_eq!(bl_handle.max_backlog_bytes(), 200);
+    let bl_handle = WalWorker::spawn(bl_writer).unwrap();
+    assert_eq!(bl_handle.max_backlog_bytes(), bl_cap);
     // Single keyframe > max_backlog_bytes is admitted on an empty queue.
     assert!(bl_handle.start_segment(100, sample_keyframe(None, None, None)));
     bl_handle.flush_barrier().unwrap();
@@ -2185,16 +2236,19 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
         !blocked_kf2.start_segment_on_close(103, sample_keyframe(None, None, None)),
         "closed handle must reject start_segment_on_close"
     );
-    // Also verify `start_segment_on_close` rejects on a sticky-failed worker.
+    // Also verify `start_segment_on_close` tries a failed recording once more, before it is due.
     let fail_close_dir = tmp.path().join("fail-close-kf");
     let fcw =
         WalWriter::open_or_create(&fail_close_dir, [47; 16], 100, WalConfig::default(), registry.clone()).unwrap();
-    let fch = WalWorker::spawn(fcw);
+    let fch = WalWorker::spawn(fcw).unwrap();
     let mut bad_fc_kf = sample_keyframe(None, None, None);
     bad_fc_kf.visual.last_cwd = Some("x".repeat(apack_proto::MAX_STRING_BYTES + 1));
     assert!(fch.start_segment(100, bad_fc_kf));
     assert!(fch.flush_barrier().is_err());
-    assert!(!fch.start_segment_on_close(101, sample_keyframe(None, None, None)));
+    assert!(!fch.can_accept_segment());
+    assert!(fch.start_segment_on_close(101, sample_keyframe(None, None, None)));
+    fch.flush_barrier().unwrap();
+    assert!(!fch.is_failed());
     fch.close_async();
 
     // 5. Out-of-order `WalRecord::Gap` fix in `record_output_capped`:
@@ -2262,9 +2316,7 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
         fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         let bad_blobs_root = tmp.path().join("world-writable-blobs");
-        let bw =
-            WalWriter::open_or_create(&bad_blobs_root, [46; 16], 100, WalConfig::default(), registry.clone()).unwrap();
-        drop(bw);
+        assert_eq!(prepare_recording_dir(&bad_blobs_root).unwrap(), None);
         let blobs_dir = bad_blobs_root.join("blobs");
         fs::create_dir(&blobs_dir).unwrap();
         fs::set_permissions(&blobs_dir, fs::Permissions::from_mode(0o775)).unwrap();
@@ -2370,7 +2422,7 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
     // `WalReader::open` and `WalWriter::open_or_create` with zero sleep settle cleanly & see sealed data!
     let dir_async = tmp.path().join("h3-async-settle");
     let w_async = WalWriter::open_or_create(&dir_async, [81; 16], 100, WalConfig::default(), registry.clone()).unwrap();
-    let h_async = WalWorker::spawn(w_async);
+    let h_async = WalWorker::spawn(w_async).unwrap();
     assert!(h_async.start_segment(100, sample_keyframe(None, None, None)));
     assert!(h_async.write_output(110, b"immediate-rewind".to_vec(), true));
     assert!(h_async.seal());
@@ -2383,7 +2435,7 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
     // Repeat with immediate writer reopen (`Spawn { record_dir }`) right after `close_async`!
     let w_async2 =
         WalWriter::open_or_create(&dir_async, [81; 16], 100, WalConfig::default(), registry.clone()).unwrap();
-    let h_async2 = WalWorker::spawn(w_async2);
+    let h_async2 = WalWorker::spawn(w_async2).unwrap();
     assert!(h_async2.write_output(120, b"second-run".to_vec(), true));
     assert!(h_async2.seal());
     h_async2.close_async();
@@ -2431,12 +2483,14 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
     let mut wm4 = WalWriter::open_or_create(&dir_m4, [83; 16], 100, cfg_m4, registry.clone()).unwrap();
     let kf = sample_keyframe(None, None, None);
     wm4.start_segment_with_keyframe(100, &kf).unwrap();
-    // Scenario 3a: non-ground drop + ground return when segment reserve is too full for Gap ->
-    // BOTH `NonGroundCap(12)` AND `BacklogOverflow(9)` ("lost-tail") carry into segment 2!
+    // Scenario 3a: a non-ground drop when segment reserve is too full for Gap carries into segment 2:
+    // `NonGroundCap(12 + 9)`, the chunk that returned to ground ("lost-tail") included.
     assert_eq!(wm4.record_output(110, &[b'x'; 12], false).unwrap(), RolloverHint::Continue);
     let cur_a = wm4.active_segment_size().unwrap();
     let tight_a = cur_a + (SEGMENT_FOOTER_LEN as u64) + 5;
     assert_eq!(wm4.record_output_capped(120, b"lost-tail", true, tight_a).unwrap(), RolloverHint::NeedKeyframe);
+    // So does whole output that finds the gap still pending: `BacklogOverflow(4)`.
+    assert_eq!(wm4.record_output_capped(120, b"next", true, tight_a).unwrap(), RolloverHint::NeedKeyframe);
     // Also hit `record_gap_capped` when full for both `NonGroundCap` (+3) and `BacklogOverflow` (+7).
     assert_eq!(wm4.record_gap_capped(121, 3, GapReason::NonGroundCap, tight_a).unwrap(), RolloverHint::NeedKeyframe);
     assert_eq!(wm4.record_gap_capped(122, 7, GapReason::BacklogOverflow, tight_a).unwrap(), RolloverHint::NeedKeyframe);
@@ -2458,15 +2512,15 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
     assert!(
         s2.tail_records
             .iter()
-            .any(|r| matches!(r.record, WalRecord::Gap { dropped_bytes: 15, reason: GapReason::NonGroundCap })),
-        "expected carried NonGroundCap(12+3=15) in seg 2, got {:?}",
+            .any(|r| matches!(r.record, WalRecord::Gap { dropped_bytes: 24, reason: GapReason::NonGroundCap })),
+        "expected carried NonGroundCap(12+9+3=24) in seg 2, got {:?}",
         s2.tail_records
     );
     assert!(
         s2.tail_records
             .iter()
-            .any(|r| matches!(r.record, WalRecord::Gap { dropped_bytes: 16, reason: GapReason::BacklogOverflow })),
-        "expected carried BacklogOverflow(9+7=16) in seg 2, got {:?}",
+            .any(|r| matches!(r.record, WalRecord::Gap { dropped_bytes: 11, reason: GapReason::BacklogOverflow })),
+        "expected carried BacklogOverflow(4+7=11) in seg 2, got {:?}",
         s2.tail_records
     );
     let s3 = r_m4.records_for_moment(150).unwrap().unwrap();
@@ -2540,16 +2594,16 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
         reg.clone(),
     )
     .unwrap();
-    let zero_h = WalWorker::spawn(zero_w);
+    let zero_h = WalWorker::spawn(zero_w).unwrap();
     assert!(zero_h.can_accept_segment(), "empty queue admits segment even when max_backlog_bytes == 0");
     zero_h.shutdown().unwrap();
 
     let (tx_sat, rx_sat) = mpsc::channel();
     let sat_h = WalHandle::spawn_test_blocked(rx_sat);
     assert!(sat_h.can_accept_segment(), "fresh blocked handle starts empty and can accept segment");
-    assert!(sat_h.write_output(100, vec![b'a'; 512], true));
+    assert!(sat_h.write_output(100, vec![b'a'; 512 - QUEUED_COMMAND_BYTES], true));
     assert!(sat_h.can_accept_segment(), "below max_backlog (512 <= 1024) accepts segment");
-    assert!(sat_h.write_output(101, vec![b'b'; 512], true));
+    assert!(sat_h.write_output(101, vec![b'b'; 512 - QUEUED_COMMAND_BYTES], true));
     assert!(sat_h.can_accept_segment(), "at max_backlog (1024 <= 1024) monotonically admits one segment");
     assert!(
         sat_h.start_segment(102, sample_keyframe(None, None, None)),
@@ -2585,7 +2639,7 @@ fn pr114_round3_wal_finishing_handoff_non_tail_cap_gap_carryover_and_hygiene() {
 
     let fail_dir = tmp.path().join("m5-failed-preflight");
     let fw = WalWriter::open_or_create(&fail_dir, [0x83; 16], 100, WalConfig::default(), reg.clone()).unwrap();
-    let failed_h = WalWorker::spawn(fw);
+    let failed_h = WalWorker::spawn(fw).unwrap();
     let mut bad_preflight_kf = sample_keyframe(None, None, None);
     bad_preflight_kf.visual.last_cwd = Some("x".repeat(apack_proto::MAX_STRING_BYTES + 1));
     assert!(failed_h.start_segment(100, bad_preflight_kf));
@@ -2852,7 +2906,7 @@ fn audit_t3_a_second_writer_process_on_one_recording_is_refused() {
 
     // Once the first writer is gone the lock is free; a worker's writer holds it until it ends.
     let b = WalWriter::open_or_create(&dir, [2; 16], 1, WalConfig::default(), RecordingRegistry::new()).unwrap();
-    let handle = WalWorker::spawn(b);
+    let handle = WalWorker::spawn(b).unwrap();
     assert!(matches!(
         WalWriter::open_or_create(&dir, [3; 16], 1, WalConfig::default(), RecordingRegistry::new()),
         Err(WalError::AlreadyClaimed)
@@ -3182,7 +3236,7 @@ fn audit_h2_blob_accounting_survives_reopen_and_a_failed_delete() {
         assert_eq!(w.blob_bytes(), 4500, "and stays accounted");
         fs::set_permissions(&blobs, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(blobs.join(blob_filename(c, ImageEncoding::Png)).exists());
-        let report = w.evict_to_budget().unwrap();
+        let report = w.evict_to_budget();
         assert_eq!(report.swept_blobs, 1, "the next sweep deletes it");
     }
     #[cfg(not(unix))]
@@ -3205,7 +3259,7 @@ fn audit_h2_live_blob_sets_through_the_worker() {
         max_non_ground_bytes: 1 << 20,
     };
     let w = WalWriter::open_or_create(&dir, [1; 16], 1, cfg, RecordingRegistry::new()).unwrap();
-    let h = WalWorker::spawn(w);
+    let h = WalWorker::spawn(w).unwrap();
     assert_eq!(h.max_blob_bytes(), 32 * 1024);
     assert!(!h.write_blob(ImageEncoding::Png, vec![1; 32 * 1024 + 1]), "larger than the recording keeps");
     assert!(h.start_segment(1, sample_keyframe(None, None, None)));
@@ -3453,7 +3507,7 @@ fn audit_h2_a_reopened_recording_keeps_the_blobs_a_kept_keyframe_references() {
     // One byte over: evicting the oldest keyframe, and the blob only it referenced, fits.
     let tight = WalConfig { budget_bytes: segments + 4000 - 1, ..roomy };
     let mut w = WalWriter::open_or_create(&dir, [1; 16], 1, tight, reg.clone()).unwrap();
-    w.evict_to_budget().unwrap();
+    w.evict_to_budget();
     assert_eq!(w.segment_count(), 1);
     let blobs = dir.join("blobs");
     assert!(blobs.join(blob_filename(a, ImageEncoding::Png)).exists(), "the kept keyframe still references it");
@@ -3890,7 +3944,8 @@ fn audit11_wal_truncated_blob_overwrite_nonblocking_registry_and_keyframe_degrad
             }
         })
         .collect();
-    kf.engine = Some(EngineCheckpoint { engine_abi_hash: [0x11; 32], snapshot_bytes: vec![0x5Au8; 512] });
+    kf.engine =
+        Some(EngineCheckpoint { engine_abi_hash: [0x11; 32], snapshot_bytes: vec![0x5Au8; 512], blobs: Vec::new() });
     // Budget comfortably fits the 24-row primary viewport + 512B EngineCheckpoint, but NOT 200 history rows.
     let degraded = kf.degrade_to_limits(32 * 1024, 2500);
     assert!(degraded);
@@ -4014,7 +4069,7 @@ fn audit12_wal_visibility_first_degrade_styles_accounting_blob_self_heal_and_pre
     let reg = RecordingRegistry::new();
     let cfg = WalConfig { budget_bytes: 32, ..WalConfig::default() };
     let writer = WalWriter::open_or_create(&rec_dir, [9; 16], 1, cfg, reg).unwrap();
-    let handle = WalWorker::spawn(writer);
+    let handle = WalWorker::spawn(writer).unwrap();
     let _ = handle.write_output(2, b"early-output".to_vec(), true);
     let _ = handle.write_resize(3, GridSize::new(80, 24).unwrap(), CellPx::default());
     let _ = handle.write_marks(4, None, 1);
@@ -4153,10 +4208,11 @@ fn pause_at_first_rollover(
     let (wake, received) = std::sync::mpsc::channel();
     let (resume, paused) = std::sync::mpsc::channel();
     let first = std::sync::Once::new();
-    let handle = WalWorker::spawn_with_rollover_wake(writer, move || {
+    let handle = WalWorker::spawn_with_wake(writer, move || {
         wake.send(()).unwrap();
         first.call_once(|| paused.recv_timeout(Duration::from_secs(10)).unwrap());
-    });
+    })
+    .unwrap();
     (handle, received, resume)
 }
 
@@ -4207,7 +4263,7 @@ fn incompressible_keyframe(len: usize) -> KeyframeV2 {
         })
         .collect();
     let mut keyframe = sample_keyframe(None, None, None);
-    keyframe.engine = Some(EngineCheckpoint { engine_abi_hash: [7; 32], snapshot_bytes: bytes });
+    keyframe.engine = Some(EngineCheckpoint { engine_abi_hash: [7; 32], snapshot_bytes: bytes, blobs: Vec::new() });
     keyframe
 }
 

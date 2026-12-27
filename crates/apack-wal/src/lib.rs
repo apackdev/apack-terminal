@@ -54,7 +54,7 @@ pub use format::{
     VisualKeyframe, WalRecord, hash_segment_records,
 };
 pub use reader::{PinnedSlice, SeekSlice, SegmentSummary, WalReader};
-pub use reaper::{MAX_REAP_HANDLES, WalReaper};
+pub use reaper::WalReaper;
 pub use writer::{EvictionReport, RefusedLiveBlobs, RolloverHint, WalConfig, WalHandle, WalWorker, WalWriter};
 
 /// Default target size for sealing an active segment (`2 MiB`).
@@ -104,9 +104,14 @@ pub enum WalError {
     CorruptBlob,
     /// Segment or recording violates structural invariant (e.g., record 0 is not a keyframe).
     CorruptSegment(&'static str),
+    /// A whole record (its CRC32C holds) that this build cannot read: another build's recording,
+    /// left as it is.
+    UnsupportedLayout,
     /// Background WAL worker shut down or exited before answering.
     WorkerClosed,
-    /// Caller's flush barrier deadline elapsed while the worker was still running.
+    /// A deadline elapsed while the recording was still in use: its last writer has not finished
+    /// with it, a reader holds a segment that has to be recovered, or (for a flush barrier) the
+    /// worker has not got that far.
     Timeout,
 }
 
@@ -126,8 +131,11 @@ impl fmt::Display for WalError {
             Self::DecompressFailed => write!(f, "WAL zlib decompression failed"),
             Self::CorruptBlob => write!(f, "WAL blob SHA-256 verification failed"),
             Self::CorruptSegment(what) => write!(f, "corrupt WAL segment: {what}"),
+            Self::UnsupportedLayout => {
+                write!(f, "recording was written in a layout this version of apack-terminal cannot read")
+            }
             Self::WorkerClosed => write!(f, "WAL background worker closed"),
-            Self::Timeout => write!(f, "WAL flush barrier timed out"),
+            Self::Timeout => write!(f, "timed out waiting for the recording: it is still being written out or read"),
         }
     }
 }

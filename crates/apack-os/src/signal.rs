@@ -1,18 +1,16 @@
-//! Safe POSIX process signaling, sealed [`KillTarget`], ancestry checks, and `strsignal` inversion.
+//! Safe POSIX process signaling, sealed [`KillTarget`], ancestry checks, and signal names.
 //!
 //! Safety invariant: `kill(0, sig)` (broker's own process group) and `kill(-1, sig)` (every
 //! process the user owns) are unrepresentable in [`KillTarget`]. Its inner field is private and it
 //! implements no `Default`, so neither caller input nor mutation testing can construct a broadcast
 //! target.
 
-use std::time::Duration;
+#[cfg(unix)]
+use std::collections::HashMap;
 
 use apack_proto::types::{SignalKind, SignalScope};
 
 use crate::OsError;
-
-/// Grace period between polite `SIGHUP` and forced `SIGKILL` escalation during session teardown.
-pub const KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// Maximum parent-chain hops walked by [`inside_tree`] to prevent infinite loops on reparenting.
 pub const MAX_TREE_DEPTH: usize = 64;
@@ -92,102 +90,66 @@ pub fn signal_number(kind: SignalKind) -> libc::c_int {
     }
 }
 
-/// Signals recognized when inverting `portable-pty`'s `strsignal` exit descriptions.
+/// The signals that end a process unless it handles them, by name.
 #[cfg(unix)]
-const NAMED_SIGNALS: &[(&str, libc::c_int)] = &[
+const FATAL_SIGNALS: &[(&str, libc::c_int)] = &[
     ("SIGHUP", libc::SIGHUP),
     ("SIGINT", libc::SIGINT),
     ("SIGQUIT", libc::SIGQUIT),
     ("SIGILL", libc::SIGILL),
+    ("SIGTRAP", libc::SIGTRAP),
     ("SIGABRT", libc::SIGABRT),
     ("SIGFPE", libc::SIGFPE),
     ("SIGKILL", libc::SIGKILL),
     ("SIGBUS", libc::SIGBUS),
     ("SIGSEGV", libc::SIGSEGV),
+    ("SIGSYS", libc::SIGSYS),
     ("SIGPIPE", libc::SIGPIPE),
     ("SIGALRM", libc::SIGALRM),
     ("SIGTERM", libc::SIGTERM),
     ("SIGUSR1", libc::SIGUSR1),
     ("SIGUSR2", libc::SIGUSR2),
-    ("SIGSTOP", libc::SIGSTOP),
-    ("SIGCONT", libc::SIGCONT),
+    ("SIGXCPU", libc::SIGXCPU),
+    ("SIGXFSZ", libc::SIGXFSZ),
+    ("SIGVTALRM", libc::SIGVTALRM),
+    ("SIGPROF", libc::SIGPROF),
+    #[cfg(target_vendor = "apple")]
+    ("SIGEMT", libc::SIGEMT),
+    #[cfg(target_os = "linux")]
+    ("SIGIO", libc::SIGIO),
+    #[cfg(target_os = "linux")]
+    ("SIGPWR", libc::SIGPWR),
 ];
 
+/// The name of the signal that ended a process (`"SIGTERM"`), or its number (`"signal 34"`) if it has none
+/// here, as Linux's real-time signals do not.
 #[cfg(unix)]
-static NAMED_DESCRIPTIONS: std::sync::OnceLock<Vec<(&'static str, String)>> = std::sync::OnceLock::new();
-
-/// Eagerly populates the `strsignal` lookup table while the broker is still single-threaded,
-/// because POSIX does not require `strsignal(3)` to be thread-safe.
-pub fn init_signal_descriptions() {
-    #[cfg(unix)]
-    {
-        let _ = descriptions();
+pub(crate) fn signal_name(number: libc::c_int) -> String {
+    match FATAL_SIGNALS.iter().find(|(_, known)| *known == number) {
+        Some((name, _)) => (*name).to_owned(),
+        None => format!("signal {number}"),
     }
-}
-
-#[cfg(unix)]
-fn descriptions() -> &'static [(&'static str, String)] {
-    NAMED_DESCRIPTIONS.get_or_init(|| {
-        NAMED_SIGNALS.iter().filter_map(|&(name, number)| described(number).map(|prose| (name, prose))).collect()
-    })
-}
-
-#[cfg(unix)]
-fn described(number: libc::c_int) -> Option<String> {
-    // SAFETY: `strsignal` takes a signal number and returns a pointer to a static/thread-owned
-    // NUL-terminated string, or null when unsupported. We copy it immediately.
-    let ptr = unsafe { libc::strsignal(number) };
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: `ptr` was verified non-null and points to a valid NUL-terminated C string.
-    Some(unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
-}
-
-/// Inverts a `strsignal` prose description (such as `portable-pty`'s `ExitStatus` signal text)
-/// back to a portable POSIX signal name (`"SIGTERM"`, `"SIGKILL"`, etc.), or preserves the input
-/// verbatim when unrecognized.
-pub fn signal_name_from_description(description: &str) -> String {
-    #[cfg(unix)]
-    {
-        if let Some(name) = descriptions().iter().find(|(_, prose)| prose == description).map(|(name, _)| *name) {
-            return name.to_owned();
-        }
-    }
-    description.to_owned()
 }
 
 /// Checks whether `pid` is `leader` or a descendant/session-member of `leader` via a bounded
-/// `MAX_TREE_DEPTH` walk through `sysinfo`.
+/// `MAX_TREE_DEPTH` walk through its parents.
 #[cfg(unix)]
 pub fn inside_tree(leader: u32, pid: u32) -> bool {
-    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
     if leader < 2 {
         return false;
     }
     if pid == leader {
         return true;
     }
-    let Ok(mut system) = System::new() else {
-        return false;
-    };
-    let mut at = Pid::from_u32(pid);
+    let mut at = pid;
     for _ in 0..MAX_TREE_DEPTH {
-        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[at]), true, ProcessRefreshKind::nothing());
-        let Some(process) = system.process(at) else {
+        let Some(process) = identity(at) else {
             return false;
         };
-        if process.session_id().is_some_and(|session| session.as_u32() == leader) {
+        if process.sid == Some(leader) || process.ppid == leader {
             return true;
         }
-        let Some(parent) = process.parent() else {
-            return false;
-        };
-        if parent.as_u32() == leader {
-            return true;
-        }
-        at = parent;
+        at = process.ppid;
     }
     false
 }
@@ -390,14 +352,8 @@ impl Member {
     }
 }
 
-/// Lists the processes in the tree `leader` leads, not counting the leader, deepest first. Each is one
-/// process, however many threads it has.
-///
-/// For [`Reach::Tree`] this must run while the leader is alive: a `setsid()` descendant is found
-/// through its parent chain, which ends at PID 1 once the process that linked it to the leader has
-/// gone. (A grandchild whose intermediate parent exited before this ran is outside what POSIX
-/// parent-chain tracking can see.) [`Reach::Session`] finds members by session ID, which outlives
-/// the leader.
+/// Lists the processes in the tree `leader` leads ([`ProcessTable::tree_members`]), reading every
+/// process on the machine to do it.
 pub fn tree_members(leader: u32, reach: Reach) -> Vec<Member> {
     #[cfg(not(unix))]
     {
@@ -405,34 +361,55 @@ pub fn tree_members(leader: u32, reach: Reach) -> Vec<Member> {
         Vec::new()
     }
     #[cfg(unix)]
-    {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    ProcessTable::read().tree_members(leader, reach)
+}
 
-        // The same validation a signal to the leader's group gets: no tree for PID 0 or 1.
-        if kill_target(leader, SignalScope::Group).is_err() {
-            return Vec::new();
-        }
+/// The processes on the machine when it was read, each with its session and its parent. Sessions ended
+/// together find their trees in one.
+#[cfg(unix)]
+pub struct ProcessTable(HashMap<u32, (Option<u32>, Option<u32>)>);
+
+#[cfg(unix)]
+impl ProcessTable {
+    /// Reads every process on the machine.
+    pub fn read() -> Self {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
         let Ok(mut system) = System::new() else {
-            return Vec::new();
+            return Self(HashMap::new());
         };
         // Without its threads, which Linux gives IDs of their own and `sysinfo` lists as processes: they
         // are in the session too, and one program would be signalled, and reported, once for each.
         let kind = ProcessRefreshKind::nothing().without_tasks();
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
-        let processes = system.processes();
-        let lookup = |p: u32| {
-            processes
-                .get(&Pid::from_u32(p))
-                .map(|proc| (proc.session_id().map(|s| s.as_u32()), proc.parent().map(|par| par.as_u32())))
+        let entry = |(pid, proc): (&sysinfo::Pid, &sysinfo::Process)| {
+            (pid.as_u32(), (proc.session_id().map(|s| s.as_u32()), parent_of(proc)))
         };
-        let mut members: Vec<Member> = processes
+        Self(system.processes().iter().map(entry).collect())
+    }
+
+    /// Lists the processes in the tree `leader` leads, not counting the leader, deepest first. Each is
+    /// one process, however many threads it has, and is checked to be there still.
+    ///
+    /// For [`Reach::Tree`] the table must have been read while the leader was alive: a `setsid()`
+    /// descendant is found through its parent chain, which ends at PID 1 once the process that linked it
+    /// to the leader has gone. (A grandchild whose intermediate parent exited before then is outside
+    /// what POSIX parent-chain tracking can see.) [`Reach::Session`] finds members by session ID, which
+    /// outlives the leader.
+    pub fn tree_members(&self, leader: u32, reach: Reach) -> Vec<Member> {
+        // The same validation a signal to the leader's group gets: no tree for PID 0 or 1.
+        if kill_target(leader, SignalScope::Group).is_err() {
+            return Vec::new();
+        }
+        let lookup = |p: u32| self.0.get(&p).copied();
+        let mut members: Vec<Member> = self
+            .0
             .iter()
-            .filter(|(_, proc)| proc.status() != sysinfo::ProcessStatus::Zombie)
-            .filter_map(|(pid, proc)| {
-                let (_, depth) = find_descendant_leader(lookup, &[leader], pid.as_u32(), reach)?;
-                let match_mode = MemberMatch::from_snapshot(reach, depth, proc.parent().map(|p| p.as_u32()));
-                let (started, live_sid) = verified_member_identity(pid.as_u32(), proc, leader, match_mode)?;
-                Some(Member { pid: pid.as_u32(), started, sid: live_sid, depth })
+            .filter_map(|(&pid, &(_, parent))| {
+                let (_, depth) = find_descendant_leader(lookup, &[leader], pid, reach)?;
+                let match_mode = MemberMatch::from_snapshot(reach, depth, parent);
+                let (started, sid) = verify_live_member(identity(pid)?, match_mode, leader)?;
+                Some(Member { pid, started, sid, depth })
             })
             .collect();
         // Deepest first, so signalling an intermediate `setsid()` parent cannot reparent its children
@@ -465,36 +442,101 @@ pub fn retain_running(members: &mut Vec<Member>) {
         members.clear();
     }
     #[cfg(unix)]
-    {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
-        if members.is_empty() {
-            return;
-        }
-        let Ok(mut system) = System::new() else {
-            return;
-        };
-        let pids: Vec<Pid> = members.iter().map(|m| Pid::from_u32(m.pid)).collect();
-        system.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, ProcessRefreshKind::nothing());
-        members.retain(|m| still_running(m, system.process(Pid::from_u32(m.pid)).and_then(found_as)).is_some());
-    }
+    members.retain(|member| still_running(member, found_as(member.pid)).is_some());
 }
 
-/// Parsed single-read identity fields from Linux `/proc/<pid>/stat` (fields 3, 4, 6, and 22).
-#[cfg(any(target_os = "linux", all(test, unix)))]
+/// What the kernel says a process is now
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LinuxProcStatIdentity {
-    state: u8,
+struct Identity {
+    /// It has exited, and waits to be reaped
+    zombie: bool,
     ppid: u32,
-    sid: u32,
-    starttime: u64,
+    sid: Option<u32>,
+    /// When it started, in units finer than a second (never 0), to tell it from one that takes its PID
+    started: u64,
 }
 
-#[cfg(any(target_os = "linux", all(test, unix)))]
-impl LinuxProcStatIdentity {
-    const fn is_zombie(self) -> bool {
-        self.state == b'Z'
+/// The kernel's `struct kinfo_proc` as 64-bit programs get it, down to the fields read here
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct KinfoProc {
+    start_sec: i64,
+    start_usec: i32,
+    _before_stat: [u8; 24],
+    stat: u8,
+    _before_ppid: [u8; 523],
+    ppid: i32,
+    _rest: [u8; 84],
+}
+
+#[cfg(target_os = "macos")]
+const _: () = assert!(
+    std::mem::offset_of!(KinfoProc, stat) == 36
+        && std::mem::offset_of!(KinfoProc, ppid) == 560
+        && size_of::<KinfoProc>() == 648
+);
+
+/// Reads the [`Identity`] of the process at `pid`. `None` if there is none.
+///
+/// On Linux and macOS, whichever user it runs as.
+#[cfg(unix)]
+fn identity(pid: u32) -> Option<Identity> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_linux_proc_stat_identity(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
     }
+    // `proc_pidinfo` would refuse a process of another user, and one of this user's that is running as
+    // another: `top`, `sudo`, and whatever `sudo` runs.
+    #[cfg(target_os = "macos")]
+    {
+        let raw_pid = i32::try_from(pid).ok()?;
+        let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, raw_pid];
+        // SAFETY: `KinfoProc` is integers and arrays of them, for which all zero is valid.
+        let mut info: KinfoProc = unsafe { std::mem::zeroed() };
+        let mut len = size_of::<KinfoProc>();
+        // SAFETY: `name` holds the four integers its length says, and `info` is `len` writable bytes.
+        unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                name.len() as libc::c_uint,
+                (&raw mut info).cast::<libc::c_void>(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        // A failure leaves `info` as it was, and so does a PID nothing has, which is not one: a start time of 0.
+        let started = start_micros(info.start_sec, info.start_usec)?;
+        // SAFETY: `getsid` is a read-only syscall for any positive PID.
+        let sid = u32::try_from(unsafe { libc::getsid(raw_pid) }).ok();
+        Some(Identity { zombie: is_macos_zombie(info.stat), ppid: u32::try_from(info.ppid).ok()?, sid, started })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+
+        let mut system = System::new().ok()?;
+        let of = Pid::from_u32(pid);
+        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[of]), true, ProcessRefreshKind::nothing());
+        let proc = system.process(of)?;
+        Some(Identity {
+            zombie: matches!(proc.status(), ProcessStatus::Zombie),
+            ppid: proc.parent().map_or(0, Pid::as_u32),
+            sid: proc.session_id().map(Pid::as_u32),
+            started: std::num::NonZeroU64::new(proc.start_time())?.get(),
+        })
+    }
+}
+
+/// The parent of a process `sysinfo` listed. On macOS it knows none for a process [`identity`] says
+/// `proc_pidinfo` refuses.
+#[cfg(unix)]
+fn parent_of(proc: &sysinfo::Process) -> Option<u32> {
+    let parent = proc.parent().map(sysinfo::Pid::as_u32);
+    #[cfg(target_os = "macos")]
+    let parent = parent.or_else(|| Some(identity(proc.pid().as_u32())?.ppid));
+    parent
 }
 
 /// How a candidate process matched `leader` in the `sysinfo` snapshot at T0, constraining what
@@ -527,136 +569,52 @@ impl MemberMatch {
     }
 }
 
-/// Pure cross-platform verification of a single-read live process identity against the `sysinfo`
-/// snapshot, rejecting zombies and PID-reuse mismatches.
+/// Whether the process now at a PID is still the one that matched in the snapshot: its start time and
+/// session if so, `None` if it has exited or another has taken the PID.
 #[cfg(unix)]
-fn verify_live_member(
-    is_zombie: bool,
-    live_ppid: u32,
-    live_sid: Option<u32>,
-    match_mode: MemberMatch,
-    leader: u32,
-    started: u64,
-) -> Option<(u64, Option<u32>)> {
-    (!is_zombie && match_mode.matches_live(live_ppid, live_sid, leader)).then_some((started, live_sid))
+fn verify_live_member(now: Identity, match_mode: MemberMatch, leader: u32) -> Option<(u64, Option<u32>)> {
+    (!now.zombie && match_mode.matches_live(now.ppid, now.sid, leader)).then_some((now.started, now.sid))
 }
 
-/// Parses `(state, ppid, sid, starttime)` atomically from a single Linux `/proc/<pid>/stat` read,
-/// locating the last `b')'` so process names containing spaces, parentheses, or arbitrary non-UTF-8
-/// bytes (set via `prctl(PR_SET_NAME)`) cannot break parsing or shift fields.
+/// Parses a Linux `/proc/<pid>/stat`, locating the last `b')'` so process names containing spaces,
+/// parentheses, or arbitrary non-UTF-8 bytes (set via `prctl(PR_SET_NAME)`) cannot break parsing or shift
+/// fields. The start time is in clock ticks since boot.
+///
+/// The state is that of the process's first thread. Once that thread has ended it is `Z` for as long as
+/// others run, so it says the process has exited only when none do.
 #[cfg(any(target_os = "linux", all(test, unix)))]
-fn parse_linux_proc_stat_identity(stat: &[u8]) -> Option<LinuxProcStatIdentity> {
+fn parse_linux_proc_stat_identity(stat: &[u8]) -> Option<Identity> {
     let close = stat.iter().rposition(|&b| b == b')')?;
     let after_comm = std::str::from_utf8(&stat[close + 1..]).ok()?;
     let mut fields = after_comm.split_ascii_whitespace();
-    let state = *fields.next()?.as_bytes().first()?;
+    let state = fields.next()?;
     let ppid = fields.next()?.parse::<u32>().ok()?;
     let _pgrp = fields.next()?;
     let sid = fields.next()?.parse::<u32>().ok()?;
-    let starttime = fields.nth(15)?.parse::<u64>().ok()?;
-    (starttime != 0).then_some(LinuxProcStatIdentity { state, ppid, sid, starttime })
+    // Fields 20 and 22 of proc_pid_stat(5).
+    let threads = fields.nth(13)?.parse::<u32>().ok()?;
+    let started = fields.nth(1)?.parse::<u64>().ok()?;
+    (started != 0).then_some(Identity { zombie: state == "Z" && threads <= 1, ppid, sid: Some(sid), started })
 }
 
-/// Parses field 22 (`starttime`, monotonic clock ticks since boot) from raw Linux `/proc/<pid>/stat`
-/// bytes.
-#[cfg(any(target_os = "linux", all(test, unix)))]
-fn parse_linux_proc_stat_starttime(stat: &[u8]) -> Option<u64> {
-    parse_linux_proc_stat_identity(stat).map(|id| id.starttime)
-}
-
-/// Returns `true` when an XNU `proc_bsdinfo::pbi_status` indicates a zombie (`SZOMB == 5`).
+/// Returns `true` when an XNU `extern_proc::p_stat` indicates a zombie (`SZOMB == 5`).
 #[cfg(any(target_os = "macos", all(test, unix)))]
-const fn is_macos_zombie(status: u32) -> bool {
+const fn is_macos_zombie(status: u8) -> bool {
     status == 5
 }
 
-/// Decodes a macOS `proc_pidinfo(PROC_PIDTBSDINFO)` return count and `(sec, usec)` into a non-zero
-/// microsecond start stamp (returning `None` on short/failed calls or zero timestamp).
+/// A macOS start time as one number of microseconds, or `None` for zero, which no process has.
 #[cfg(any(target_os = "macos", all(test, unix)))]
-fn decode_macos_start_micros(rc: libc::c_int, expected: libc::c_int, sec: u64, usec: u64) -> Option<u64> {
-    if rc != expected {
-        return None;
-    }
-    let micros = sec.saturating_mul(1_000_000).saturating_add(usec);
+fn start_micros(sec: i64, usec: i32) -> Option<u64> {
+    let micros = u64::try_from(sec).ok()? * 1_000_000 + u64::try_from(usec).ok()?;
     (micros != 0).then_some(micros)
-}
-
-/// Reads a live `(starttime, sid)` for `pid` and verifies in the same read that the process is not
-/// a zombie and still satisfies `match_mode` against `leader`.
-#[cfg(unix)]
-fn verified_member_identity(
-    pid: u32,
-    proc: &sysinfo::Process,
-    leader: u32,
-    match_mode: MemberMatch,
-) -> Option<(u64, Option<u32>)> {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = proc;
-        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-        let id = parse_linux_proc_stat_identity(&stat)?;
-        verify_live_member(id.is_zombie(), id.ppid, Some(id.sid), match_mode, leader, id.starttime)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = proc;
-        let raw_pid = i32::try_from(pid).ok()?;
-        // SAFETY: zero-initialized `libc::proc_bsdinfo` is valid writable storage for `proc_pidinfo`.
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let expected = size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        // SAFETY: `info` points to `expected` writable bytes matching `PROC_PIDTBSDINFO`.
-        let rc = unsafe {
-            libc::proc_pidinfo(raw_pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast::<libc::c_void>(), expected)
-        };
-        let started = decode_macos_start_micros(rc, expected, info.pbi_start_tvsec, info.pbi_start_tvusec)?;
-        // SAFETY: `getsid` is a read-only syscall for any positive PID.
-        let sid_rc = unsafe { libc::getsid(raw_pid) };
-        let live_sid = u32::try_from(sid_rc).ok().and_then(std::num::NonZeroU32::new).map(std::num::NonZeroU32::get);
-        verify_live_member(is_macos_zombie(info.pbi_status), info.pbi_ppid, live_sid, match_mode, leader, started)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (leader, match_mode);
-        let started = process_start_time(pid, proc)?;
-        Some((started, proc.session_id().map(|s| s.as_u32())))
-    }
-}
-
-/// Reads a non-zero sub-second start timestamp for `pid` to distinguish rapid same-second PID reuse.
-#[cfg(unix)]
-fn process_start_time(pid: u32, proc: &sysinfo::Process) -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = proc;
-        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-        parse_linux_proc_stat_starttime(&stat)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = proc;
-        let pid = i32::try_from(pid).ok()?;
-        // SAFETY: zero-initialized `libc::proc_bsdinfo` is valid writable storage for `proc_pidinfo`.
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let expected = size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        // SAFETY: `info` points to `expected` writable bytes matching `PROC_PIDTBSDINFO`.
-        let rc = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast::<libc::c_void>(), expected)
-        };
-        decode_macos_start_micros(rc, expected, info.pbi_start_tvsec, info.pbi_start_tvusec)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        std::num::NonZeroU64::new(proc.start_time()).map(std::num::NonZeroU64::get)
-    }
 }
 
 /// What [`still_running`] is told of the process at a member's PID: whether it is a zombie, and
 /// when it started (sub-second, non-zero).
 #[cfg(unix)]
-fn found_as(proc: &sysinfo::Process) -> Option<(bool, u64)> {
-    let started = process_start_time(proc.pid().as_u32(), proc)?;
-    Some((proc.status() == sysinfo::ProcessStatus::Zombie, started))
+fn found_as(pid: u32) -> Option<(bool, u64)> {
+    identity(pid).map(|now| (now.zombie, now.started))
 }
 
 /// `Some(())` when the process `found` at `member`'s PID (see [`found_as`]) is still `member` and
@@ -686,8 +644,6 @@ pub fn signal_member(member: &Member, kind: SignalKind) -> Result<bool, OsError>
     }
     #[cfg(unix)]
     {
-        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
-
         let target = kill_target(member.pid, SignalScope::Leader)?;
         let sig = signal_number(kind);
         #[cfg(target_os = "linux")]
@@ -699,12 +655,7 @@ pub fn signal_member(member: &Member, kind: SignalKind) -> Result<bool, OsError>
                 PidfdOpenFailure::Return(os_err) => return Err(os_err),
             },
         };
-        let Ok(mut system) = System::new() else {
-            return Ok(false);
-        };
-        let pid = Pid::from_u32(member.pid);
-        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, ProcessRefreshKind::nothing());
-        let Some(()) = still_running(member, system.process(pid).and_then(found_as)) else {
+        let Some(()) = still_running(member, found_as(member.pid)) else {
             return Ok(false);
         };
         #[cfg(target_os = "linux")]
@@ -860,18 +811,12 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use apack_proto::types::SignalTarget;
+    #[cfg(unix)]
+    use std::time::Duration;
 
     #[cfg(unix)]
     #[test]
-    fn init_signal_descriptions_populates_once_lock() {
-        init_signal_descriptions();
-        assert!(NAMED_DESCRIPTIONS.get().is_some());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn signal_numbers_and_strsignal_roundtrip() {
-        init_signal_descriptions();
+    fn signal_numbers_and_names() {
         assert_eq!(signal_number(SignalKind::Hup), libc::SIGHUP);
         assert_eq!(signal_number(SignalKind::Int), libc::SIGINT);
         assert_eq!(signal_number(SignalKind::Quit), libc::SIGQUIT);
@@ -882,11 +827,14 @@ mod tests {
         assert_eq!(signal_number(SignalKind::Stop), libc::SIGSTOP);
         assert_eq!(signal_number(SignalKind::Cont), libc::SIGCONT);
 
-        let term_prose = described(libc::SIGTERM).expect("SIGTERM has strsignal description");
-        assert_eq!(signal_name_from_description(&term_prose), "SIGTERM");
-        let kill_prose = described(libc::SIGKILL).expect("SIGKILL has strsignal description");
-        assert_eq!(signal_name_from_description(&kill_prose), "SIGKILL");
-        assert_eq!(signal_name_from_description("unknown custom prose"), "unknown custom prose");
+        assert_eq!(signal_name(libc::SIGTERM), "SIGTERM");
+        assert_eq!(signal_name(libc::SIGKILL), "SIGKILL");
+        // A crash on Apple Silicon is usually this one.
+        assert_eq!(signal_name(libc::SIGTRAP), "SIGTRAP");
+        assert_eq!(signal_name(libc::SIGSYS), "SIGSYS");
+        assert_eq!(signal_name(libc::SIGXCPU), "SIGXCPU");
+        assert_eq!(signal_name(libc::SIGXFSZ), "SIGXFSZ");
+        assert_eq!(signal_name(200), "signal 200");
     }
 
     #[cfg(unix)]
@@ -1320,6 +1268,122 @@ mod tests {
         let _ = spawned.child.wait();
     }
 
+    /// Linux gives a process the state of its first thread: `Z` once that has ended, though others run on.
+    #[cfg(unix)]
+    #[test]
+    fn a_linux_process_is_a_zombie_when_no_thread_of_it_runs() {
+        let zombie = |state: &str, threads: u32| {
+            let stat = format!("7 (job) {state} 1 7 7 0 -1 4194304 0 0 0 0 1 2 0 0 20 0 {threads} 0 555 0 0");
+            parse_linux_proc_stat_identity(stat.as_bytes()).expect("a complete stat").zombie
+        };
+        assert!(zombie("Z", 1));
+        assert!(zombie("Z", 0), "its threads are gone, and with them the count");
+        assert!(!zombie("Z", 2), "the first thread has ended and another runs");
+        assert!(!zombie("S", 1));
+        assert!(!zombie("S", 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_whose_first_thread_has_ended_is_still_found_and_signalled() {
+        extern "C" fn sleeps(_: *mut libc::c_void) -> *mut libc::c_void {
+            // SAFETY: `sleep` takes a number of seconds.
+            unsafe { libc::sleep(30) };
+            std::ptr::null_mut()
+        }
+        // SAFETY: the child calls only the C library, whose `fork` leaves it usable there, and ends by `_exit`,
+        // or by its second thread being killed.
+        let child = unsafe { libc::fork() };
+        assert_ne!(child, -1, "fork: {}", std::io::Error::last_os_error());
+        if child == 0 {
+            // SAFETY: `thread` is storage for the new thread's ID, `sleeps` needs no argument, and `SYS_exit` ends
+            // the calling thread alone.
+            unsafe {
+                let mut thread: libc::pthread_t = std::mem::zeroed();
+                if libc::pthread_create(&mut thread, std::ptr::null(), sleeps, std::ptr::null_mut()) == 0 {
+                    libc::syscall(libc::SYS_exit, 0);
+                }
+                libc::_exit(1);
+            }
+        }
+        let pid = child as u32;
+        let stat = || std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("the child's stat");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !stat().contains(") Z ") {
+            assert!(std::time::Instant::now() < deadline, "its first thread did not end: {}", stat());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let members = tree_members(std::process::id(), Reach::Tree);
+        let member = *members.iter().find(|m| m.pid() == pid).expect("the process still runs");
+        assert!(matches!(signal_member(&member, SignalKind::Kill), Ok(true)));
+        assert_eq!(wait_child_exit_unreaped(pid), ChildExitProbe::ExitedZombie);
+        assert_eq!(found_as(pid).map(|(zombie, _)| zombie), Some(true), "and is dead once no thread does");
+        let mut members = vec![member];
+        retain_running(&mut members);
+        assert!(members.is_empty());
+        // SAFETY: `waitpid` on this process's own child, with no status asked for.
+        assert_eq!(unsafe { libc::waitpid(child, std::ptr::null_mut(), 0) }, child);
+    }
+
+    /// `/usr/bin/top` is set-user-ID root and keeps this user's real ID, so this user may signal it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_program_running_as_root_is_found_in_its_session_and_signalled() {
+        use crate::pty::{PtySpawnConfig, spawn_pty};
+        use apack_proto::types::{CellPx, GridSize};
+        use std::time::Instant;
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+        /// The programs of the test, ended however it ends
+        struct Started(crate::pty::SpawnedPty);
+        impl Drop for Started {
+            fn drop(&mut self) {
+                // Once the leader is reaped, its PID may be another process's.
+                if matches!(self.0.child.try_wait(), Ok(None)) {
+                    let _ = deliver_signal(self.0.pid, SignalKind::Kill, SignalScope::Group);
+                    let _ = self.0.child.wait();
+                }
+            }
+        }
+        // The shell has no job control, so `top` is in its process group, and it waits for `top` to end. It says
+        // nothing of that on the terminal, where a leader's exit would wait for it to be read.
+        let mut shell = Started(
+            spawn_pty(&PtySpawnConfig {
+                size: GridSize::new(80, 24).expect("80x24"),
+                cell_px: CellPx::default(),
+                shell: Some(String::from("/bin/sh")),
+                args: vec![String::from("-c"), String::from("exec >/dev/null 2>&1; /usr/bin/top -l 0 -s 100; exit 7")],
+                env: vec![],
+                unset: vec![],
+                cwd: None,
+            })
+            .expect("spawn"),
+        );
+        let leader = shell.0.pid;
+        let refused = |pid: u32| {
+            let mut system = System::new().expect("sysinfo");
+            let of = Pid::from_u32(pid);
+            system.refresh_processes_specifics(ProcessesToUpdate::Some(&[of]), true, ProcessRefreshKind::nothing());
+            system.process(of).is_some_and(|proc| proc.parent().is_none() && parent_of(proc) == Some(leader))
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let top = loop {
+            assert!(Instant::now() < deadline, "`top` is not running as root: {:?}", tree_members(leader, Reach::Tree));
+            // The shell's child is its own copy, running as this user, until it has become `top`.
+            match tree_members(leader, Reach::Session).as_slice() {
+                [member] if refused(member.pid()) => break *member,
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        assert_eq!(tree_members(leader, Reach::Tree), [top]);
+        assert!(inside_tree(leader, top.pid()));
+        let mut members = vec![top];
+        retain_running(&mut members);
+        assert_eq!(members, [top]);
+        assert!(matches!(signal_member(&top, SignalKind::Kill), Ok(true)));
+        assert_eq!(shell.0.child.wait().expect("wait").exit_code(), 7, "the shell went on when `top` ended");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn pidfd_open_and_zero_signal_on_self() {
@@ -1346,44 +1410,34 @@ mod tests {
         // Linux /proc/<pid>/stat field 22 (`starttime`) parser, including comm with spaces, ')',
         // and non-UTF-8 bytes (e.g. `prctl(PR_SET_NAME, b"\xff\xfe\0")`).
         let normal = b"1234 (bash) S 1 1234 1234 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 987654321 10000 50";
-        assert_eq!(parse_linux_proc_stat_starttime(normal), Some(987_654_321));
+        let starttime = |stat: &[u8]| parse_linux_proc_stat_identity(stat).map(|found| found.started);
+        assert_eq!(starttime(normal), Some(987_654_321));
         let tricky = b"42 (my ) weird (proc)) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 5551234 99";
-        assert_eq!(parse_linux_proc_stat_starttime(tricky), Some(5_551_234));
+        assert_eq!(starttime(tricky), Some(5_551_234));
         let non_utf8 = b"42 (\xff\xfe ) bad\x80) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777888 99";
-        assert_eq!(parse_linux_proc_stat_starttime(non_utf8), Some(777_888));
+        assert_eq!(starttime(non_utf8), Some(777_888));
         let zero = b"42 (proc) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 0 99";
-        assert_eq!(parse_linux_proc_stat_starttime(zero), None);
-        assert_eq!(parse_linux_proc_stat_starttime(b"no parens here"), None);
-        assert_eq!(parse_linux_proc_stat_starttime(b"42 (short) S 1 2 3"), None);
-        assert_eq!(
-            parse_linux_proc_stat_starttime(b"42 (bad) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 nan"),
-            None
-        );
+        assert_eq!(starttime(zero), None);
+        assert_eq!(starttime(b"no parens here"), None);
+        assert_eq!(starttime(b"42 (short) S 1 2 3"), None);
+        assert_eq!(starttime(b"42 (bad) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 nan"), None);
 
-        // macOS `proc_pidinfo(PROC_PIDTBSDINFO)` microsecond decoder.
-        assert_eq!(decode_macos_start_micros(0, 136, 2, 345), None);
-        assert_eq!(decode_macos_start_micros(136, 136, 0, 0), None);
-        assert_eq!(decode_macos_start_micros(136, 136, 0, 7), Some(7));
-        assert_eq!(decode_macos_start_micros(136, 136, 2, 345), Some(2_000_345));
+        // macOS microsecond start times.
+        assert_eq!(start_micros(0, 0), None);
+        assert_eq!(start_micros(0, 7), Some(7));
+        assert_eq!(start_micros(2, 345), Some(2_000_345));
+        assert_eq!(start_micros(-1, 0), None);
+        assert_eq!(start_micros(1, -1), None);
 
         // Live OS query: current process returns non-zero start time, nonexistent PID returns None.
         let me = std::process::id();
-        let mut system = sysinfo::System::new().expect("sysinfo");
-        let me_pid = sysinfo::Pid::from_u32(me);
-        system.refresh_processes_specifics(
-            sysinfo::ProcessesToUpdate::Some(&[me_pid]),
-            true,
-            sysinfo::ProcessRefreshKind::nothing(),
-        );
-        let me_proc = system.process(me_pid).expect("self process");
-        let started = process_start_time(me, me_proc).expect("self start time");
+        let started = identity(me).expect("this process").started;
         assert!(started > 0);
         #[cfg(target_os = "macos")]
         assert!(started > 1_000_000_000_000_000, "macOS start time must be in microseconds: {started}");
-        assert_eq!(process_start_time(i32::MAX as u32, me_proc), None);
-        assert_eq!(process_start_time(u32::MAX, me_proc), None);
-        let found = found_as(me_proc).expect("found_as self");
-        assert_eq!(found, (false, started));
+        assert_eq!(identity(i32::MAX as u32), None);
+        assert_eq!(identity(u32::MAX), None);
+        assert_eq!(found_as(me), Some((false, started)));
 
         // `merge_members` replaces a stale member when a live child reuses its PID (`started` differs).
         let mut members = vec![Member { pid: 4242, started: 100, sid: Some(10), depth: 1 }];
@@ -1398,9 +1452,7 @@ mod tests {
         // Audit-12: single-read `(state, ppid, sid, starttime)` identity verification + typed
         // `MemberMatch` closes split-read TOCTOU, subreaper reparenting reuse, and `Reach::Session` drift.
         let id = parse_linux_proc_stat_identity(normal).expect("parse normal identity");
-        assert_eq!(id, LinuxProcStatIdentity { state: b'S', ppid: 1, sid: 1234, starttime: 987_654_321 });
-        assert!(!id.is_zombie());
-        assert!(LinuxProcStatIdentity { state: b'Z', ..id }.is_zombie());
+        assert_eq!(id, Identity { zombie: false, ppid: 1, sid: Some(1234), started: 987_654_321 });
         assert!(is_macos_zombie(5));
         assert!(!is_macos_zombie(2));
 
@@ -1413,25 +1465,28 @@ mod tests {
 
         let same_sess = MemberMatch::SameSession;
         let parent_500 = MemberMatch::ParentChain { snap_ppid: 500 };
-        assert_eq!(verify_live_member(false, 1, Some(1234), same_sess, 1234, 99), Some((99, Some(1234))));
-        assert_eq!(verify_live_member(true, 1, Some(1234), same_sess, 1234, 99), None);
+        let verify = |zombie, ppid, sid, match_mode| {
+            verify_live_member(Identity { zombie, ppid, sid, started: 99 }, match_mode, 1234)
+        };
+        assert_eq!(verify(false, 1, Some(1234), same_sess), Some((99, Some(1234))));
+        assert_eq!(verify(true, 1, Some(1234), same_sess), None);
         assert_eq!(
-            verify_live_member(false, 1500, Some(9999), same_sess, 1234, 99),
+            verify(false, 1500, Some(9999), same_sess),
             None,
             "subreaper-reparented PID reused outside leader session must fail SameSession"
         );
         assert_eq!(
-            verify_live_member(false, 500, Some(500), parent_500, 1234, 99),
+            verify(false, 500, Some(500), parent_500),
             Some((99, Some(500))),
             "setsid Tree child with same non-init ppid must pass ParentChain"
         );
         assert_eq!(
-            verify_live_member(false, 777, Some(1234), parent_500, 1234, 99),
+            verify(false, 777, Some(1234), parent_500),
             Some((99, Some(1234))),
             "Tree child still in leader session must pass ParentChain even if reparented"
         );
         assert_eq!(
-            verify_live_member(false, 777, Some(777), parent_500, 1234, 99),
+            verify(false, 777, Some(777), parent_500),
             None,
             "PID reused under unrelated ppid/sid must fail ParentChain"
         );
@@ -1442,6 +1497,5 @@ mod tests {
     fn windows_deliver_signal_returns_unsupported() {
         let err = deliver_signal(1000, SignalKind::Term, SignalScope::Leader).expect_err("unsupported on Windows");
         assert!(matches!(err, OsError::Unsupported(_)));
-        assert_eq!(signal_name_from_description("Terminated"), "Terminated");
     }
 }
