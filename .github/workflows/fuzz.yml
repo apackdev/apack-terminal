@@ -95,7 +95,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           FUZZ_SECONDS: ${{ github.event.inputs.seconds || '1200' }}
-          ASAN_OPTIONS: quarantine_size_mb=16:max_redzone=64:allocator_release_to_os_interval_ms=50
+          ASAN_OPTIONS: quarantine_size_mb=16:max_redzone=64:allocator_release_to_os_interval_ms=50:clear_shadow_mmap_threshold=4096
         run: |
           if ! [[ "$FUZZ_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::seconds must be a positive integer, got: $FUZZ_SECONDS"
@@ -111,13 +111,14 @@ jobs:
           if [ -d "seeds/$TARGET" ]; then
             seed_args+=("seeds/$TARGET")
           fi
-          # A target that builds a real engine per input grows ASan's own memory on Linux, ~19 KiB an input for
-          # `snapshot` and ~1.5 KiB for `vt` (plain builds stay flat; see `xtask/src/fuzz_smoke.rs`). Those run
-          # in bounded per-process chunks sharing one corpus, so that memory is given back between chunks instead of
-          # reaching libFuzzer's 2 GiB RSS limit. The others run as one process (`-runs=-1` is no bound).
+          # A target that builds real engines grows ASan's own memory on Linux with every input, by about 17 KiB
+          # for `vt` with the options above (plain builds stay flat; `xtask/src/fuzz_smoke.rs` says why, and a test
+          # there holds these options and caps to its own). Those run in bounded per-process chunks sharing one
+          # corpus, so that memory is given back between chunks instead of reaching libFuzzer's 2 GiB RSS limit.
+          # The others run as one process (`-runs=-1` is no bound).
           case "$TARGET" in
             snapshot) runs=20000 ;;
-            vt | kitty_apc) runs=400000 ;;
+            vt | kitty_apc) runs=50000 ;;
             *) runs=-1 ;;
           esac
           deadline=$((SECONDS + FUZZ_SECONDS))
