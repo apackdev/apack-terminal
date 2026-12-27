@@ -1,4 +1,4 @@
-//! Binary on-disk format for `meta.apkm`, framed WAL records, dual-layer `KeyframeV2`, and
+//! Binary on-disk format for `meta.apkm`, framed WAL records, dual-layer `Keyframe`, and
 //! 72-byte SHA-256-committed sealed segment footers.
 //!
 //! All framing is little-endian, bounds-checked, and protected by trailing Castagnoli CRC32C
@@ -20,10 +20,10 @@ use crate::WalError;
 use crate::crc32c::{crc32c, crc32c_append};
 
 /// Magic bytes at offset `0` of `meta.apkm`.
-pub const META_MAGIC: [u8; 8] = *b"APKREC2\0";
+pub const META_MAGIC: [u8; 8] = *b"APKREC\0\0";
 
-/// Current on-disk recording format version.
-pub const FORMAT_VERSION: u16 = 2;
+/// On-disk recording format version: 1 until a release has users.
+pub const FORMAT_VERSION: u16 = 1;
 
 /// Exact byte length of `meta.apkm` (`magic[8] + ver[2] + flags[2] + created_ms[8] + uuid[16] + crc32c[4]`).
 pub const META_LEN: usize = 40;
@@ -38,7 +38,7 @@ pub const RECORD_TRAILER_LEN: usize = 4;
 pub const MIN_RECORD_LEN: usize = RECORD_HEADER_LEN + RECORD_TRAILER_LEN;
 
 /// Magic bytes at offset `0` of a sealed segment footer (byte `0` is `b'A'`, disjoint from record kinds `1..=5`).
-pub const SEGMENT_FOOTER_MAGIC: [u8; 8] = *b"APKFTR2\0";
+pub const SEGMENT_FOOTER_MAGIC: [u8; 8] = *b"APKFTR\0\0";
 
 /// Exact byte length of a sealed segment footer
 /// (`magic[8] + first_ms[8] + last_ms[8] + records_end_offset[8] + record_count[4] + records_sha256[32] + crc32c[4]`).
@@ -52,7 +52,7 @@ pub const MAX_RECORD_PAYLOAD: usize = 16 << 20;
 /// many as a segment ever gets before a new one is asked for.
 pub const MAX_SEGMENT_RECORDS: u32 = 1 << 18;
 
-/// Maximum uncompressed bytes allowed when inflating a zlib-compressed `KeyframeV2` (`32 MiB`).
+/// Maximum uncompressed bytes allowed when inflating a zlib-compressed `Keyframe` (`32 MiB`).
 pub const MAX_KEYFRAME_UNCOMPRESSED: usize = 32 << 20;
 
 /// Maximum history rows stored in a `VisualKeyframe` above the active viewport (`1_000`).
@@ -73,9 +73,10 @@ pub const MAX_ENGINE_SNAPSHOT_BYTES: usize = 8 << 20;
 /// Most images an [`EngineCheckpoint`] may name the blobs of.
 pub const MAX_CHECKPOINT_BLOBS: usize = 16_384;
 
-/// Layout of a keyframe's payload, its first two bytes. Raised by every change to what
-/// [`KeyframeV2`] encodes, the wire types in it included: a keyframe of another layout is refused
-/// with [`WalError::UnsupportedLayout`] instead of being misread or taken for a torn one.
+/// Layout of a keyframe's payload, its first two bytes. It is 1 until a release has users, and from
+/// then on is raised by every change to what [`Keyframe`] encodes, the wire types in it included: a
+/// keyframe of another layout is refused with [`WalError::UnsupportedLayout`] instead of being misread
+/// or taken for a torn one.
 pub const KEYFRAME_LAYOUT: u16 = 1;
 
 /// Record flag bit indicating payload is zlib-compressed.
@@ -87,7 +88,7 @@ pub const RECORD_FLAG_ZLIB: u8 = 0x01;
 /// it is the wire's own bound, [`apack_proto::MAX_WIRE_U64`].
 pub const MAX_WAL_TIMESTAMP_MS: u64 = apack_proto::MAX_WIRE_U64;
 
-const KIND_KEYFRAME_V2: u8 = 1;
+const KIND_KEYFRAME: u8 = 1;
 const KIND_OUTPUT: u8 = 2;
 const KIND_RESIZE: u8 = 3;
 const KIND_MARKS: u8 = 4;
@@ -107,7 +108,7 @@ pub struct RecordingMeta {
 }
 
 impl RecordingMeta {
-    /// Constructs a v2 metadata header.
+    /// Constructs a metadata header.
     pub const fn new(created_ms: u64, session_uuid: [u8; 16]) -> Self {
         Self { format_version: FORMAT_VERSION, created_ms, session_uuid }
     }
@@ -220,7 +221,7 @@ impl SegmentFooter {
     }
 }
 
-/// Layer 1 of [`KeyframeV2`]: broker-owned, version-stable visual & shell-metadata snapshot.
+/// Layer 1 of [`Keyframe`]: broker-owned, version-stable visual & shell-metadata snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisualKeyframe {
     /// Terminal grid dimensions at keyframe capture time.
@@ -481,7 +482,7 @@ impl VisualKeyframe {
     }
 }
 
-/// Layer 2 of [`KeyframeV2`]: optional ABI-tagged lossless `libghostty-vt` binary checkpoint.
+/// Layer 2 of [`Keyframe`]: optional ABI-tagged lossless `libghostty-vt` binary checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineCheckpoint {
     /// 32-byte ABI identifier for the `libghostty-vt` build that produced `snapshot_bytes`.
@@ -510,7 +511,7 @@ impl EngineCheckpoint {
 
 /// Dual-layer segment keyframe stored as record 0 of every WAL segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyframeV2 {
+pub struct Keyframe {
     /// Always-present, broker-owned visual + shell state snapshot.
     pub visual: VisualKeyframe,
     /// Optional ABI-tagged `libghostty-vt` lossless checkpoint.
@@ -537,7 +538,7 @@ fn clamp_front<T>(items: &mut Vec<T>, max_len: usize) -> bool {
     true
 }
 
-impl KeyframeV2 {
+impl Keyframe {
     /// Returns the raw `libghostty-vt` snapshot bytes iff present AND matching `expected_abi`.
     ///
     /// When `None` is returned (either omitted or produced by a different `libghostty-vt` build),
@@ -732,7 +733,7 @@ impl GapReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalRecord {
     /// Dual-layer keyframe (required as record 0 of every segment).
-    Keyframe(Box<KeyframeV2>),
+    Keyframe(Box<Keyframe>),
     /// Raw PTY output bytes.
     Output(Vec<u8>),
     /// Terminal geometry / pixel-size change.
@@ -785,7 +786,7 @@ pub fn encode_framed_record(at_ms: u64, record: &WalRecord, out: &mut Vec<u8>) -
             let raw = kf.encode_uncompressed();
             check_payload_limit(raw.len(), MAX_KEYFRAME_UNCOMPRESSED, "keyframe uncompressed bytes")?;
             let compressed = compress_to_vec_zlib(&raw, ZLIB_COMPRESSION_LEVEL);
-            (KIND_KEYFRAME_V2, RECORD_FLAG_ZLIB, compressed)
+            (KIND_KEYFRAME, RECORD_FLAG_ZLIB, compressed)
         }
         WalRecord::Output(bytes) => (KIND_OUTPUT, 0, bytes.clone()),
         WalRecord::Resize { size, cell_px } => {
@@ -847,7 +848,7 @@ pub struct SegmentScan {
 /// Scans a raw segment byte buffer sequentially, validating every record's CRC32C, payload,
 /// monotonic timestamps, single-keyframe-at-index-0 invariant, and optional trailing footer.
 ///
-/// Rejects any second `KeyframeV2` after record 0 (neutralizing multi-keyframe zlib amplification
+/// Rejects any second `Keyframe` after record 0 (neutralizing multi-keyframe zlib amplification
 /// bombs) and stops cleanly at `valid_records_end` if a torn tail or corruption is encountered, or
 /// more than [`MAX_SEGMENT_RECORDS`] records.
 pub fn scan_segment(bytes: &[u8]) -> SegmentScan {
@@ -879,7 +880,7 @@ pub fn scan_segment(bytes: &[u8]) -> SegmentScan {
             had_torn_tail = true;
             break;
         }
-        // Only record 0 may be a KeyframeV2 (rejects multi-keyframe zlib amplification bombs BEFORE inflating!).
+        // Only record 0 may be a Keyframe (rejects multi-keyframe zlib amplification bombs BEFORE inflating!).
         let allow_keyframe = records.is_empty();
         match decode_one_record_checked(rest, allow_keyframe) {
             Ok((timed, consumed)) => {
@@ -941,7 +942,7 @@ fn decode_one_record_checked(bytes: &[u8], allow_keyframe: bool) -> Result<(Time
         return Err(WalError::InvalidFormat("truncated record header"));
     }
     let kind = bytes[0];
-    if kind == KIND_KEYFRAME_V2 && !allow_keyframe {
+    if kind == KIND_KEYFRAME && !allow_keyframe {
         return Err(WalError::CorruptSegment("unexpected keyframe after record 0"));
     }
     let flags = bytes[1];
@@ -965,14 +966,14 @@ fn decode_one_record_checked(bytes: &[u8], allow_keyframe: bool) -> Result<(Time
 fn decode_record_payload(kind: u8, flags: u8, payload: &[u8]) -> Result<WalRecord, WalError> {
     let compressed = flags & RECORD_FLAG_ZLIB != 0;
     match kind {
-        KIND_KEYFRAME_V2 => {
+        KIND_KEYFRAME => {
             let raw = if compressed {
                 decompress_to_vec_zlib_with_limit(payload, MAX_KEYFRAME_UNCOMPRESSED)
                     .map_err(|_| WalError::DecompressFailed)?
             } else {
                 payload.to_vec()
             };
-            let kf = KeyframeV2::decode_uncompressed(&raw)?;
+            let kf = Keyframe::decode_uncompressed(&raw)?;
             Ok(WalRecord::Keyframe(Box::new(kf)))
         }
         KIND_OUTPUT => {

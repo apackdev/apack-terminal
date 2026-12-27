@@ -1,5 +1,5 @@
-//! Sharded v2 terminal broker runtime, dumb single-channel `proxy`, `inspect` diagnostics, and
-//! synchronous v2 client for `apack-terminal`.
+//! Sharded terminal broker runtime, dumb single-channel `proxy`, `inspect` diagnostics, and
+//! synchronous client for `apack-terminal`.
 //!
 //! Zero `unsafe` code: all OS FFI is encapsulated inside `apack-os` and `apack-vt-ghostty`, while
 //! all protocol, flow-control, lease, marker, and view-diff logic lives in sans-IO `apack-core`.
@@ -72,12 +72,12 @@ const GHOSTTY_VT_VERSION: &str = "0.3.0";
 
 /// Computes the 32-byte ABI tag identifying a `libghostty-vt` build and feature set.
 ///
-/// The prefix also names the engine's own snapshot format: `v2.2` is the library's snapshot, which can
-/// be without the pixels of its images (they are in the recording's `blobs/`), and the Kitty transfer
-/// trailer after it.
+/// The prefix also names the engine's own snapshot format, which is 1 until a release has users: the
+/// library's snapshot, which can be without the pixels of its images (they are in the recording's
+/// `blobs/`), and the Kitty transfer trailer after it.
 fn abi_hash(library_version: &str, f: apack_vt_ghostty::VtFeatures) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(b"apack-vt-ghostty-v2.2:");
+    hasher.update(b"apack-vt-ghostty-1:");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(b":");
     hasher.update(library_version.as_bytes());

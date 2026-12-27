@@ -25,7 +25,7 @@ import {
 
 export { BLINK_MS, MATCH_HIGHLIGHTS, MIRROR_DEBOUNCE_MS, type Fold, type LinkPreview, type ViewOptions }
 
-/** Clean-room v2 `@apackdev/terminal-view` rendering authoritative `FrameUpdate`s from a `TerminalSource`. */
+/** Clean-room `@apackdev/terminal-view` rendering authoritative `FrameUpdate`s from a `TerminalSource`. */
 export class TerminalView {
   readonly element: HTMLDivElement
   readonly store = new RowStore()

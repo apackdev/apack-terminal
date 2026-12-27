@@ -1,4 +1,4 @@
-//! Synchronous v2 binary protocol client used by `inspect` and real-OS integration tests.
+//! Synchronous binary protocol client used by `inspect` and real-OS integration tests.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -83,7 +83,7 @@ pub struct ReceivedFrame {
 /// Hard cap on buffered unsolicited push frames inside [`BrokerClient::pending`].
 const MAX_PENDING_FRAMES: usize = 4096;
 
-/// Blocking v2 client wrapping any bidirectional transport (local socket/pipe or stdio proxy).
+/// Blocking client wrapping any bidirectional transport (local socket/pipe or stdio proxy).
 pub struct BrokerClient<T> {
     transport: T,
     decoder: FrameDecoder,
@@ -96,7 +96,7 @@ pub struct BrokerClient<T> {
 
 impl BrokerClient<Stream> {
     /// Connects to a local broker socket/pipe, verifies server ownership, and completes the
-    /// v2 `Hello` + optional mutual HMAC-SHA256 handshake.
+    /// `Hello` + optional mutual HMAC-SHA256 handshake.
     pub fn connect(socket_path: &str, auth: &AuthConfig, client_name: &str) -> Result<Self, ClientError> {
         let stream = connect_local_stream(socket_path)?;
         if !verify_peer_is_current_user(&stream)? {
@@ -107,7 +107,7 @@ impl BrokerClient<Stream> {
 }
 
 impl<T: Read + Write> BrokerClient<T> {
-    /// Completes the v2 `Hello` + optional mutual HMAC-SHA256 handshake over `transport`.
+    /// Completes the `Hello` + optional mutual HMAC-SHA256 handshake over `transport`.
     ///
     /// Enforces [`apack_proto::MAX_HELLO_FRAME_PAYLOAD`] (4 KiB) and exact single-frame
     /// `StreamId::CONTROL` replies before authentication succeeds, raising the frame decoder cap

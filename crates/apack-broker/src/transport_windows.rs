@@ -593,7 +593,7 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let rec_dir = tmp.path().join("close-wal");
-        let name = format!(r"\\.\pipe\apack-v2-broker-close-{}", std::process::id());
+        let name = format!(r"\\.\pipe\apack-broker-close-{}", std::process::id());
         let mut cfg = BrokerConfig::for_socket(&name);
         cfg.shard_count = 1;
         cfg.start_grace = Duration::from_secs(60);
@@ -766,7 +766,7 @@ mod tests {
 
         use super::{WinTransportEvent, release_win_listener, spawn_win_accept_thread};
 
-        let name = format!(r"\\.\pipe\apack-v2-h4-release-{}", std::process::id());
+        let name = format!(r"\\.\pipe\apack-h4-release-{}", std::process::id());
         let listener = Arc::new(bind_local_listener(&name).expect("bind first listener"));
         let shutdown = Arc::new(AtomicBool::new(false));
         // Capacity 0 ensures `try_send` hits `Full` if a client connects before shutdown.
@@ -791,7 +791,7 @@ mod tests {
         // Hammer the spawn -> immediate shutdown race window (`ERROR_NO_DATA` deadlock check) and
         // parked-in-`accept()` probe wakeup across 8 iterations.
         for iter in 0..8u32 {
-            let iter_name = format!(r"\\.\pipe\apack-v2-h4-race-{}-{iter}", std::process::id());
+            let iter_name = format!(r"\\.\pipe\apack-h4-race-{}-{iter}", std::process::id());
             let listener = Arc::new(bind_local_listener(&iter_name).expect("bind race listener"));
             let shutdown = Arc::new(AtomicBool::new(false));
             let (ev_tx, _ev_rx) = mpsc::sync_channel::<WinTransportEvent>(4);

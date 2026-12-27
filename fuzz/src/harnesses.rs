@@ -31,9 +31,9 @@ use apack_wal::format::{
     encode_framed_record, hash_segment_records, scan_segment,
 };
 
-/// Fuzzes the v2 binary frame decoder across arbitrary chunk splits and directly exercises
+/// Fuzzes the binary frame decoder across arbitrary chunk splits and directly exercises
 /// both client and broker message decoders on raw payloads, verifying totality and round-trips.
-pub fn fuzz_v2_wire(data: &[u8]) {
+pub fn fuzz_wire(data: &[u8]) {
     let whole = decode_all(data, data.len().max(1));
     let by_one = decode_all(data, 1);
     assert_eq!(whole, by_one);
@@ -134,10 +134,10 @@ fn build_repaired_wal_record(kind: u8, flags: u8, at_ms: u64, payload: &[u8]) ->
     framed
 }
 
-/// Fuzzes every v2 WAL on-disk decoder (`meta.apkm`, `SegmentFooter`, individual framed records,
+/// Fuzzes every WAL on-disk decoder (`meta.apkm`, `SegmentFooter`, individual framed records,
 /// and full segment scans with torn tails and zlib keyframe decompression caps), including a
 /// CRC32C/SHA-256-repaired pass so libFuzzer mutations reach deep inner decoders directly.
-pub fn fuzz_v2_wal(data: &[u8]) {
+pub fn fuzz_wal(data: &[u8]) {
     // 1. Raw byte pass (covers framing errors, bad magic, bad CRC32C, torn tails, and SHA-256 mismatch).
     if let Ok(meta) = RecordingMeta::decode(data) {
         let encoded = meta.encode();
@@ -155,7 +155,7 @@ pub fn fuzz_v2_wal(data: &[u8]) {
     assert!(scan.valid_records_end <= data.len());
 
     // 2. Checksum-repaired pass: synthesize valid magic + CRC32C + SHA-256 wrappers around fuzzed
-    //    inner payloads so coverage-guided mutations explore `VisualKeyframe`, `KeyframeV2`, zlib
+    //    inner payloads so coverage-guided mutations explore `VisualKeyframe`, `Keyframe`, zlib
     //    inflation caps, `SegmentFooter` bounds, and sealed `scan_segment` paths without stalling on
     //    32-bit CRC32C or 256-bit SHA-256 walls.
     let mut meta_buf = [0u8; META_LEN];
@@ -172,7 +172,7 @@ pub fn fuzz_v2_wal(data: &[u8]) {
     let meta_crc2 = crc32c(&meta_buf[0..36]);
     meta_buf[36..40].copy_from_slice(&meta_crc2.to_le_bytes());
     if let Ok(meta) = RecordingMeta::decode(&meta_buf) {
-        assert_eq!(RecordingMeta::decode(&meta.encode()).expect("repaired meta v2 round-trip"), meta);
+        assert_eq!(RecordingMeta::decode(&meta.encode()).expect("repaired meta round-trip"), meta);
     }
 
     let mut ftr_buf = [0u8; SEGMENT_FOOTER_LEN];
@@ -245,7 +245,7 @@ fn fuzz_grid_at(index: usize) -> GridSize {
 }
 
 /// Fuzzes the `libghostty-vt` FFI wrapper and PNG decoder against hostile byte streams, checking totality, mid-sequence chunk splits, bounded row/text extraction, and resizes.
-pub fn fuzz_v2_vt(data: &[u8]) {
+pub fn fuzz_vt(data: &[u8]) {
     let _ = apack_vt_ghostty::decode_png_rgba(data);
 
     let size_idx = usize::from(data.first().copied().unwrap_or(0));
@@ -295,7 +295,7 @@ pub fn fuzz_v2_vt(data: &[u8]) {
         &mut matches,
     );
     let _ = vt.compress_step(2);
-    // Snapshot export only: `restore_snapshot` has a target of its own (`fuzz_v2_snapshot`), which keeps
+    // Snapshot export only: `restore_snapshot` has a target of its own (`fuzz_snapshot`), which keeps
     // one engine for the whole run rather than building one per input as this target does.
     if data.len() >= 4 && (data[3] & 1) == 1 {
         let _ = vt.export_keyframe(64 * 1024);
@@ -332,7 +332,7 @@ pub fn fuzz_v2_vt(data: &[u8]) {
 
 /// Fuzzes the Kitty graphics APC scanner (`Scanner`, `Base64`, `rules`) and its integration with
 /// `GhosttyEngine::feed_until_apc` without performing any host filesystem or shared-memory I/O.
-pub fn fuzz_v2_kitty_apc(data: &[u8]) {
+pub fn fuzz_kitty_apc(data: &[u8]) {
     // 1. Scanner chunk-split invariance: whole-slice scanning must match 1-byte streaming exactly.
     let whole = scan_once(data, data.len().max(1));
     let by_one = scan_once(data, 1);
@@ -451,7 +451,7 @@ fn inspect_load_without_io(load: Load) {
 const SNAPSHOT_CAP: usize = 64 * 1024;
 
 thread_local! {
-    /// The one engine `fuzz_v2_snapshot` restores into, and the snapshot it is reset to between inputs.
+    /// The one engine `fuzz_snapshot` restores into, and the snapshot it is reset to between inputs.
     ///
     /// **Kept for the whole run, not built per input.** `restore_snapshot` holds the live and the restored
     /// `Terminal` together until it commits (each with a 400 KiB pool), and under ASan's large-allocation
@@ -465,7 +465,7 @@ thread_local! {
 /// Holds it to what it promises: a snapshot it refuses leaves the engine exactly as it was, and one it
 /// takes is a terminal whose own snapshot restores to itself (export, restore, export gives the same
 /// bytes). Every input starts from the same baseline state, so a failure reproduces from its input alone.
-pub fn fuzz_v2_snapshot(data: &[u8]) {
+pub fn fuzz_snapshot(data: &[u8]) {
     SNAPSHOT_VT.with_borrow_mut(|slot| {
         let (vt, baseline) = slot.get_or_insert_with(|| {
             let mut vt = new_fuzz_vt(80, 24, 64, 256 * 1024);
@@ -498,7 +498,7 @@ pub fn fuzz_v2_snapshot(data: &[u8]) {
     });
 }
 
-/// The marks key `fuzz_v2_marks` runs keyed sessions with; seeds carry it so vouched marks are reached
+/// The marks key `fuzz_marks` runs keyed sessions with; seeds carry it so vouched marks are reached
 pub const MARKS_FUZZ_KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
 
 /// Fuzzes the shell-marks tracker (`OSC 633` and `OSC 133` bodies, cwd reports, epoch changes, exits,
@@ -509,7 +509,7 @@ pub const MARKS_FUZZ_KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
 /// command either side produces must reach a view intact (encode and decode to itself, which holds its
 /// ids and timestamps to the wire's u64 range), the ring stays bounded, and an unkeyed tracker never
 /// produces a vouched exit.
-pub fn fuzz_v2_marks(data: &[u8]) {
+pub fn fuzz_marks(data: &[u8]) {
     let Some((&flags, rest)) = data.split_first() else { return };
     let key = MarksKey::parse(MARKS_FUZZ_KEY).expect("the fuzz key is a valid marks key");
     let mode = if flags & 1 == 1 { MarksMode::Keyed(key) } else { MarksMode::Claimed };
@@ -636,7 +636,7 @@ fn fuzz_marks_restore(mode: MarksMode, data: &[u8]) {
         ReplayRecord::Output { at_ms: WallMs::from_millis(u64::MAX), bytes: second },
     ];
     // The simulator's VT, which reports OSC 633/133 bodies as the real one does: this target is about the
-    // marks and the restore, and an FFI engine per input only grew ASan's RSS (`fuzz_v2_vt` covers it)
+    // marks and the restore, and an FFI engine per input only grew ASan's RSS (`fuzz_vt` covers it)
     let vt = apack_sim::mock_vt::MockVt::new(
         GridSize { cols: NonZeroU16::new(40).unwrap(), rows: NonZeroU16::new(12).unwrap() },
         16,
@@ -678,7 +678,7 @@ fn check_broker_invariants(broker: &BrokerCore, conns: &[ConnId]) {
 
 /// Stateful sans-IO fuzzer for `BrokerCore`, `AuthConfig`, `LeaseTable`, `OutboundQueue`,
 /// `MemoryBudget`, `FramePacer`, `RawOutputFlow`, and `degrade_frame_to_wire_cap`.
-pub fn fuzz_v2_broker_core(data: &[u8]) {
+pub fn fuzz_broker_core(data: &[u8]) {
     let Some((&config_byte, mut ops)) = data.split_first() else { return };
     let secret = AuthSecret::new([0x5A; 32]);
     let auth = if (config_byte & 1) == 1 { AuthConfig::Required(secret.clone()) } else { AuthConfig::None };
@@ -1027,7 +1027,7 @@ fn status_update(payload: &[u8]) -> ProgramStatusUpdate {
 /// Stateful sans-IO fuzzer for `SessionMachine` (live PTY feed, `SearchWatch` deltas,
 /// `WaitCondition::Text`/`Status`/`Prompt`, `ViewSubscriber::apply_dirty`, `budget_frame_rows`,
 /// resize arbitration, DEC 2026 sync holds) and `StatusTable` (reports, ancestor `app` inheritance, LRU eviction, freeze/unfreeze, and `confirm_foreground_app`).
-pub fn fuzz_v2_session_status(data: &[u8]) {
+pub fn fuzz_session_status(data: &[u8]) {
     let Some((&flags, mut ops)) = data.split_first() else { return };
 
     // 1. A `StatusTable` of its own, given reports directly.

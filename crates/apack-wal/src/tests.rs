@@ -22,7 +22,7 @@ use crate::directory::{
     segment_filename,
 };
 use crate::format::{
-    EngineCheckpoint, FORMAT_VERSION, GapReason, KeyframeV2, MAX_CHECKPOINT_BLOBS, MAX_ENGINE_SNAPSHOT_BYTES,
+    EngineCheckpoint, FORMAT_VERSION, GapReason, Keyframe, MAX_CHECKPOINT_BLOBS, MAX_ENGINE_SNAPSHOT_BYTES,
     MAX_RECORD_PAYLOAD, MAX_VISUAL_ALT_ROWS, MAX_VISUAL_IMAGES, MAX_VISUAL_PRIMARY_ROWS, META_LEN, META_MAGIC,
     MIN_RECORD_LEN, RECORD_FLAG_ZLIB, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, RecordingMeta, SEGMENT_FOOTER_LEN,
     SEGMENT_FOOTER_MAGIC, SegmentFooter, VisualKeyframe, WalRecord, check_payload_limit, decode_one_record,
@@ -50,7 +50,7 @@ fn sample_marks_key() -> MarksKey {
     MarksKey::parse(b"0123456789abcdef0123456789abcdef").expect("valid key")
 }
 
-fn sample_keyframe(blob_a: Option<BlobHash>, blob_b: Option<BlobHash>, abi: Option<[u8; 32]>) -> KeyframeV2 {
+fn sample_keyframe(blob_a: Option<BlobHash>, blob_b: Option<BlobHash>, abi: Option<[u8; 32]>) -> Keyframe {
     let mut pieces = Vec::new();
     let mut flags = PackedRow::FLAG_PROMPT;
     if let Some(b) = blob_b {
@@ -129,7 +129,7 @@ fn sample_keyframe(blob_a: Option<BlobHash>, blob_b: Option<BlobHash>, abi: Opti
         snapshot_bytes: vec![0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4],
         blobs: Vec::new(),
     });
-    KeyframeV2 { visual, engine }
+    Keyframe { visual, engine }
 }
 
 #[test]
@@ -356,7 +356,7 @@ fn decode_and_scan_reject_bombs_corrupt_headers_and_non_monotonic_records() {
     assert!(non_kf_scan.had_torn_tail);
     assert!(non_kf_scan.records.is_empty());
 
-    // scan_segment rejects a second KeyframeV2 at record 1 (anti-zlib-amplification-bomb invariant!)
+    // scan_segment rejects a second Keyframe at record 1 (anti-zlib-amplification-bomb invariant!)
     let kf = sample_keyframe(None, None, None);
     let mut double_kf = Vec::new();
     encode_framed_record(100, &WalRecord::Keyframe(Box::new(kf.clone())), &mut double_kf).unwrap();
@@ -4252,7 +4252,7 @@ fn worker_queued_non_ground_cap_keeps_the_same_bytes_as_drained_writes() {
 }
 
 /// A keyframe holding `len` checkpoint bytes that zlib cannot shrink.
-fn incompressible_keyframe(len: usize) -> KeyframeV2 {
+fn incompressible_keyframe(len: usize) -> Keyframe {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     let bytes = (0..len)
         .map(|_| {

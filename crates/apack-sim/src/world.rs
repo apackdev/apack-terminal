@@ -416,7 +416,7 @@ impl SimWorld {
         self.sessions.insert(id, sess);
     }
 
-    /// Opens a client connection and completes the v2 `Hello` (and `Auth` if required) handshake
+    /// Opens a client connection and completes the `Hello` (and `Auth` if required) handshake
     /// via random-chunk framing.
     pub fn connect_client(&mut self, conn: ConnId) {
         let server_nonce = [(conn.get() as u8).wrapping_add(0x42); 32];

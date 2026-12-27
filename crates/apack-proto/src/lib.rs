@@ -1,4 +1,4 @@
-//! Sans-IO binary wire protocol and correct-by-construction domain types for `apack-terminal` v2.
+//! Sans-IO binary wire protocol and correct-by-construction domain types for `apack-terminal`.
 //!
 //! Zero `unsafe` code, zero OS or wall-clock dependencies. Every message in the unified control and
 //! display protocol is framed identically from byte 0:
@@ -25,8 +25,8 @@ pub mod types;
 #[cfg(test)]
 mod tests;
 
-/// Current v2 wire protocol version negotiated during `Hello`.
-pub const PROTOCOL_VERSION: u16 = 2;
+/// Wire protocol version negotiated during `Hello`: 1 until a release has users.
+pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Fixed binary frame header length in bytes: `len(4) + stream_id(4) + msg_type(2) + req_id(4)`.
 pub const FRAME_HEADER_LEN: usize = 14;

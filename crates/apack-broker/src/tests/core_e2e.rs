@@ -200,11 +200,11 @@ fn e2e_spawn_view_frames_queries_owns_metrics_inspect_and_kill() {
     assert!(lease_id > 0);
     assert!(!resumed);
 
-    let (sid, pid) = client.spawn(echo_command_spec("APACK_V2_HELLO_WORLD", None, None)).unwrap();
+    let (sid, pid) = client.spawn(echo_command_spec("APACK_HELLO_WORLD", None, None)).unwrap();
     assert!(pid.is_some());
 
     // Wait reactively for the output marker to land in the authoritative VT core!
-    let outcome = client.wait(sid, WaitCondition::Text(String::from("APACK_V2_HELLO_WORLD")), 10_000).unwrap();
+    let outcome = client.wait(sid, WaitCondition::Text(String::from("APACK_HELLO_WORLD")), 10_000).unwrap();
     assert_eq!(outcome, WaitOutcome::Met);
 
     // Attach a SUB_VIEW + SUB_EVENTS stream and verify initial full-sync frame + queries.
@@ -245,7 +245,7 @@ fn e2e_spawn_view_frames_queries_owns_metrics_inspect_and_kill() {
     };
     assert!(frame.full_sync);
     assert!(
-        frame.rows.iter().any(|r| r.text.contains("APACK_V2_HELLO_WORLD")),
+        frame.rows.iter().any(|r| r.text.contains("APACK_HELLO_WORLD")),
         "initial full-sync frame must contain PTY output"
     );
     client
@@ -274,7 +274,7 @@ fn e2e_spawn_view_frames_queries_owns_metrics_inspect_and_kill() {
         )
         .unwrap();
     match text_reply {
-        BrokerMsg::TextReply { text, .. } => assert!(text.contains("APACK_V2_HELLO_WORLD")),
+        BrokerMsg::TextReply { text, .. } => assert!(text.contains("APACK_HELLO_WORLD")),
         other => panic!("unexpected TextReply: {other:?}"),
     }
 
@@ -284,7 +284,7 @@ fn e2e_spawn_view_frames_queries_owns_metrics_inspect_and_kill() {
     let search_reply = client
         .stream_request(
             stream_id,
-            &ClientMsg::SetSearch { query: String::from("APACK_V2_HELLO_WORLD"), case_sensitive: true },
+            &ClientMsg::SetSearch { query: String::from("APACK_HELLO_WORLD"), case_sensitive: true },
         )
         .unwrap();
     match search_reply {
@@ -368,7 +368,7 @@ fn e2e_spawn_view_frames_queries_owns_metrics_inspect_and_kill() {
 fn e2e_mutual_hmac_authentication_enforced() {
     let tmp = tempdir().unwrap();
     let sock = unique_endpoint(tmp.path(), "e2e-auth");
-    let secret = b"super-secret-v2-hmac-key";
+    let secret = b"super-secret-hmac-key";
     let mut cfg = BrokerConfig::for_socket(&sock);
     cfg.auth = AuthConfig::Required(derive_auth_secret(secret));
     cfg.shard_count = 1;

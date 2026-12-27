@@ -282,7 +282,7 @@ pub(crate) struct LiveSession {
     rewound: bool,
     created_ms: u64,
     wal: Option<WalHandle>,
-    /// `true` once segment 0's initial `KeyframeV2` has been accepted by `wal`.
+    /// `true` once segment 0's initial `Keyframe` has been accepted by `wal`.
     /// Prevents output/resize/marks/seal calls from bricking `WalWorker` when initial
     /// keyframe creation was deferred by large restored blobs filling `max_backlog_bytes`.
     wal_has_segment: bool,

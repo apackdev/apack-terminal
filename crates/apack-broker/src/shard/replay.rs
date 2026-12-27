@@ -12,7 +12,7 @@ use apack_core::vt::VtEngine;
 use apack_proto::types::{BlobHash, CellPx, GridSize, ImageEncoding, MarksKey, PackedRow, ResizePolicy, SessionId};
 use apack_vt_ghostty::{GhosttyConfig, GhosttyEngine, GhosttyError, ImageStore};
 use apack_wal::{
-    EngineCheckpoint, KeyframeV2, MAX_ENGINE_SNAPSHOT_BYTES, MAX_KEYFRAME_HISTORY_ROWS, MAX_KEYFRAME_UNCOMPRESSED,
+    EngineCheckpoint, Keyframe, MAX_ENGINE_SNAPSHOT_BYTES, MAX_KEYFRAME_HISTORY_ROWS, MAX_KEYFRAME_UNCOMPRESSED,
     MAX_RECORD_PAYLOAD, RecordingRegistry, SeekSlice, TimedRecord, VisualKeyframe, WalHandle, WalReader, WalReaper,
     WalRecord,
 };
@@ -260,7 +260,7 @@ pub(crate) fn maybe_rollover_wal_with(
     abi_hash: &[u8; 32],
     image_store: &Arc<Mutex<ImageStore>>,
     mut can_accept: impl FnMut(&WalHandle) -> bool,
-    capture: impl FnOnce(&SessionMachine<GhosttyEngine>, &[u8; 32]) -> (KeyframeV2, bool),
+    capture: impl FnOnce(&SessionMachine<GhosttyEngine>, &[u8; 32]) -> (Keyframe, bool),
 ) {
     if !ready_for_live_wal_io(sess) {
         return;
@@ -373,9 +373,9 @@ fn screen_rows(vt: &GhosttyEngine) -> Vec<PackedRow> {
     rows
 }
 
-/// Captures a dual-layer [`KeyframeV2`] (broker-owned [`VisualKeyframe`] + ABI-hashed Ghostty snapshot),
+/// Captures a dual-layer [`Keyframe`] (broker-owned [`VisualKeyframe`] + ABI-hashed Ghostty snapshot),
 /// and whether it is without an image that is still being sent.
-pub(super) fn capture(machine: &SessionMachine<GhosttyEngine>, abi_hash: &[u8; 32]) -> (KeyframeV2, bool) {
+pub(super) fn capture(machine: &SessionMachine<GhosttyEngine>, abi_hash: &[u8; 32]) -> (Keyframe, bool) {
     let vt = machine.vt();
     let meta = vt.meta();
     let export = vt.export_keyframe(MAX_ENGINE_SNAPSHOT_BYTES);
@@ -412,13 +412,13 @@ pub(super) fn capture(machine: &SessionMachine<GhosttyEngine>, abi_hash: &[u8; 3
         blobs: export.blobs,
     });
 
-    let mut kf = KeyframeV2 { visual, engine };
+    let mut kf = Keyframe { visual, engine };
     kf.degrade_to_limits(MAX_KEYFRAME_UNCOMPRESSED, MAX_RECORD_PAYLOAD);
     (kf, export.transfer_dropped)
 }
 
 #[cfg(test)]
-pub(crate) fn capture_keyframe(machine: &SessionMachine<GhosttyEngine>, abi_hash: &[u8; 32]) -> KeyframeV2 {
+pub(crate) fn capture_keyframe(machine: &SessionMachine<GhosttyEngine>, abi_hash: &[u8; 32]) -> Keyframe {
     capture(machine, abi_hash).0
 }
 

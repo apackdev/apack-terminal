@@ -10,7 +10,7 @@ const ADVANCE_TOLERANCE_PX = 0.05
 /**
  * Draws a scene on a 2D canvas.
  *
- * v2 optimizations:
+ * What keeps it fast:
  * 1. **Font-advance-probed ASCII run batching:** probes `measureText('MMMM')` & `measureText('iiii')`
  *    once per face on font/DPR change; when the monospace advance matches `4 * cellWidth` within
  *    `0.05 px`, batchable printable ASCII runs draw with two `fillText` calls, each of every second

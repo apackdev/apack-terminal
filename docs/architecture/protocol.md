@@ -1,12 +1,12 @@
-# Protocol — apack-terminal v2
+# Protocol — apack-terminal
 
-`apack-terminal` v2 uses **one unified, multiplexed binary protocol** (`PROTOCOL_VERSION = 2`) for control
+`apack-terminal` uses **one unified, multiplexed binary protocol** (`PROTOCOL_VERSION = 1`) for control
 RPCs, raw output feeds, incremental search watches, differential view frames, input events, and image blob
 transfers.
 
 The single source of truth is `crates/apack-proto` (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`). The
 TypeScript codec lives in `view/src/wire/`. Both halves are locked together by the golden wire test vectors
-in `node/wire-vectors-v2.json` (`cargo xtask generate` / `cargo xtask check-generated`).
+in `node/wire-vectors.json` (`cargo xtask generate` / `cargo xtask check-generated`).
 
 ## Framing (`crates/apack-proto/src/frame.rs`)
 
@@ -61,19 +61,19 @@ Every new connection starts unauthenticated under a hard `AUTH_HANDSHAKE_TIMEOUT
 
 ```text
 Client                                          Broker
-  │ ─── Hello { protocol_version: 2,        ──▶  │  verifies protocol_version == 2
+  │ ─── Hello { protocol_version: 1,        ──▶  │  verifies protocol_version == 1
   │             client_nonce: [u8; 32],          │  generates server_nonce: [u8; 32]
   │             client_name }                    │
-  │ ◀── HelloOk { protocol_version: 2,      ───  │  sets auth_required (true if APACK_TERMINAL_AUTH_KEY set)
+  │ ◀── HelloOk { protocol_version: 1,      ───  │  sets auth_required (true if APACK_TERMINAL_AUTH_KEY set)
   │               auth_required, server_nonce,   │
   │               word_delimiters, capabilities }│
   │                                              │
   │   [if auth_required == true:]                │
   │   client_hmac = HMAC-SHA256(secret,          │
-  │     "apack-v2-client" || c_nonce || s_nonce) │
+  │     "apack-client" || c_nonce || s_nonce)    │
   │ ─── AuthProof { hmac: client_hmac }     ──▶  │  verifies client_hmac (constant-time)
   │                                              │  server_hmac = HMAC-SHA256(secret,
-  │                                              │    "apack-v2-server" || s_nonce || c_nonce)
+  │                                              │    "apack-server" || s_nonce || c_nonce)
   │ ◀── AuthOk { server_hmac }              ───  │  transitions connection to Authenticated
   │   verifies server_hmac (constant-time)       │
 ```
@@ -158,7 +158,7 @@ history replies still drain.
 
 ## Flow Control & Backpressure (`crates/apack-core/src/flow.rs`)
 
-`apack-terminal` v2 strictly separates **conflatable visual state** from **ordered byte/event streams**:
+`apack-terminal` strictly separates **conflatable visual state** from **ordered byte/event streams**:
 
 1. **View Frames (`SubFlags::VIEW`, Conflatable Adaptive BDP Credits):**
    - Each view stream grants `FrameCredit { max_frames: u16, max_bytes: u32 }` inside `FrameAck { seq, credit }`.

@@ -13,7 +13,7 @@ const theme: Theme = {
   selectionForeground: null,
 }
 
-describe('CanvasPainter v2', () => {
+describe('CanvasPainter', () => {
   it('batches printable ASCII runs into two fillText calls when font-advance probe passes, and falls back per-cell when proportional', () => {
     // 1. Uniform monospace font (measureText('MMMM') === 4 * cellWidth) -> batched!
     const mono = recordingContext(10)

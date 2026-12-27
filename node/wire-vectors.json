@@ -1,15 +1,15 @@
 {
-  "protocolVersion": 2,
+  "protocolVersion": 1,
   "finFrameHex": "00000000",
   "auth": {
     "secretHex": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
     "clientNonceHex": "1111111111111111111111111111111111111111111111111111111111111111",
     "serverNonceHex": "4444444444444444444444444444444444444444444444444444444444444444",
-    "clientHmacHex": "c9b8d45ded578ccdaad5e019259500bfe758d94c369b128c5273e1762a5a5d5d",
-    "serverHmacHex": "224ce1f55a0d3a5c45f900ceb3ad0331098a5e0b812b1c3e229ca02894663c03"
+    "clientHmacHex": "d3f5cecc47f01d572f77ed903f06c0d408dbdfb3047eb08215ca419506b29dbe",
+    "serverHmacHex": "8992eb14d1a6068987a3643feb588a2d760479bd056eb5dbf09eab7f48f084e0"
   },
   "client": [
-    { "name": "hello", "streamId": 0, "msgType": 1, "reqId": 1, "hex": "3d0000000000000001000100000002001111111111111111111111111111111111111111111111111111111111111111107465726d696e616c2d766965772d7632", "value": {"kind":"hello","protocolVersion":2,"clientNonce":"1111111111111111111111111111111111111111111111111111111111111111","clientName":"terminal-view-v2"} },
+    { "name": "hello", "streamId": 0, "msgType": 1, "reqId": 1, "hex": "3a00000000000000010001000000010011111111111111111111111111111111111111111111111111111111111111110d7465726d696e616c2d76696577", "value": {"kind":"hello","protocolVersion":1,"clientNonce":"1111111111111111111111111111111111111111111111111111111111111111","clientName":"terminal-view"} },
     { "name": "auth_proof", "streamId": 0, "msgType": 2, "reqId": 2, "hex": "2a000000000000000200020000002222222222222222222222222222222222222222222222222222222222222222", "value": {"kind":"authProof","hmac":"2222222222222222222222222222222222222222222222222222222222222222"} },
     { "name": "acquire_lease_immediate", "streamId": 0, "msgType": 3, "reqId": 3, "hex": "0b0000000000000003000300000000", "value": {"kind":"acquireLease","lease":{"kind":"brokerImmediate"}} },
     { "name": "acquire_lease_grace", "streamId": 0, "msgType": 3, "reqId": 4, "hex": "2e0000000000000003000400000001b0ea013333333333333333333333333333333333333333333333333333333333333333", "value": {"kind":"acquireLease","lease":{"kind":"brokerGrace","graceMs":30000,"resumeToken":"3333333333333333333333333333333333333333333333333333333333333333"}} },
@@ -85,7 +85,7 @@
     { "name": "pointer_wheelright", "streamId": 3, "msgType": 262, "reqId": 0, "hex": "1300000003000000060100000000060204211106000c00", "value": {"kind":"pointer","input":{"action":"wheelRight","button":2,"modifiers":4,"xPx":33,"yPx":17,"cellPx":{"width":6,"height":12}}} }
   ],
   "broker": [
-    { "name": "hello_ok", "streamId": 0, "msgType": 512, "reqId": 1, "hex": "4200000000000000000201000000020001444444444444444444444444444444444444444444444444444444444444444410200960272228295b5d7b7d3c3e3a3b2c07000000", "value": {"kind":"helloOk","protocolVersion":2,"authRequired":true,"serverNonce":"4444444444444444444444444444444444444444444444444444444444444444","wordDelimiters":" \t`'\"()[]{}<>:;,","capabilities":7} },
+    { "name": "hello_ok", "streamId": 0, "msgType": 512, "reqId": 1, "hex": "4200000000000000000201000000010001444444444444444444444444444444444444444444444444444444444444444410200960272228295b5d7b7d3c3e3a3b2c07000000", "value": {"kind":"helloOk","protocolVersion":1,"authRequired":true,"serverNonce":"4444444444444444444444444444444444444444444444444444444444444444","wordDelimiters":" \t`'\"()[]{}<>:;,","capabilities":7} },
     { "name": "auth_ok", "streamId": 0, "msgType": 513, "reqId": 2, "hex": "2a000000000000000102020000005555555555555555555555555555555555555555555555555555555555555555", "value": {"kind":"authOk","serverHmac":"5555555555555555555555555555555555555555555555555555555555555555"} },
     { "name": "error", "streamId": 0, "msgType": 514, "reqId": 3, "hex": "1a0000000000000002020300000006000d65706f6368206368616e676564", "value": {"kind":"error","code":"staleEpoch","message":"epoch changed"} },
     { "name": "ok", "streamId": 0, "msgType": 515, "reqId": 4, "hex": "0a00000000000000030204000000", "value": {"kind":"ok"} },
@@ -153,7 +153,7 @@
     { "name": "recording_failed", "streamId": 3, "msgType": 804, "reqId": 0, "hex": "0b0000000300000024030000000002", "value": {"kind":"recording","state":"failed"} },
     { "name": "lease_ack_new", "streamId": 0, "msgType": 516, "reqId": 127, "hex": "0c0000000000000004027f0000006400", "value": {"kind":"leaseAck","leaseId":100,"resumed":false} },
     { "name": "owns_reply_no", "streamId": 0, "msgType": 518, "reqId": 128, "hex": "0b0000000000000006028000000000", "value": {"kind":"ownsReply","owned":false} },
-    { "name": "hello_ok_no_auth", "streamId": 0, "msgType": 512, "reqId": 129, "hex": "33000000000000000002810000000200005555555555555555555555555555555555555555555555555555555555555555012003000000", "value": {"kind":"helloOk","protocolVersion":2,"authRequired":false,"serverNonce":"5555555555555555555555555555555555555555555555555555555555555555","wordDelimiters":" ","capabilities":3} },
+    { "name": "hello_ok_no_auth", "streamId": 0, "msgType": 512, "reqId": 129, "hex": "33000000000000000002810000000100005555555555555555555555555555555555555555555555555555555555555555012003000000", "value": {"kind":"helloOk","protocolVersion":1,"authRequired":false,"serverNonce":"5555555555555555555555555555555555555555555555555555555555555555","wordDelimiters":" ","capabilities":3} },
     { "name": "rows_truncated", "streamId": 3, "msgType": 769, "reqId": 0, "hex": "0d00000003000000010300000000060001", "value": {"kind":"rows","epoch":6,"rows":[],"truncated":true} },
     { "name": "rows_none", "streamId": 3, "msgType": 769, "reqId": 0, "hex": "0d00000003000000010300000000060000", "value": {"kind":"rows","epoch":6,"rows":[],"truncated":false} },
     { "name": "search_matches_truncated", "streamId": 3, "msgType": 773, "reqId": 0, "hex": "0d00000003000000050300000000060001", "value": {"kind":"searchMatches","epoch":6,"matches":[],"truncated":true} },

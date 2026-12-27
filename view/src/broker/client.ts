@@ -1,9 +1,9 @@
 /**
- * Single-connection multiplexed v2 binary broker client (`TerminalClient`) and per-session
+ * Single-connection multiplexed binary broker client (`TerminalClient`) and per-session
  * `BrokerSessionSource` implementing `TerminalSource`.
  *
  * Features:
- * - Mutual HMAC-SHA256 handshake (`apack-v2-client` / `apack-v2-server`) with strict downgrade rejection
+ * - Mutual HMAC-SHA256 handshake (`apack-client` / `apack-server`) with strict downgrade rejection
  * - Universal 4-byte `FIN_FRAME` clean close
  * - Multiplexed `NonZeroStreamId` streams & correlated `RequestId` RPCs
  * - Byte-bounded BDP `FrameCredit` pacing (`maxFrames`, `maxBytes`, dynamic EWMA `ackRttMs`,
@@ -205,7 +205,7 @@ function safeCloseTransport(stream: ByteStream): void {
 }
 
 /**
- * Single-connection multiplexed client speaking the unified v2 binary protocol.
+ * Single-connection multiplexed client speaking the unified binary protocol.
  */
 export class TerminalClient {
   readonly wordDelimiters: string
@@ -253,7 +253,7 @@ export class TerminalClient {
 
   /** Connects over `stream`, completes `Hello`/`HelloOk` (+ mutual HMAC if required), and returns a live client. */
   static async connect(stream: ByteStream, options: ConnectOptions = {}): Promise<TerminalClient> {
-    const clientName = options.clientName ?? 'terminal-view-v2'
+    const clientName = options.clientName ?? 'terminal-view'
     const authSecret = options.authSecret
     if (authSecret !== undefined && authSecret.length !== 32) {
       throw new Error('authSecret must be exactly 32 bytes')
@@ -862,7 +862,7 @@ export class TerminalClient {
     return reply.outcome
   }
 
-  /** Attaches a multiplexed stream to `session` and returns a v2 `BrokerSessionSource`. */
+  /** Attaches a multiplexed stream to `session` and returns a `BrokerSessionSource`. */
   async attachSession(session: number, options: AttachOptions = {}): Promise<BrokerSessionSource> {
     const flags = options.flags ?? (SubFlags.VIEW | SubFlags.EVENTS)
     const raw = (flags & SubFlags.RAW_OUTPUT) !== 0

@@ -1,6 +1,6 @@
 import vm from 'node:vm'
 import { describe, expect, it } from 'vitest'
-import goldenRaw from '../../node/wire-vectors-v2.json'
+import goldenRaw from '../../node/wire-vectors.json'
 import {
   FIN_FRAME,
   FrameDecoder,
@@ -63,7 +63,7 @@ interface GoldenFrame {
   readonly msgType: number
   readonly reqId: number
   readonly hex: string
-  /** The message Rust encoded, keyed by the TypeScript field names (`crates/apack-broker/tests/wire_vectors_v2/value.rs`). */
+  /** The message Rust encoded, keyed by the TypeScript field names (`crates/apack-broker/tests/wire_vectors/value.rs`). */
   readonly value: unknown
 }
 
@@ -175,7 +175,7 @@ function knownTypes(decode: (msgType: number, payload: Uint8Array) => unknown, s
   return known
 }
 
-describe('v2 golden wire vectors (Rust <-> TypeScript parity)', () => {
+describe('golden wire vectors (Rust <-> TypeScript parity)', () => {
   it('matches FIN_FRAME and mutual HMAC-SHA256 golden vector byte-for-byte', () => {
     expect(toHex(FIN_FRAME)).toBe(golden.finFrameHex)
     const secret = fromHex(golden.auth.secretHex)
@@ -933,7 +933,7 @@ describe('v2 golden wire vectors (Rust <-> TypeScript parity)', () => {
     expect(hello.kind).toBe('hello')
     if (hello.kind === 'hello') {
       expect(hello.protocolVersion).toBe(golden.protocolVersion)
-      expect(hello.clientName).toBe('terminal-view-v2')
+      expect(hello.clientName).toBe('terminal-view')
       expect(hello.clientNonce[0]).toBe(0x11)
       expect(hello.clientNonce).toHaveLength(32)
     }
@@ -1272,7 +1272,7 @@ describe('v2 golden wire vectors (Rust <-> TypeScript parity)', () => {
     expectWireErr(() => encodeSignalKind(new WireWriter(), 'toString' as never), 'InvalidTag')
     expectWireErr(() => encodeSignalKind(new WireWriter(), Object.create(null) as never), 'InvalidTag')
     expectWireErr(() => encodeMarksKey(new WireWriter(), Symbol('k') as never), 'InvalidValue')
-    expectWireErr(() => encodeClientPayload({ kind: 'hello', protocolVersion: 2, clientNonce: undefined as never, clientName: 'x' }), 'InvalidValue')
+    expectWireErr(() => encodeClientPayload({ kind: 'hello', protocolVersion: 1, clientNonce: undefined as never, clientName: 'x' }), 'InvalidValue')
     expectWireErr(() => encodeUtf8(undefined as unknown as string), 'InvalidValue')
     expectWireErr(() => decodeUtf8Strict(undefined as unknown as Uint8Array), 'InvalidValue')
     expectWireErr(() => decodeUtf8Strict('abc' as unknown as Uint8Array), 'InvalidValue')

@@ -71,7 +71,7 @@ pub(crate) fn unique_endpoint(dir: &std::path::Path, label: &str) -> String {
     {
         let _ = dir;
         let id = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        format!(r"\\.\pipe\apack-v2-test-{label}-{}-{id}", std::process::id())
+        format!(r"\\.\pipe\apack-test-{label}-{}-{id}", std::process::id())
     }
 }
 

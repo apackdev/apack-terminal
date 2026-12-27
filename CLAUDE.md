@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-`apack-terminal` v2 is a sharded, sans-IO terminal broker in Rust paired with the thin TypeScript renderer
+`apack-terminal` is a sharded, sans-IO terminal broker in Rust paired with the thin TypeScript renderer
 `@apackdev/terminal-view`. Read [`docs/architecture/design.md`](docs/architecture/design.md) before changing
 anything, and the document that owns the area you are changing — [`protocol.md`](docs/architecture/protocol.md),
 [`views.md`](docs/architecture/views.md), [`testing.md`](docs/architecture/testing.md).
@@ -10,17 +10,17 @@ anything, and the document that owns the area you are changing — [`protocol.md
 | Path | What it is |
 |---|---|
 | `src/main.rs`, `tests/cli.rs` | root `apack-terminal` binary crate (`serve`, `proxy`, `inspect`, `version`) and end-to-end CLI tests |
-| `crates/apack-proto/` | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`: 14-byte length-prefixed binary framing + `FIN_FRAME`, canonical LEB128 varints, `PROTOCOL_VERSION = 2` messages, `PackedRow`, bounded decode caps |
+| `crates/apack-proto/` | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`: 14-byte length-prefixed binary framing + `FIN_FRAME`, canonical LEB128 varints, `PROTOCOL_VERSION = 1` messages, `PackedRow`, bounded decode caps |
 | `crates/apack-core/` | `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`: pure sans-IO `BrokerCore` & `SessionMachine` state machines, HMAC-SHA256 handshake (`auth.rs`), leases (`lease.rs`), typestate vouched/claimed shell markers (`marks.rs`), OSC 7501 status table (`status.rs`), adaptive BDP `FrameCredit` + byte-credit flow control (`flow.rs`), `VtEngine` trait (`vt.rs`), `TimerWheel` (`time.rs`) |
 | `crates/apack-sim/` | deterministic discrete-event simulator (`SimWorld`), virtual clock, arbitrary byte-chunk fuzzing, slow-consumer/flood chaos harness, mock `VtEngine` |
 | `crates/apack-vt-ghostty/` | `libghostty-vt` (`ghostty-vt-rs-sys 0.3.0`) adapter: single-pass `PackedRow` extraction, global 256 MiB content-addressed `ImageStore`, zero file/SHM reads, Kitty graphics placeholders, bounded binary snapshots |
 | `crates/apack-os/` | OS boundary: `KillTarget` + POSIX signal guard (`signal.rs`), process trees (`tree.rs`, `tree_windows.rs`), PTYs/ConPTY (`pty.rs`, `pty_unix.rs`, `pty_windows.rs`, `conpty_windows.rs`), `PtyPoller` (`pty_poller.rs`, `pty_poller_epoll.rs`), the descriptor limit and what a child inherits (`descriptors.rs`), noticing that nothing reads an output any more (`unread.rs`), ACL-hardened sockets/pipes & single-instance lock (`transport.rs`, `transport_windows.rs`, `security.rs`, `security_windows.rs`), `image_sources/`. All 8 Windows-only files are listed in `.cargo/windows-only` |
-| `crates/apack-wal/` | `#![forbid(unsafe_code)]`: immutable segmented WAL (`meta.apkm`, `seg-*.apks`, `blobs/`), Castagnoli CRC32C framing, dual-layer `KeyframeV2`, $O(1)$ budget eviction, crash-safe tail truncation, async writer worker |
-| `crates/apack-broker/` | sharded I/O runtime (`runtime.rs`, `transport_loop.rs`, `transport_windows.rs`, `shard/`, `shard_windows.rs`), CLI config (`config.rs`), multiplexed `proxy` (`proxy.rs`), live `inspect` (`inspect.rs`), typed Rust client (`client.rs`), golden vector test (`tests/wire_vectors_v2.rs`) |
-| `node/` | `@apackdev/terminal` npm package: `brokerBinary()` locator (`index.js`, `index.d.ts`), **generated** `node/wire-vectors-v2.json`, and release packing/smoke scripts (`node/release/`) |
-| `view/` | `@apackdev/terminal-view` npm package: v2 binary wire codec (`src/wire/`, where `constants.ts`, `types.ts`, and `messages.ts` are **generated** by `cargo xtask generate`), multiplexed `TerminalClient` & `BrokerSessionSource` (`src/broker/client.ts`), `RowStore`, `Viewport`, `Input`, `Selection`, `links.ts`, `CanvasPainter`, `WebGL2AtlasPainter`, `ShelfPacker`, `createPainter` |
+| `crates/apack-wal/` | `#![forbid(unsafe_code)]`: immutable segmented WAL (`meta.apkm`, `seg-*.apks`, `blobs/`), Castagnoli CRC32C framing, dual-layer `Keyframe`, $O(1)$ budget eviction, crash-safe tail truncation, async writer worker |
+| `crates/apack-broker/` | sharded I/O runtime (`runtime.rs`, `transport_loop.rs`, `transport_windows.rs`, `shard/`, `shard_windows.rs`), CLI config (`config.rs`), multiplexed `proxy` (`proxy.rs`), live `inspect` (`inspect.rs`), typed Rust client (`client.rs`), golden vector test (`tests/wire_vectors.rs`) |
+| `node/` | `@apackdev/terminal` npm package: `brokerBinary()` locator (`index.js`, `index.d.ts`), **generated** `node/wire-vectors.json`, and release packing/smoke scripts (`node/release/`) |
+| `view/` | `@apackdev/terminal-view` npm package: binary wire codec (`src/wire/`, where `constants.ts`, `types.ts`, and `messages.ts` are **generated** by `cargo xtask generate`), multiplexed `TerminalClient` & `BrokerSessionSource` (`src/broker/client.ts`), `RowStore`, `Viewport`, `Input`, `Selection`, `links.ts`, `CanvasPainter`, `WebGL2AtlasPainter`, `ShelfPacker`, `createPainter` |
 | `xtask/` | workspace tasks (`pre-push`, `generate`, `check-generated`, `check-safety`, `check-cfg-hygiene`, `check-versions`, `check-workflows`, `check-windows`, `notices`, `check-notices`, `check-exclusions`, `mutants-selection`, `clear-mutants`, `fuzz-smoke`, `bench`, `vt-prebuilt`) |
-| `fuzz/` | standalone libFuzzer workspace (`v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`, `v2_snapshot`, `v2_marks`, `v2_broker_core`, `v2_session_status`) run on PRs/pushes via `fuzz-smoke` in `.github/workflows/ci.yml` and nightly by `.github/workflows/fuzz.yml` |
+| `fuzz/` | standalone libFuzzer workspace (`wire`, `wal`, `vt`, `kitty_apc`, `snapshot`, `marks`, `broker_core`, `session_status`) run on PRs/pushes via `fuzz-smoke` in `.github/workflows/ci.yml` and nightly by `.github/workflows/fuzz.yml` |
 | `windows/conpty/`, `crates/apack-os/build.rs` | bundled Microsoft ConPTY (`conpty.dll`, `OpenConsole.exe`) copied beside Windows binaries & test executables by `crates/apack-os/build.rs` |
 | `about.toml`, `about.hbs`, `licenses/` | third-party license config and verbatim non-crate notices used by `cargo xtask notices` |
 | `THIRD-PARTY-NOTICES`, `COPYRIGHT-rust-library.html` | **generated** by `cargo xtask notices`; shipped beside every platform binary in `binaries.yml` |
@@ -57,7 +57,7 @@ cargo xtask pre-push                                     # full pre-push gate + 
 cargo nextest run --workspace                            # full Rust suite (isolated processes)
 cargo clippy --workspace --all-targets -- -D warnings    # zero warnings across all targets
 cargo fmt --all --check                                  # formatting pinned by rustfmt.toml
-cargo xtask generate                                     # regenerate TS wire files & node/wire-vectors-v2.json
+cargo xtask generate                                     # regenerate TS wire files & node/wire-vectors.json
 cargo xtask check-generated                              # fail if generated TS wire files or wire vectors drifted
 cargo xtask check-safety                                 # fail if any unsafe lacks a SAFETY comment
 cargo xtask check-cfg-hygiene                            # fail if mutable Windows-only code leaks outside .cargo/windows-only
@@ -75,15 +75,17 @@ npm --prefix view run typecheck && npm --prefix view run build
 npm --prefix node test                                   # @apackdev/terminal & release packing tests
 ```
 
-- **Changed the v2 wire protocol?** Update `crates/apack-proto` (and `xtask/src/wire_codegen.rs` for schema/constant
+- **Changed the wire protocol?** Update `crates/apack-proto` (and `xtask/src/wire_codegen.rs` for schema/constant
   changes), run `cargo xtask generate` to regenerate `view/src/wire/{constants,types,messages}.ts` and
-  `node/wire-vectors-v2.json` (never edit those three generated TS files by hand), and commit all generated
-  outputs together. Both Rust (`crates/apack-broker/tests/wire_vectors_v2.rs`) and TypeScript
-  (`view/tests/wire-vectors.spec.ts`) verify every vector in `node/wire-vectors-v2.json`.
+  `node/wire-vectors.json` (never edit those three generated TS files by hand), and commit all generated
+  outputs together. Both Rust (`crates/apack-broker/tests/wire_vectors.rs`) and TypeScript
+  (`view/tests/wire-vectors.spec.ts`) verify every vector in `node/wire-vectors.json`.
 - **Changed a dependency, `rust-toolchain.toml`, or `ghostty-vt-rs-sys`?** Run `cargo xtask notices` and
   commit `THIRD-PARTY-NOTICES` and `COPYRIGHT-rust-library.html`.
-- **`PROTOCOL_VERSION` is `2`.** Keep it at `2` until an independently published consumer cannot move in
-  lockstep with this repository.
+- **Every version is 1 until a release has users**: `PROTOCOL_VERSION`, the recording's `FORMAT_VERSION`,
+  `KEYFRAME_LAYOUT`, and the engine snapshot's in `abi_hash`. Change a format in place, and its golden bytes
+  with it; whoever has recordings of the old one deletes them. The packages' versions are the only ones that
+  move, and nothing is named after a generation (`FooV2`, `foo_v2.rs`, "the v2 broker").
 
 ## Rules
 

@@ -19,7 +19,7 @@ use apack_proto::types::{BlobHash, ImageEncoding};
 use crate::blobs::read_blob;
 use crate::directory::{PinGuard, RecordingRegistry, read_meta, unless_missing};
 use crate::format::{
-    KeyframeV2, MAX_RECORD_PAYLOAD, MIN_RECORD_LEN, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, RecordingMeta,
+    Keyframe, MAX_RECORD_PAYLOAD, MIN_RECORD_LEN, RECORD_HEADER_LEN, RECORD_TRAILER_LEN, RecordingMeta,
     SEGMENT_FOOTER_LEN, SegmentFooter, TimedRecord, WalRecord, check_payload_limit, decode_one_record, scan_segment,
 };
 use crate::safe_fs::{check_file_size, open_regular_ro, read_regular_file_bounded};
@@ -48,7 +48,7 @@ pub struct SeekSlice {
     /// Segment ID that satisfied `at_ms`.
     pub segment_id: u64,
     /// Dual-layer keyframe from record 0 of the segment.
-    pub keyframe: KeyframeV2,
+    pub keyframe: Keyframe,
     /// Timestamp of the segment's keyframe.
     pub keyframe_at_ms: u64,
     /// Subsequent records in that segment with `record.at_ms <= at_ms`.
@@ -268,7 +268,7 @@ pub(crate) fn try_read_footer(path: &Path) -> Result<Option<SegmentFooter>, WalE
     try_read_footer_from_file(&mut file, meta.len())
 }
 
-/// Reads ONLY record 0 (the `KeyframeV2`) and the 72-byte footer of a sealed segment without
+/// Reads ONLY record 0 (the `Keyframe`) and the 72-byte footer of a sealed segment without
 /// loading the entire segment body into RAM, reusing one validated file descriptor.
 pub(crate) fn read_sealed_header_and_footer(
     path: &Path,
@@ -316,7 +316,7 @@ fn load_segment_slice(summary: &SegmentSummary, up_to_ms: u64) -> Result<SeekSli
         return Err(WalError::CorruptSegment("segment has no records"));
     };
     let WalRecord::Keyframe(keyframe) = first.record else {
-        return Err(WalError::CorruptSegment("segment record 0 is not KeyframeV2"));
+        return Err(WalError::CorruptSegment("segment record 0 is not Keyframe"));
     };
     let tail_records = iter.take_while(|rec| rec.at_ms <= up_to_ms).collect();
     Ok(SeekSlice { segment_id: summary.id, keyframe: *keyframe, keyframe_at_ms: first.at_ms, tail_records })

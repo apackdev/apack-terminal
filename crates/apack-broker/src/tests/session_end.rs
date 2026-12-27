@@ -718,7 +718,7 @@ fn audit_low_a_panicking_shard_fails_alone_and_keeps_answering() {
     assert!(started.elapsed() < crate::shard::SHARD_JOIN_TIMEOUT, "a failed shard still exits on Shutdown");
 }
 
-/// Audit LOW (start grace, v1 parity): a client that connected within the start grace but only
+/// Audit LOW (start grace): a client that connected within the start grace but only
 /// handshakes after it is not hung up, and an idle `inspect` connection keeps the broker up past
 /// the grace; once it leaves with no lifecycle client ever seen, the broker exits.
 #[test]

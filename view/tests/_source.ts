@@ -20,7 +20,7 @@ import {
 } from '../src/source.ts'
 import { blobHashToHex } from '../src/wire/types.ts'
 
-/** In-memory v2 `TerminalSource` test double recording every view call and pushing frames/deltas/events. */
+/** In-memory `TerminalSource` test double recording every view call and pushing frames/deltas/events. */
 export class FakeSource implements TerminalSource {
   wordDelimiters = DEFAULT_WORD_DELIMITERS
   sink: SourceSink | null = null

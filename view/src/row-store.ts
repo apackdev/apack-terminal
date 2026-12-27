@@ -1,5 +1,5 @@
 /**
- * Page-chunked terminal row cache (`PAGE_LINES = 256`) holding v2 `PackedRow`s by absolute line.
+ * Page-chunked terminal row cache (`PAGE_LINES = 256`) holding `PackedRow`s by absolute line.
  *
  * **Why page-chunked:** Furthest-from-viewer eviction scans `Map<pageIdx, RowPage>` (~200 entries
  * for 50,000 lines) instead of 56,000 individual line entries — ~280× faster eviction with zero
@@ -135,7 +135,7 @@ export class RowStore {
     this.doubted.clear()
   }
 
-  /** Applies an authoritative v2 `FrameUpdate`, returning whether the epoch reset and which lines changed. */
+  /** Applies an authoritative `FrameUpdate`, returning whether the epoch reset and which lines changed. */
   apply(frame: FrameUpdate, near = frame.firstActiveLine): { readonly reset: boolean; readonly changed: number[] } {
     const reset = frame.epoch !== this.epoch
     const prevOldest = this.oldest

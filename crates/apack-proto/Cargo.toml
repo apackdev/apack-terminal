@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "Sans-IO binary wire protocol and domain types for apack-terminal v2."
+description = "Sans-IO binary wire protocol and domain types for apack-terminal."
 
 [lints.rust]
 unsafe_code = "forbid"

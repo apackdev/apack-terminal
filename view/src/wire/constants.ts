@@ -4,7 +4,7 @@
  * Wire protocol framing & bounds constants generated directly from `crates/apack-proto`.
  */
 
-export const PROTOCOL_VERSION = 2
+export const PROTOCOL_VERSION = 1
 export const FRAME_HEADER_LEN = 14
 export const INNER_HEADER_LEN = 10
 export const MAX_FRAME_PAYLOAD = 8388608

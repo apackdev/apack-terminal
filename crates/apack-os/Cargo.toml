@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "OS drivers for apack-terminal v2: PTYs, non-blocking pollers, process trees, signals, local transports, and sandboxed image sources"
+description = "OS drivers for apack-terminal: PTYs, non-blocking pollers, process trees, signals, local transports, and sandboxed image sources"
 
 [dependencies]
 anyhow = "1.0.104"

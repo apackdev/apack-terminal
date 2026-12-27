@@ -1,6 +1,6 @@
 /**
- * Clean-room v2 `TerminalSource` contract between `@apackdev/terminal-view` and its broker
- * (either `BrokerSessionSource` over a multiplexed v2 binary `TerminalClient`, or an in-memory
+ * Clean-room `TerminalSource` contract between `@apackdev/terminal-view` and its broker
+ * (either `BrokerSessionSource` over a multiplexed binary `TerminalClient`, or an in-memory
  * mock in tests).
  *
  * The view interprets zero VT bytes; all terminal state arrives as `FrameUpdate`s carrying
@@ -178,9 +178,9 @@ export interface SourceSink {
 }
 
 /**
- * The v2 view-facing interface of one attached terminal session.
+ * The view-facing interface of one attached terminal session.
  *
- * Notice what is absent compared to v1: no client-side search polling, no `resize()` races (only
+ * Notice what is absent: no client-side search polling, no `resize()` races (only
  * declarative `sendViewportHint`), and `wordDelimiters` is provided up-front from `HelloOk` so
  * 99% of `wordAt`/`lineAt`/`textOf`/`textOfRect` calls resolve synchronously in 0 ms locally.
  */
@@ -293,7 +293,7 @@ export interface TerminalSource {
   dispose?(): void
 }
 
-/** Extracts the RGB integer or palette index from a v2 `PackedStyle` colour word. */
+/** Extracts the RGB integer or palette index from a `PackedStyle` colour word. */
 export function resolvePackedColor(
   packed: number,
   palette: readonly number[],

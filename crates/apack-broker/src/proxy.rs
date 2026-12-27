@@ -1,6 +1,6 @@
 //! Dumb zero-sniff single-channel stdio-to-broker `proxy`.
 //!
-//! Replaces v1's 3-channel protocol-sniffing proxy with a single pure byte splicer:
+//! A pure byte splicer:
 //! - Zero framing inspection or message parsing.
 //! - Retains up to [`PROXY_REPLAY_CAP`] (`1 MiB`) of client bytes written before the first byte
 //!   arrives from the broker; if an idle broker exited right as the proxy connected, reconnects
@@ -641,7 +641,7 @@ fn output_failed(link: &(Mutex<ActiveLink>, Condvar), err: io::Error) -> io::Res
 }
 
 /// Returns `true` when the client sent the broker something and the broker closed without sending a
-/// single byte back: a failure the proxy must report with a non-zero exit, as v1 did.
+/// single byte back: a failure the proxy must report with a non-zero exit.
 pub(crate) fn broker_never_answered(sent_client_byte: bool, saw_broker_byte: bool) -> bool {
     sent_client_byte && !saw_broker_byte
 }

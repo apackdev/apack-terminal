@@ -7,8 +7,8 @@
  */
 import { encodeUtf8 } from './codec.ts'
 
-const CLIENT_DOMAIN = encodeUtf8('apack-v2-client')
-const SERVER_DOMAIN = encodeUtf8('apack-v2-server')
+const CLIENT_DOMAIN = encodeUtf8('apack-client')
+const SERVER_DOMAIN = encodeUtf8('apack-server')
 
 const K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -124,13 +124,13 @@ function domainPayload(domain: Uint8Array, first: Uint8Array, second: Uint8Array
   return msg
 }
 
-/** Computes the client's HMAC-SHA256 proof over `apack-v2-client || clientNonce || serverNonce`. */
+/** Computes the client's HMAC-SHA256 proof over `apack-client || clientNonce || serverNonce`. */
 export function computeClientProof(secret: Uint8Array, clientNonce: Uint8Array, serverNonce: Uint8Array): Uint8Array {
   if (secret.length !== 32) throw new Error('auth secret must be 32 bytes')
   return hmacSha256(secret, domainPayload(CLIENT_DOMAIN, clientNonce, serverNonce))
 }
 
-/** Computes the broker's mutual HMAC-SHA256 proof over `apack-v2-server || serverNonce || clientNonce`. */
+/** Computes the broker's mutual HMAC-SHA256 proof over `apack-server || serverNonce || clientNonce`. */
 export function computeServerProof(secret: Uint8Array, serverNonce: Uint8Array, clientNonce: Uint8Array): Uint8Array {
   if (secret.length !== 32) throw new Error('auth secret must be 32 bytes')
   return hmacSha256(secret, domainPayload(SERVER_DOMAIN, serverNonce, clientNonce))

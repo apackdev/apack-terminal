@@ -1,5 +1,5 @@
 //! Deterministic Rust -> TypeScript wire schema codegen (`view/src/wire/{constants,types,messages}.ts`)
-//! and golden v2 wire & mutual-HMAC test vectors (`node/wire-vectors-v2.json`), derived directly from
+//! and golden wire & mutual-HMAC test vectors (`node/wire-vectors.json`), derived directly from
 //! `apack-proto` and `apack-core` and verified byte-for-byte on both Rust and TypeScript sides.
 
 use std::path::Path;
@@ -7,8 +7,8 @@ use std::process::{Command, Output};
 
 use crate::wire_codegen;
 
-/// The golden v2 wire-vector file committed inside `node/` and consumed by `view/tests/wire-vectors.spec.ts`.
-pub const GENERATED: &str = "wire-vectors-v2.json";
+/// The golden wire-vector file committed inside `node/` and consumed by `view/tests/wire-vectors.spec.ts`.
+pub const GENERATED: &str = "wire-vectors.json";
 pub const COMMITTED_DIR: &str = "node";
 
 fn format_output(output: &Output) -> String {
@@ -27,13 +27,13 @@ fn format_output(output: &Output) -> String {
     combined
 }
 
-/// Regenerates `node/wire-vectors-v2.json` and `view/src/wire/{constants,types,messages}.ts`
+/// Regenerates `node/wire-vectors.json` and `view/src/wire/{constants,types,messages}.ts`
 /// from `apack-proto` and `apack-core`.
 pub fn update(root: &Path) -> Result<(), String> {
     // Render all TS files in memory first so any generator invariant error aborts before writing.
     let rendered = wire_codegen::render_all();
     let mut cmd = Command::new(env!("CARGO"));
-    cmd.args(["test", "--locked", "-p", "apack-broker", "--test", "wire_vectors_v2"])
+    cmd.args(["test", "--locked", "-p", "apack-broker", "--test", "wire_vectors"])
         .env("UPDATE_VECTORS", "1")
         .current_dir(root);
     for &(k, v) in crate::pre_push::platform_default_env(
@@ -43,18 +43,18 @@ pub fn update(root: &Path) -> Result<(), String> {
     ) {
         cmd.env(k, v);
     }
-    let output = cmd.output().map_err(|e| format!("cargo test wire_vectors_v2 didn't run: {e}"))?;
+    let output = cmd.output().map_err(|e| format!("cargo test wire_vectors didn't run: {e}"))?;
     if !output.status.success() {
         return Err(format!("regenerating {COMMITTED_DIR}/{GENERATED} failed:\n{}", format_output(&output)));
     }
     let path = root.join(COMMITTED_DIR).join(GENERATED);
     if !path.is_file() {
-        return Err(format!("wire_vectors_v2 wrote no {}", path.display()));
+        return Err(format!("wire_vectors wrote no {}", path.display()));
     }
     wire_codegen::write_rendered(root, &rendered)
 }
 
-/// Verifies committed generated TypeScript wire modules and `node/wire-vectors-v2.json` match
+/// Verifies committed generated TypeScript wire modules and `node/wire-vectors.json` match
 /// `apack-proto` and `apack-core` byte-for-byte.
 pub fn check(root: &Path) -> Result<(), String> {
     let mut errors = Vec::new();
@@ -62,7 +62,7 @@ pub fn check(root: &Path) -> Result<(), String> {
         errors.push(err);
     }
     let mut cmd = Command::new(env!("CARGO"));
-    cmd.args(["test", "--locked", "-p", "apack-broker", "--test", "wire_vectors_v2"])
+    cmd.args(["test", "--locked", "-p", "apack-broker", "--test", "wire_vectors"])
         .env_remove("UPDATE_VECTORS")
         .current_dir(root);
     for &(k, v) in crate::pre_push::platform_default_env(
@@ -79,7 +79,7 @@ pub fn check(root: &Path) -> Result<(), String> {
              commit the result:\n{}",
             format_output(&output)
         )),
-        Err(e) => errors.push(format!("cargo test wire_vectors_v2 didn't run: {e}")),
+        Err(e) => errors.push(format!("cargo test wire_vectors didn't run: {e}")),
     }
     if errors.is_empty() { Ok(()) } else { Err(errors.join("\n\n")) }
 }

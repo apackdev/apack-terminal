@@ -1,5 +1,5 @@
 /**
- * Bounded content-addressed LRU image cache for v2 Kitty/Sixel placements.
+ * Bounded content-addressed LRU image cache for Kitty/Sixel placements.
  *
  * - Fetches compressed blobs (`png` or `zstdRgba`) over `TerminalSource.getImageBlob` (pipelined
  *   in 64 KiB chunks by `BrokerSessionSource`).

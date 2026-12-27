@@ -1,7 +1,7 @@
 {
   "name": "@apackdev/terminal",
   "version": "0.2.0",
-  "description": "The apack-terminal v2 broker: one sharded process that owns the PTYs, libghostty-vt core, segmented WAL recordings, and unified binary protocol.",
+  "description": "The apack-terminal broker: one sharded process that owns the PTYs, libghostty-vt core, segmented WAL recordings, and unified binary protocol.",
   "license": "MIT OR Apache-2.0",
   "sideEffects": false,
   "repository": {
@@ -16,13 +16,13 @@
       "types": "./index.d.ts",
       "default": "./index.js"
     },
-    "./wire-vectors-v2.json": "./wire-vectors-v2.json",
+    "./wire-vectors.json": "./wire-vectors.json",
     "./package.json": "./package.json"
   },
   "files": [
     "index.js",
     "index.d.ts",
-    "wire-vectors-v2.json",
+    "wire-vectors.json",
     "LICENSE-MIT",
     "LICENSE-APACHE"
   ],

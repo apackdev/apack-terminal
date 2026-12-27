@@ -1,8 +1,8 @@
 /**
- * `@apackdev/terminal`: locates the platform-specific `apack-terminal` v2 broker binary shipped in
+ * `@apackdev/terminal`: locates the platform-specific `apack-terminal` broker binary shipped in
  * `@apackdev/terminal-<platform>`.
  *
- * For the TypeScript v2 binary protocol codec, `TerminalClient`, `BrokerSessionSource`, `TerminalView`,
+ * For the TypeScript binary protocol codec, `TerminalClient`, `BrokerSessionSource`, `TerminalView`,
  * `CanvasPainter`, and `WebGL2AtlasPainter`, import from `@apackdev/terminal-view`.
  */
 

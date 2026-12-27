@@ -634,7 +634,7 @@ mod tests {
         // `open_abs_dir` returns `None` on missing directories; per-hop `fd_on_special_filesystem`
         // flags `/dev` as special while accepting `/`, and on Linux `should_fallback_openat` only
         // falls back on `(-1, Some(ENOSYS))`.
-        assert!(open_abs_dir(c"/nonexistent_apack_v2_dir").is_none());
+        assert!(open_abs_dir(c"/nonexistent_apack_dir").is_none());
         let root_fd = open_abs_dir(c"/").expect("open root");
         let dev_fd = open_abs_dir(c"/dev").expect("open /dev");
         let special = special_filesystems();
@@ -787,7 +787,7 @@ mod tests {
         assert!(depth >= 1);
         let to_root_fd = format!("{}dev/fd/{}", "../".repeat(depth), keep_fd.as_raw_fd());
         assert!(open_file(to_root_fd.as_bytes()).is_none());
-        assert!(open_file(b"nonexistent_apack_v2_rel.bin").is_none());
+        assert!(open_file(b"nonexistent_apack_rel.bin").is_none());
         if cwd.join("Cargo.toml").is_file() {
             assert!(open_file(b"./Cargo.toml").is_none(), "relative path must be refused");
         }
@@ -953,7 +953,7 @@ mod tests {
     #[test]
     fn shared_memory_end_to_end_reads_and_unlinks() {
         let payload = b"0123456789";
-        let name = format!("/apack-v2-shm-{}", std::process::id());
+        let name = format!("/apack-shm-{}", std::process::id());
         let c_name = CString::new(name.as_bytes()).expect("cstr");
         // SAFETY: creates a private shared memory object for this test.
         let raw = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600) };

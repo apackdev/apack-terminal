@@ -144,7 +144,7 @@ jobs:
 
   # The view (`view/`): its types, its suite and the build a consumer bundles. One platform, since it is
   # TypeScript drawing on a canvas and nothing in it asks the operating system anything. Its suite reads
-  # `node/wire-vectors-v2.json` where the broker's suite writes it, so a change to the wire that taught only
+  # `node/wire-vectors.json` where the broker's suite writes it, so a change to the wire that taught only
   # one half fails here or in `platforms`, in the same run
   view:
     name: view (Linux x64)
@@ -166,7 +166,7 @@ jobs:
       - run: npm run build
 
   # Real-Chromium Playwright E2E suite mounting TerminalView (WebGL2AtlasPainter & CanvasPainter)
-  # against a live apack-terminal v2 broker binary over a local WebSocket bridge.
+  # against a live apack-terminal broker binary over a local WebSocket bridge.
   view-e2e:
     name: view-e2e (Linux x64)
     needs: changes

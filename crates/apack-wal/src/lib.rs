@@ -1,4 +1,4 @@
-//! Immutable segmented write-ahead log (WAL) and dual-layer keyframe storage for `apack-terminal` v2.
+//! Immutable segmented write-ahead log (WAL) and dual-layer keyframe storage for `apack-terminal`.
 //!
 //! Zero `unsafe` code. Every recording lives inside an owner-private directory (`0o700` on Unix)
 //! containing:
@@ -8,7 +8,7 @@
 //! ├── .lock                    # Held under an exclusive OS lock by the one writer (any process)
 //! ├── meta.apkm                # 40B CRC32C-verified metadata header
 //! ├── blobs/<sha256>.png|zst   # Immutable content-addressed image blobs
-//! ├── seg-000001.apks          # Sealed immutable segment (KEYFRAME_V2 + records + 72B SHA-256 footer)
+//! ├── seg-000001.apks          # Sealed immutable segment (KEYFRAME + records + 72B SHA-256 footer)
 //! └── seg-000002.apks          # Active append-only tail segment
 //! ```
 //!
@@ -19,7 +19,7 @@
 //!   non-tail segments read only record 0 + their 72-byte footer while the tail segment and any
 //!   unsealed segment are scanned with SHA-256 verification and truncated at the last valid CRC32C
 //!   boundary via `set_len()`.
-//! - **Dual-layer `KeyframeV2`:** always carries a broker-owned, version-stable [`VisualKeyframe`]
+//! - **Dual-layer `Keyframe`:** always carries a broker-owned, version-stable [`VisualKeyframe`]
 //!   plus an optional ABI-hashed [`EngineCheckpoint`] (`libghostty-vt` snapshot) for lossless
 //!   restore across matching builds with automatic visual fallback on VT upgrades.
 //! - **Bounded non-ground & backlog handling:** never drops bytes silently — emits explicit,
@@ -48,7 +48,7 @@ mod tests;
 pub use blobs::{WalBlob, blob_filename, hash_blob, parse_blob_filename, read_blob, sweep_unreferenced, write_blob};
 pub use directory::{PinGuard, RecordingRegistry, WRITER_SETTLE_TIMEOUT, WriterClaim};
 pub use format::{
-    EngineCheckpoint, FORMAT_VERSION, GapReason, KeyframeV2, MAX_ENGINE_SNAPSHOT_BYTES, MAX_KEYFRAME_HISTORY_ROWS,
+    EngineCheckpoint, FORMAT_VERSION, GapReason, Keyframe, MAX_ENGINE_SNAPSHOT_BYTES, MAX_KEYFRAME_HISTORY_ROWS,
     MAX_KEYFRAME_UNCOMPRESSED, MAX_RECORD_PAYLOAD, MAX_WAL_TIMESTAMP_MS, META_LEN, META_MAGIC, RECORD_HEADER_LEN,
     RECORD_TRAILER_LEN, RecordingMeta, SEGMENT_FOOTER_LEN, SEGMENT_FOOTER_MAGIC, SegmentFooter, TimedRecord,
     VisualKeyframe, WalRecord, hash_segment_records,

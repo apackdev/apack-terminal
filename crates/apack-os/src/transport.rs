@@ -1468,11 +1468,11 @@ mod tests {
         assert!(cfd > 2 && cfd != sfd);
 
         // Vectored write + read roundtrip.
-        let bufs = [IoSlice::new(b"apack-"), IoSlice::new(b"v2")];
+        let bufs = [IoSlice::new(b"apack-"), IoSlice::new(b"os")];
         assert_eq!(write_vectored_some(&mut server, &bufs).expect("writev"), 8);
         let mut got = [0u8; 8];
         client.read_exact(&mut got).expect("read");
-        assert_eq!(&got, b"apack-v2");
+        assert_eq!(&got, b"apack-os");
 
         // Verify `O_NONBLOCK` flag directly via fcntl BEFORE calling read().
         set_stream_nonblocking(&client, true).expect("nonblocking stream");

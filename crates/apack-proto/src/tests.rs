@@ -114,7 +114,7 @@ fn all_client_messages() -> Vec<ClientMsg> {
         ClientMsg::Hello {
             protocol_version: PROTOCOL_VERSION,
             client_nonce: [0xAB; 32],
-            client_name: "view-v2".to_owned(),
+            client_name: "view".to_owned(),
         },
         ClientMsg::AuthProof { hmac: [0xCD; 32] },
         ClientMsg::AcquireLease {

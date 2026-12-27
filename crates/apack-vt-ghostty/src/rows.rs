@@ -1,4 +1,4 @@
-//! Single-pass `libghostty-vt` grid reader emitting v2 [`PackedRow`]s directly.
+//! Single-pass `libghostty-vt` grid reader emitting [`PackedRow`]s directly.
 //!
 //! Reads directly from `libghostty-vt`'s grid coordinate spaces (`ACTIVE` or `SCREEN`) so
 //! viewport rows and history rows share one canonical path, merging contiguous cells with
@@ -113,7 +113,7 @@ pub(crate) fn pack_color(color: sys::StyleColor) -> u32 {
     }
 }
 
-/// Maps `libghostty-vt`'s raw 16-bit style flags into v2 [`PackedStyle::flags`].
+/// Maps `libghostty-vt`'s raw 16-bit style flags into [`PackedStyle::flags`].
 pub(crate) fn pack_style_flags(raw: u16) -> u32 {
     let mut flags = 0u32;
     if raw & 1 != 0 {

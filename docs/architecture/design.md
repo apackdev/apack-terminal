@@ -1,6 +1,6 @@
-# Design — apack-terminal v2
+# Design — apack-terminal
 
-`apack-terminal` v2 is a clean-room, sans-IO terminal broker and thin view renderer built around five
+`apack-terminal` is a clean-room, sans-IO terminal broker and thin view renderer built around five
 structural invariants:
 
 1. **Pure sans-IO core.** All state transitions, protocol framing, flow control, shell marker verification,
@@ -18,7 +18,7 @@ structural invariants:
    or crash without relying on user-space cleanup.
 5. **Zero unbounded buffers & crash-safe segmented WAL.** Every queue, ring, image store, and recording
    backlog has a compile-time cap; recordings use immutable CRC32C-framed segments with $O(1)$ eviction and
-   dual-layer `KeyframeV2`.
+   dual-layer `Keyframe`.
 
 ## Workspace Architecture
 
@@ -42,20 +42,20 @@ structural invariants:
                                           ▼
                      ┌──────────────────────────────────────────┐
                      │           crates/apack-proto             │
-                     │  Zero-unsafe binary framing & v2 schema  │
+                     │  Zero-unsafe binary framing & schema     │
                      └──────────────────────────────────────────┘
                                           ▲
                                           │  golden vectors
-                                          │  (node/wire-vectors-v2.json)
+                                          │  (node/wire-vectors.json)
                                           ▼
                      ┌──────────────────────────────────────────┐
                      │         view/ (@apackdev/terminal-view)  │
-                     │  v2 TS Client · Canvas 2D · WebGL2 Atlas │
+                     │  TS Client · Canvas 2D · WebGL2 Atlas    │
                      └──────────────────────────────────────────┘
 ```
 
 `crates/apack-sim` sits alongside `apack-core` for deterministic discrete-event simulation without OS I/O.
-Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks live in `benches/v2_bench.rs`
+Repeatable throughput, frame-budget, scrollback, WAL, and proxy-RTT benchmarks live in `benches/suite.rs`
 (`cargo xtask bench`), with measured baseline numbers recorded in [benchmarks.md](benchmarks.md).
 
 ## Concurrency & Sharded Runtime (`apack-broker`)
@@ -304,7 +304,7 @@ Both send `SIGHUP` first and give the full grace (`kill_escalate_after`, `2 s` b
   their terminal on purpose — a `nohup` job (it ignores the hang-up) or a `setsid` child (it left the session
   and is not hung up) — keep running, and `Exited::survivors` lists the PIDs still running when the session
   ended (at most `MAX_EXIT_SURVIVORS = 64`). A `disown`ed job is hung up like every other member of the
-  session, as in v1: the broker cannot tell it from a job whose shell died before passing the hang-up on, so
+  session: the broker cannot tell it from a job whose shell died before passing the hang-up on, so
   it survives only if it ignores `SIGHUP`.
 - **`End::Kill`** — the explicit `Kill` command. Everything in the tree, `setsid()` descendants included, gets
   `SIGHUP` and the same grace so handlers can finish; the session ends once nothing in the tree is left, or
@@ -420,7 +420,7 @@ Everything written into a PTY is treated as **hostile untrusted bytes**:
   `stored_id_lens[0] + stored_id_lens[1]` little-endian `u32` explicit stored-image IDs followed by a fixed
   `KITTY_TRAILER_LEN = 57`-byte footer (both screens' transfer byte counts, `abort_pending` +
   `in_chunked_transmit` + sticky `chunked_saw_frame` masks, `ApcState`, the 11-byte `KittyCmd` header-parser
-  state, both screens' `active_transmit_id`, `stored_images_auto`, `stored_id_lens`, and magic `APKKTX3\0`),
+  state, both screens' `active_transmit_id`, `stored_images_auto`, `stored_id_lens`, and magic `APKKTX\0\0`),
   and `restore_snapshot` counts on from it: a terminal restored from a keyframe ends a transfer where the
   live one did. A snapshot without the trailer starts with zero in-flight transfer byte counts and empty
   explicit IDs, while still flooring `stored_images_auto[screen]` against the snapshot's decoded
@@ -487,9 +487,9 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
 ```text
 <recording-dir>/
 ├── .lock                    # Held under an exclusive OS lock (flock / LockFileEx) by the one writer
-├── meta.apkm                # 40B CRC32C-verified metadata header (magic APKREC2\0, format v2, UUID)
+├── meta.apkm                # 40B CRC32C-verified metadata header (magic APKREC\0\0, format 1, UUID)
 ├── blobs/<sha256>.png|zst   # Immutable content-addressed image blobs (written live & verified on read)
-├── seg-000001.apks          # Sealed immutable segment (KeyframeV2 + records + 72B APKFTR2\0 SHA-256 footer)
+├── seg-000001.apks          # Sealed immutable segment (Keyframe + records + 72B APKFTR\0\0 SHA-256 footer)
 └── seg-000002.apks          # Active append-only tail segment
 ```
 
@@ -501,8 +501,9 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   sequentially and truncate torn tails cleanly at `valid_records_end`. A tail is torn only if its bytes are:
   a whole record (its CRC32C holds) that this build cannot read was written by another, and is refused with
   `UnsupportedLayout`, the recording left as it is. A keyframe's payload begins with `KEYFRAME_LAYOUT`,
-  raised with every change to what a `KeyframeV2` encodes, the wire types in it included; a test compares
-  one with the bytes of `crates/apack-wal/src/tests/keyframe_layout.hex` to notice such a change.
+  which like every version here is 1 until a release has users, and from then on is raised with every change
+  to what a `Keyframe` encodes, the wire types in it included. A test compares one with the bytes of
+  `crates/apack-wal/src/tests/keyframe_layout.hex` to notice such a change.
 - **Rollover after a burst.** When the writer first requests a new keyframe it wakes the owning
   shard. A request can arrive just after the shard has checked the flag and chosen its idle timeout.
   The wake survives that race on both the Unix poller and the Windows mailbox. Further writes share
@@ -568,8 +569,8 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   inside the APC. On cancellation raw subscribers receive the original terminator. The session drains
   already-read output following it through the normal VT and recording path before exit. A named load's
   path, which the scanner swallows and the engine is never fed, is never recorded.
-- **Dual-layer `KeyframeV2` & transactional replay:** Record 0 of every segment is a zlib-compressed
-  `KeyframeV2` (capped at `32 MiB` uncompressed; multi-keyframe amplification bombs after record 0 are
+- **Dual-layer `Keyframe` & transactional replay:** Record 0 of every segment is a zlib-compressed
+  `Keyframe` (capped at `32 MiB` uncompressed; multi-keyframe amplification bombs after record 0 are
   rejected before inflation). Live shards persist image blobs (`write_blob`) and vouched marks (`write_marks`)
   alongside output, and `Rewind`/`Seek`/`restore_from` hydrate referenced blobs from `<dir>/blobs/` and restore
   through `SessionMachine::restore_replaying` / `replaying`, the tail fed a slice at a time within the VT
@@ -644,7 +645,7 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   cleanly. The socket is unlinked as shutdown begins, so a client
   connecting while sessions are still ending fails at once. A broker no lifecycle client has reached exits
   once its start grace has passed and no connection is open: a client accepted within the grace keeps it up
-  while it handshakes (judged on accept, as in v1). Windows ends the process as soon as the handler returns
+  while it handshakes (judged on accept). Windows ends the process as soon as the handler returns
   from a console close, logoff or shutdown event, so for those three the handler waits (at most 4.5 s, under
   the system's 5 s time-out) until `BrokerServer::run` drops its guard after the reactor has shut down; the
   guard completes that wait before it takes any lock, so the handler's hold on the OS handler lock never meets

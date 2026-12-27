@@ -42,7 +42,7 @@ pub(crate) enum End {
     /// out, it is killed with its process group. Nothing else is: a `nohup` job (which ignores the
     /// hang-up) or a `setsid` child (which left the session and is not hung up) outlives the
     /// terminal, as it asked to, and is listed in `Exited::survivors`. A `disown`ed job is hung up
-    /// like any member of the session, as in v1. The session ends as soon as its leader has.
+    /// like any member of the session. The session ends as soon as its leader has.
     /// On Windows nothing can be spared: the job object kills the whole tree.
     HangUp,
     /// The explicit `Kill` command: everything in the session's tree, `setsid()` descendants

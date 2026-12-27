@@ -18,7 +18,6 @@ const before = (a: CellPos, b: CellPos): boolean =>
 /**
  * What the user has selected, in absolute lines.
  *
- * v2 optimization:
  * - Resolves `wordAt`, `lineAt`, `textOf`, and `textOfRect` synchronously in 0 ms via `local-query.ts`
  *   whenever the target rows are cached in `RowStore` (99% of interactive clicks & copies).
  * - Falls back to a single broker RPC (`source.wordAt`/`lineAt`/`textOf`/`textOfRect`) only when

@@ -1,4 +1,4 @@
-//! `apack-terminal` v2 broker CLI entrypoint (`serve`, `proxy`, `inspect`, `version`).
+//! `apack-terminal` broker CLI entrypoint (`serve`, `proxy`, `inspect`, `version`).
 
 #![deny(unsafe_code)]
 

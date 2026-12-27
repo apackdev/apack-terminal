@@ -1,4 +1,4 @@
-# apack-terminal (v2)
+# apack-terminal
 
 A sharded, sans-IO terminal broker: one process that owns PTYs and their process trees, runs `libghostty-vt`
 as the single VT authority, records sessions to an immutable segmented WAL, and serves a single multiplexed
@@ -10,17 +10,17 @@ deterministically through kernel-enforced ownership when the app exits.
 
 | Path | What it is |
 |---|---|
-| `src/`, `tests/` | the `apack-terminal` v2 CLI binary (`serve`, `proxy`, `inspect`, `version`) and CLI integration tests |
-| `crates/apack-proto/` | zero-`unsafe` `#![no_std]` + `alloc` binary framing, canonical LEB128 codec, and `PROTOCOL_VERSION = 2` wire schema |
+| `src/`, `tests/` | the `apack-terminal` CLI binary (`serve`, `proxy`, `inspect`, `version`) and CLI integration tests |
+| `crates/apack-proto/` | zero-`unsafe` `#![no_std]` + `alloc` binary framing, canonical LEB128 codec, and `PROTOCOL_VERSION = 1` wire schema |
 | `crates/apack-core/` | zero-`unsafe` `#![no_std]` + `alloc` sans-IO deterministic broker & session state machine |
 | `crates/apack-sim/` | deterministic discrete-event simulator (`SimWorld`, virtual clock, arbitrary chunking, slow-consumer chaos) |
 | `crates/apack-vt-ghostty/` | `libghostty-vt` adapter implementing `VtEngine`, global content-addressed image store, bounded snapshots |
 | `crates/apack-os/` | OS boundary: PTYs/ConPTY, `KillTarget` process-tree control, Windows Job Objects, `PtyPoller`, ACL-enforced sockets/pipes |
-| `crates/apack-wal/` | zero-`unsafe` immutable segmented WAL (`meta.apkm`, `seg-*.apks`, `blobs/`), dual-layer `KeyframeV2`, $O(1)$ eviction |
-| `crates/apack-broker/` | sharded I/O runtime (`K = min(cores, 8)` shards, `PtyPoller` on Unix / `ConPtyBridge` on Windows), `proxy`, `inspect`, v2 Rust client |
+| `crates/apack-wal/` | zero-`unsafe` immutable segmented WAL (`meta.apkm`, `seg-*.apks`, `blobs/`), dual-layer `Keyframe`, $O(1)$ eviction |
+| `crates/apack-broker/` | sharded I/O runtime (`K = min(cores, 8)` shards, `PtyPoller` on Unix / `ConPtyBridge` on Windows), `proxy`, `inspect`, Rust client |
 | `xtask/` | repository tasks (`pre-push`, `generate`, `check-generated`, `check-safety`, `check-cfg-hygiene`, `check-versions`, `check-workflows`, `check-windows`, `notices`, `check-notices`, `check-exclusions`, `mutants-selection`, `clear-mutants`, `fuzz-smoke`, `bench`, `vt-prebuilt`) |
-| [`node/`](node) | the `@apackdev/terminal` npm package: `brokerBinary()` runtime locator and golden `wire-vectors-v2.json` |
-| [`view/`](view) | the `@apackdev/terminal-view` npm package: Canvas 2D + WebGL2 atlas renderer and v2 binary client ([its README](view/README.md)) |
+| [`node/`](node) | the `@apackdev/terminal` npm package: `brokerBinary()` runtime locator and golden `wire-vectors.json` |
+| [`view/`](view) | the `@apackdev/terminal-view` npm package: Canvas 2D + WebGL2 atlas renderer and binary client ([its README](view/README.md)) |
 
 ## Core Guarantees
 
@@ -31,7 +31,7 @@ deterministically through kernel-enforced ownership when the app exits.
 - **Single authority & unidirectional replication.** The broker's `libghostty-vt` core is the sole authority
   on terminal state (screen, scrollback, modes, cursor, Kitty images, markers, commands, program statuses).
   `@apackdev/terminal-view` interprets zero VT bytes and renders style-run `PackedRow` diffs directly.
-- **Unified multiplexed binary protocol (v2).** One length-prefixed binary wire over Unix sockets, Windows
+- **Unified multiplexed binary protocol.** One length-prefixed binary wire over Unix sockets, Windows
   named pipes, or `ssh host apack-terminal proxy` carries control RPCs, raw output feeds, incremental search
   watches, view frames, input events, and image blobs over independent `stream_id` channels with optional
   mutual HMAC-SHA256 authentication (`APACK_TERMINAL_AUTH_KEY`).
@@ -43,7 +43,7 @@ deterministically through kernel-enforced ownership when the app exits.
   and live parent-chain descendant sweeps while the leader is pinned) and Windows Job Objects
   (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) ensure session process trees tear down cleanly.
 - **Immutable segmented WAL & dual-layer restore.** Crash-safe CRC32C-framed segments with $O(1)$ budget
-  eviction and `KeyframeV2` carrying both a version-stable `VisualKeyframe` and an optional ABI-hashed
+  eviction and `Keyframe` carrying both a version-stable `VisualKeyframe` and an optional ABI-hashed
   `libghostty-vt` binary checkpoint.
 
 ## CLI
@@ -82,7 +82,7 @@ npm --prefix node test
 | Node | 24.12 or later, for `view/` and `node/` |
 | Platforms | macOS arm64, Linux x64 (glibc ≥ 2.28), Windows x64 (with bundled Microsoft ConPTY in `windows/conpty/`) |
 | Transport | Unix domain socket (owner-only `0o700` dir + `0o600` socket + peer UID check) or Windows named pipe (protected SDDL DACL + owner SID check) |
-| Crash model | Sessions end when the broker stops; durable sessions restore from segmented WAL recordings (`KeyframeV2`) |
+| Crash model | Sessions end when the broker stops; durable sessions restore from segmented WAL recordings (`Keyframe`) |
 
 **Distribution.** Every `master` commit whose CI passed is built for macOS arm64, Linux x64 (manylinux_2_28), and Windows x64
 and published as a GitHub release `bin-<commit>` (`.github/workflows/binaries.yml`) containing raw binaries,
@@ -95,7 +95,7 @@ and pre-packed `.tgz` tarballs for `@apackdev/terminal`, `@apackdev/terminal-<pl
 See the [docs map](docs/README.md):
 
 - [design.md](docs/architecture/design.md): workspace layers, sharded runtime, process lifetime, WAL, and security boundaries
-- [protocol.md](docs/architecture/protocol.md): v2 binary framing, mutual auth, multiplexed streams, messages, and flow control
+- [protocol.md](docs/architecture/protocol.md): binary framing, mutual auth, multiplexed streams, messages, and flow control
 - [views.md](docs/architecture/views.md): differential view replication, Canvas 2D and WebGL2 atlas painters, and `@apackdev/terminal-view`
 - [testing.md](docs/architecture/testing.md): deterministic simulation, mutation gates, ASAN, fuzzing, and cross-platform CI
 - [benchmarks.md](docs/architecture/benchmarks.md): throughput, latency, keyframe, and WAL benchmark harnesses
@@ -109,7 +109,7 @@ cargo xtask pre-push                         # this platform's CI checks + mutat
 cargo nextest run --workspace                # full Rust test suite (each test in its own process)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
-cargo xtask generate                         # regenerate view/src/wire/{constants,types,messages}.ts & node/wire-vectors-v2.json
+cargo xtask generate                         # regenerate view/src/wire/{constants,types,messages}.ts & node/wire-vectors.json
 cargo xtask check-generated                  # verify generated TS wire files and wire vectors match Rust encoder
 cargo xtask check-safety                     # verify every unsafe site has a SAFETY justification
 cargo xtask check-cfg-hygiene                # verify mutable Windows-only code stays in .cargo/windows-only

@@ -132,10 +132,10 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Per-process run cap for `v2_snapshot` under AddressSanitizer on Linux.
+/// Per-process run cap for `snapshot` under AddressSanitizer on Linux.
 ///
 /// Standalone Linux runs without ASan stay flat across 200,000 corrupted snapshots (0 bytes held
-/// after free), whereas ASan's shadow memory grows ~19 KiB per input on `v2_snapshot` regardless
+/// after free), whereas ASan's shadow memory grows ~19 KiB per input on `snapshot` regardless
 /// of decode cap, hitting libFuzzer's 2 GiB RSS limit in a 10 s run (~60k inputs). Capping each
 /// process at 20,000 runs keeps ASan shadow RSS around ~400 MiB while still fuzzing every PR.
 const SNAPSHOT_MAX_RUNS_PER_PROCESS: u64 = 20_000;
@@ -146,7 +146,7 @@ fn fuzz_flags(target: &str, config: &Config) -> Vec<String> {
     if config.seconds > 0 {
         flags.push(format!("-max_total_time={}", config.seconds));
     }
-    let runs = if target == "v2_snapshot" {
+    let runs = if target == "snapshot" {
         Some(config.runs.map_or(SNAPSHOT_MAX_RUNS_PER_PROCESS, |r| r.min(SNAPSHOT_MAX_RUNS_PER_PROCESS)))
     } else {
         config.runs
@@ -332,19 +332,19 @@ mod tests {
 name = "apack-terminal-fuzz"
 
 [[bin]]
-name = "v2_wire"
-path = "fuzz_targets/v2_wire.rs"
+name = "wire"
+path = "fuzz_targets/wire.rs"
 
 [[bin]]
-name = "v2_kitty_apc" # comment
-path = "fuzz_targets/v2_kitty_apc.rs"
+name = "kitty_apc" # comment
+path = "fuzz_targets/kitty_apc.rs"
 "#;
-        assert_eq!(discover_targets(toml).unwrap(), vec!["v2_wire", "v2_kitty_apc"]);
+        assert_eq!(discover_targets(toml).unwrap(), vec!["wire", "kitty_apc"]);
 
-        let all = vec!["v2_wire".into(), "v2_wal".into(), "v2_vt".into(), "v2_kitty_apc".into()];
+        let all = vec!["wire".into(), "wal".into(), "vt".into(), "kitty_apc".into()];
         assert_eq!(build_invocations(&all, &all), vec![None]);
-        assert_eq!(build_invocations(&all, &all[..1]), vec![Some("v2_wire")]);
-        assert_eq!(build_invocations(&all, &all[..2]), vec![Some("v2_wire"), Some("v2_wal")]);
+        assert_eq!(build_invocations(&all, &all[..1]), vec![Some("wire")]);
+        assert_eq!(build_invocations(&all, &all[..2]), vec![Some("wire"), Some("wal")]);
 
         let cfg = parse_args(&[
             "--seconds".into(),
@@ -371,14 +371,11 @@ path = "fuzz_targets/v2_kitty_apc.rs"
         assert!(parse_args(&["--bogus".into()]).is_err());
 
         let default_cfg = Config::default();
-        assert_eq!(fuzz_flags("v2_wire", &default_cfg), vec!["-max_len=65536", "-max_total_time=10"]);
-        assert_eq!(
-            fuzz_flags("v2_snapshot", &default_cfg),
-            vec!["-max_len=65536", "-max_total_time=10", "-runs=20000"]
-        );
+        assert_eq!(fuzz_flags("wire", &default_cfg), vec!["-max_len=65536", "-max_total_time=10"]);
+        assert_eq!(fuzz_flags("snapshot", &default_cfg), vec!["-max_len=65536", "-max_total_time=10", "-runs=20000"]);
         let small_runs = Config { runs: Some(500), ..Config::default() };
-        assert_eq!(fuzz_flags("v2_snapshot", &small_runs), vec!["-max_len=65536", "-max_total_time=10", "-runs=500"]);
+        assert_eq!(fuzz_flags("snapshot", &small_runs), vec!["-max_len=65536", "-max_total_time=10", "-runs=500"]);
         let huge_runs = Config { runs: Some(100_000), ..Config::default() };
-        assert_eq!(fuzz_flags("v2_snapshot", &huge_runs), vec!["-max_len=65536", "-max_total_time=10", "-runs=20000"]);
+        assert_eq!(fuzz_flags("snapshot", &huge_runs), vec!["-max_len=65536", "-max_total_time=10", "-runs=20000"]);
     }
 }

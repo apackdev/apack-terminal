@@ -18,7 +18,7 @@ fn writer_in(dir: &Path, config: WalConfig, registry: &RecordingRegistry) -> Wal
     WalWriter::open_or_create(dir, [1; 16], 1, config, registry.clone()).unwrap()
 }
 
-fn keyframe() -> KeyframeV2 {
+fn keyframe() -> Keyframe {
     sample_keyframe(None, None, None)
 }
 

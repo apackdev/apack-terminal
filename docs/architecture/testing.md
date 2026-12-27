@@ -1,6 +1,6 @@
-# Testing & Verification — apack-terminal v2
+# Testing & Verification — apack-terminal
 
-Every invariant in `apack-terminal` v2 is backed by an automated gate. Correctness is proven at six layers:
+Every invariant in `apack-terminal` is backed by an automated gate. Correctness is proven at six layers:
 deterministic sans-IO simulation, Rust → TypeScript wire codegen & golden vectors, cross-platform OS/PTY +
 real-Chromium WebGL2 E2E suites, mutation testing & Windows cfg hygiene, sanitizer/fuzzing coverage, and
 repeatable throughput/latency benchmarks.
@@ -38,15 +38,15 @@ wire codec and cross-language test vectors directly from `apack-proto`:
 - **Generated TS wire layer:** `view/src/wire/constants.ts`, `view/src/wire/types.ts`, and
   `view/src/wire/messages.ts` are generated deterministically from `apack-proto` constants, bounds (such as
   `MAX_SEARCH_NEEDLE_BYTES`), tags, and declarative wire schemas.
-- **Golden wire vectors:** `crates/apack-broker/tests/wire_vectors_v2.rs` encodes every `ClientMsg` and
-  `BrokerMsg` variant (plus mutual HMAC-SHA256 proofs) into `node/wire-vectors-v2.json`, each with its
+- **Golden wire vectors:** `crates/apack-broker/tests/wire_vectors.rs` encodes every `ClientMsg` and
+  `BrokerMsg` variant (plus mutual HMAC-SHA256 proofs) into `node/wire-vectors.json`, each with its
   decoded `value` keyed by the TypeScript field names. The values are written by hand from the Rust types
-  (`tests/wire_vectors_v2/value.rs`), never from the codegen schema, so a schema that reads a field into the
+  (`tests/wire_vectors/value.rs`), never from the codegen schema, so a schema that reads a field into the
   wrong name fails even though its bytes round-trip. The Rust test also requires that the vectors make such a
   swap visible: every message type the codec knows has a vector, every pair of sibling fields differs in some
   vector, every `Option` is both empty and full, and every variant of every enum appears.
 - **Drift & release lockstep gates:** `cargo xtask check-generated` fails CI if generated TS wire files or
-  `node/wire-vectors-v2.json` drift from Rust, and `cargo xtask check-versions` fails CI if root `Cargo.toml`,
+  `node/wire-vectors.json` drift from Rust, and `cargo xtask check-versions` fails CI if root `Cargo.toml`,
   workspace crates, `node/package.json` (plus platform `optionalDependencies`), `view/package.json`, or
   `view/package-lock.json` drift out of lockstep. `view/tests/wire-vectors.spec.ts` decodes every vector to its `value`,
   re-encodes it byte-for-byte, and holds the set of message types its decoders know to the vectors'.
@@ -65,7 +65,7 @@ deadlines so a lost wake or signal fails fast instead of hanging):
   SDDL pipe ACLs and owner SID verification (`security.rs`, `security_windows.rs`, `transport_windows.rs`),
   and off-shard Kitty named-source (`t=f` / `t=s`) security enforcement (`image_sources/`).
 - **`apack-wal`:** CRC32C framing, SHA-256 `SegmentFooter` authenticity & live-dir verification, `safe_fs`
-  regular-file opens, dual-layer `KeyframeV2`, torn-tail crash recovery, $O(1)$ budget eviction, live blob
+  regular-file opens, dual-layer `Keyframe`, torn-tail crash recovery, $O(1)$ budget eviction, live blob
   persistence/sweeping, symlink/foreign-directory refusal, zlib bomb caps, async worker flush barriers,
   recovery from injected disk failures, and the bytes of a keyframe (`src/tests/keyframe_layout.hex`), which
   change only together with `KEYFRAME_LAYOUT`.
@@ -82,7 +82,7 @@ deadlines so a lost wake or signal fails fast instead of hanging):
   texture keys, `releaseImage`, closed-bitmap sweeping, `ShelfPacker`, `createPainter`), and `view.ts`
   (centralized `isActive()` blink/timer suppression, one-shot `onEnded`, `pointerId` isolation), plus strict
   DOM-only `tsc --noEmit` and Vite bundle build.
-- **Real-Chromium Playwright E2E suite (`view/e2e/`):** Boots a real `apack-terminal serve` v2 broker binary
+- **Real-Chromium Playwright E2E suite (`view/e2e/`):** Boots a real `apack-terminal serve` broker binary
   over a local WebSocket bridge and mounts `TerminalView` in real Chromium for both `WebGL2AtlasPainter` and
   `CanvasPainter`, asserting real rendered pixels (non-blank glyphs, RGB colors, cursor), color emoji vs
   monochrome tinting, Kitty inline + cropped/cell-offset (`sourceRect`/`cellOffset`/`pixelSize`) image
@@ -125,8 +125,8 @@ Windows runner for `.cargo/windows-only` files (`.github/workflows/mutants.yml`)
 - **ASAN (`.github/workflows/ci.yml`, `AddressSanitizer (Linux x64)` gated by `ci-pass`):** Every code PR runs the workspace suite under
   `RUSTFLAGS=-Zsanitizer=address` on x86_64 Linux to verify the `libghostty-vt` FFI and OS boundaries.
 - **Committed Fuzz Seed Corpora (`fuzz/seeds/`):** Compact seed corpora committed for all eight fuzz targets:
-  `v2_wire`, `v2_wal`, `v2_vt`, `v2_kitty_apc`, `v2_marks`, `v2_snapshot`, `v2_broker_core`, and
-  `v2_session_status`. Every seed is deterministically
+  `wire`, `wal`, `vt`, `kitty_apc`, `marks`, `snapshot`, `broker_core`, and
+  `session_status`. Every seed is deterministically
   replayed on stable Rust across Linux, macOS, and Windows via `tests/fuzz_corpus.rs` (part of
   `cargo nextest run --workspace`).
 - **PR Fuzz Smoke Check (`cargo xtask fuzz-smoke` / CI `fuzz-smoke (Linux x64)`):** Replays all committed
@@ -138,7 +138,7 @@ Windows runner for `.cargo/windows-only` files (`.github/workflows/mutants.yml`)
 
 ## 6. Repeatable Performance & Flood Benchmarks (`cargo xtask bench`)
 
-`cargo xtask bench` builds the release `apack-terminal` binary and executes `benches/v2_bench.rs` covering
+`cargo xtask bench` builds the release `apack-terminal` binary and executes `benches/suite.rs` covering
 five repeatable scenarios (sustained PTY flood throughput & isolated broker peak RSS, 60/120Hz TUI frame diff
 + wire encode/decode latency, 55k-line scrollback search + cooperative idle compression ratio/pause, WAL
 streaming/rollover/seek latency, and stdio `proxy` RTT overhead). Recorded baselines and methodology live in

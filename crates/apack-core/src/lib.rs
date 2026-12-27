@@ -1,4 +1,4 @@
-//! Sans-IO deterministic broker core for `apack-terminal` v2.
+//! Sans-IO deterministic broker core for `apack-terminal`.
 //!
 //! Enforces compile-time sans-IO purity via `#![no_std]` + `alloc` and `#![forbid(unsafe_code)]`:
 //! no wall clocks, sockets, pipes, files, threads, or environment reads can exist in this crate.
