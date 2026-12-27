@@ -69,10 +69,10 @@ fn cli_parsing_config_and_helpers() {
     assert_ne!(abi, abi_hash(GHOSTTY_VT_VERSION, f_alt));
     // A checkpoint is read only by the library that wrote it.
     assert_ne!(abi, abi_hash("0.3.1", features));
-    let locked = include_str!("../../../../Cargo.lock").split("[[package]]").find_map(|package| {
-        package.trim_start().strip_prefix("name = \"ghostty-vt-rs-sys\"\nversion = \"")?.split('"').next()
-    });
-    assert_eq!(locked, Some(GHOSTTY_VT_VERSION));
+    // By lines: a checkout on Windows can end them with `\r\n`.
+    let mut lock = include_str!("../../../../Cargo.lock").lines();
+    lock.find(|line| *line == "name = \"ghostty-vt-rs-sys\"").expect("the library is locked");
+    assert_eq!(lock.next(), Some(format!("version = \"{GHOSTTY_VT_VERSION}\"").as_str()));
 
     // Config apply_env_overrides
     let c_none = BrokerConfig::for_socket("/tmp/x").apply_env_overrides(Some("250"), None).unwrap();

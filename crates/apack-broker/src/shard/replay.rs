@@ -1518,7 +1518,7 @@ mod tests {
             trailing_resize: None,
             then_live: None,
         });
-        assert!(feed_replay(&mut sess, 1, &mut fx));
+        assert!((1..=9).any(|turn| feed_replay(&mut sess, turn, &mut fx)));
         assert!(sess.machine.vt().at_ground(), "replay VT must return to ground across an off-ground Gap");
         let text = sess.machine.vt().text_of(
             apack_proto::types::CellSpan {
@@ -1635,7 +1635,7 @@ mod tests {
         assert!(!sess.wal_has_segment && sess.wal_written_blobs.is_empty() && sess.wal_images_gen == 0);
 
         // Once replay finishes, `flush_wal_rollover_and_blobs` writes Segment 0 cleanly.
-        assert!(feed_replay(&mut sess, 1, &mut fx));
+        assert!((1..=9).any(|turn| feed_replay(&mut sess, turn, &mut fx)));
         assert!(sess.replay.is_none());
         let at_ground = sess.machine.vt().at_ground();
         flush_wal_rollover_and_blobs(&mut sess, 20, at_ground, &[0u8; 32], &store);

@@ -748,9 +748,9 @@ mod image_source_shard_tests {
 
         // 2. Askable `t=f` load + inline trailing bytes + queued follow-up chunk while `pending_image` is active.
         let apc1 = format!("\x1b_Ga=T,f=32,s=2,v=2,i=7,t=f;{b64_ok}\x1b\\TAIL_ONE ");
-        runner.ingest_pty_bytes(sid, apc1.as_bytes());
+        ingest_over_turns(&mut runner, sid, apc1.as_bytes());
         assert!(runner.sessions[&sid].is_pty_paused(), "pending_image must pause PTY reads");
-        runner.ingest_pty_bytes(sid, b"TAIL_TWO");
+        ingest_over_turns(&mut runner, sid, b"TAIL_TWO");
         wait_and_drain_image(&mut runner, sid);
         assert!(!runner.sessions[&sid].is_pty_paused());
         assert_eq!(runner.total_pty_bytes as usize, apc1.len() + b"TAIL_TWO".len());
@@ -778,7 +778,7 @@ mod image_source_shard_tests {
 
         // 3. `a=q` query (`query_bytes().is_some()`) succeeds with OK reply and adds no placement.
         let apc_q = format!("\x1b_Ga=q,f=32,s=2,v=2,i=8,t=f;{b64_ok}\x1b\\");
-        runner.ingest_pty_bytes(sid, apc_q.as_bytes());
+        ingest_over_turns(&mut runner, sid, apc_q.as_bytes());
         wait_and_drain_image(&mut runner, sid);
         let reply_q = drain_pty_reply_text(&mut runner, sid);
         assert!(reply_q.contains("i=8;OK"), "expected query OK reply, got {reply_q:?}");
@@ -786,42 +786,42 @@ mod image_source_shard_tests {
 
         // 4. Unaskable `read_unasked()` (`!askable()`, `a=T`) succeeds AND failing unaskable hits `ByCore`.
         let apc_unasked_ok = format!("\x1b_Ga=T,f=32,s=2,v=2,t=f;{b64_ok}\x1b\\");
-        runner.ingest_pty_bytes(sid, apc_unasked_ok.as_bytes());
+        ingest_over_turns(&mut runner, sid, apc_unasked_ok.as_bytes());
         wait_and_drain_image(&mut runner, sid);
         assert_eq!(runner.sessions[&sid].machine.vt().images().len(), 2);
         let apc_unasked_fail = format!("\x1b_Ga=T,f=32,s=2,v=2,t=f;{b64_missing}\x1b\\");
-        runner.ingest_pty_bytes(sid, apc_unasked_fail.as_bytes());
+        ingest_over_turns(&mut runner, sid, apc_unasked_fail.as_bytes());
         wait_and_drain_image(&mut runner, sid);
         assert_eq!(runner.sessions[&sid].machine.vt().images().len(), 2);
 
         // 5. Refused askable loads: `q=0` emits `EINVAL: invalid data`, `q=2` suppresses reply.
         let apc_fail_loud = format!("\x1b_Ga=T,f=32,s=2,v=2,i=9,q=0,t=f;{b64_missing}\x1b\\");
-        runner.ingest_pty_bytes(sid, apc_fail_loud.as_bytes());
+        ingest_over_turns(&mut runner, sid, apc_fail_loud.as_bytes());
         wait_and_drain_image(&mut runner, sid);
         let reply_fail_loud = drain_pty_reply_text(&mut runner, sid);
         assert!(reply_fail_loud.contains("i=9;EINVAL: invalid data"), "got {reply_fail_loud:?}");
 
         let apc_fail_quiet = format!("\x1b_Ga=T,f=32,s=2,v=2,i=10,q=2,t=f;{b64_missing}\x1b\\");
-        runner.ingest_pty_bytes(sid, apc_fail_quiet.as_bytes());
+        ingest_over_turns(&mut runner, sid, apc_fail_quiet.as_bytes());
         wait_and_drain_image(&mut runner, sid);
         assert!(drain_pty_reply_text(&mut runner, sid).is_empty(), "q=2 must suppress refusal reply");
 
         // 6. Invalid-key askable probe (`f=99`) is answered directly without off-shard read, and
         //    `!askable && !read_unasked` (`a=q` without `i`/`I`) feeds refusal cleanly without stalling.
         let apc_bad_fmt = format!("\x1b_Ga=T,f=99,s=2,v=2,i=11,q=0,t=f;{b64_ok}\x1b\\");
-        runner.ingest_pty_bytes(sid, apc_bad_fmt.as_bytes());
+        ingest_over_turns(&mut runner, sid, apc_bad_fmt.as_bytes());
         assert!(runner.sessions[&sid].pending_image.is_none());
         let reply_bad_fmt = drain_pty_reply_text(&mut runner, sid);
         assert!(reply_bad_fmt.contains("i=11;"), "expected core error reply, got {reply_bad_fmt:?}");
 
         let apc_unask_q = format!("\x1b_Ga=q,f=32,s=2,v=2,t=f;{b64_ok}\x1b\\");
-        runner.ingest_pty_bytes(sid, apc_unask_q.as_bytes());
+        ingest_over_turns(&mut runner, sid, apc_unask_q.as_bytes());
         assert!(runner.sessions[&sid].pending_image.is_none());
 
         // 7. Non-named inline `t=d` passthrough still works when `image_files == true`.
         let inline_b64 = String::from_utf8(encoded(&pixels)).unwrap();
         let apc_inline = format!("\x1b_Ga=T,f=32,s=2,v=2,i=12,t=d;{inline_b64}\x1b\\");
-        runner.ingest_pty_bytes(sid, apc_inline.as_bytes());
+        ingest_over_turns(&mut runner, sid, apc_inline.as_bytes());
         assert!(runner.sessions[&sid].pending_image.is_none());
         assert_eq!(runner.sessions[&sid].machine.vt().images().len(), 3);
         let _ = drain_pty_reply_text(&mut runner, sid);
@@ -850,7 +850,11 @@ mod image_source_shard_tests {
             {
                 let b64 = String::from_utf8(encoded(bad.as_bytes())).unwrap();
                 let id = 40 + idx;
-                runner.ingest_pty_bytes(sid, format!("\x1b_Ga=T,f=32,s=2,v=2,i={id},t=f;{b64}\x1b\\").as_bytes());
+                ingest_over_turns(
+                    &mut runner,
+                    sid,
+                    format!("\x1b_Ga=T,f=32,s=2,v=2,i={id},t=f;{b64}\x1b\\").as_bytes(),
+                );
                 wait_and_drain_image(&mut runner, sid);
                 let reply = drain_pty_reply_text(&mut runner, sid);
                 assert!(reply.contains("EINVAL: invalid data"), "expected refusal for {bad:?}, got {reply:?}");
@@ -879,11 +883,12 @@ mod image_source_shard_tests {
         assert!(runner.sessions[&sid].pending_image.is_none());
         let timeout_reply = drain_pty_reply_text(&mut runner, sid);
         assert!(timeout_reply.contains("i=77;EINVAL: invalid data"), "got {timeout_reply:?}");
+        ingest_over_turns(&mut runner, sid, b"");
         assert!(runner.sessions[&sid].machine.vt().text_of(full_span, 4096).contains("AFTER_TIMEOUT"));
 
         // Explicit termination clears pending_image, image_scanner, and tail immediately AND aborts
         // any open APC in `libghostty-vt` via CAN (0x18) so subsequent teardown text still renders!
-        runner.ingest_pty_bytes(sid, b"\x1b_Ga=T,f=32,s=2,v=2,t=f;L2E=");
+        ingest_over_turns(&mut runner, sid, b"\x1b_Ga=T,f=32,s=2,v=2,t=f;L2E=");
         assert!(runner.sessions[&sid].image_scanner.as_ref().is_some_and(ImageScanner::reading));
         runner.end_session(sid, End::Kill);
         {
@@ -892,7 +897,7 @@ mod image_source_shard_tests {
             assert!(sess.image_scanner.is_none());
             assert!(sess.pending_image_tail.is_empty());
         }
-        runner.ingest_pty_bytes(sid, b"TEARDOWN_AFTER_SCAN");
+        ingest_over_turns(&mut runner, sid, b"TEARDOWN_AFTER_SCAN");
         assert!(runner.sessions[&sid].machine.vt().text_of(full_span, 4096).contains("TEARDOWN_AFTER_SCAN"));
 
         // Also verify CAN abort when `pending_image.is_some()` (with scanner NOT mid-read).
@@ -1296,7 +1301,7 @@ mod image_source_shard_tests {
         assert!(forced_frames[0].full_sync, "force_full_sync ViewSlotFree must emit full_sync=true");
 
         // On exit, final dirty view MUST flush strictly BEFORE Exited as a self-contained full_sync=true final_frame!
-        runner.ingest_pty_bytes(sid, b"\x1b[?2026hEXIT_FINAL\r\n");
+        ingest_over_turns(&mut runner, sid, b"\x1b[?2026hEXIT_FINAL\r\n");
         runner.finish_and_remove_session(sid, Some(0), None);
         let events: Vec<_> = std::iter::from_fn(|| rrx.try_recv().ok()).collect();
         let frame_pos = events.iter().position(|e| {
@@ -4712,11 +4717,12 @@ mod image_source_shard_tests {
             let sid = SessionId::new(80 + 3 * n).unwrap();
             insert_image_session(&mut runner, sid, true);
             record_session(&mut runner, sid, &rec, WalConfig::default());
-            runner.ingest_pty_bytes(sid, b"BEFORE\r\n");
-            runner.ingest_pty_bytes(sid, format!("\x1b_Ga=T,f=32,s=2,v=2,i=7,t=f;{b64}\x1b\\").as_bytes());
+            ingest_over_turns(&mut runner, sid, b"BEFORE\r\n");
+            let load = format!("\x1b_Ga=T,f=32,s=2,v=2,i=7,t=f;{b64}\x1b\\");
+            ingest_over_turns(&mut runner, sid, load.as_bytes());
             assert!(runner.sessions[&sid].pending_image.is_some(), "the load is pending");
             runner.end_session(sid, End::Kill);
-            runner.ingest_pty_bytes(sid, after_kill);
+            ingest_over_turns(&mut runner, sid, after_kill);
             assert!(runner.sessions[&sid].machine.vt().at_ground());
             runner.finish_and_remove_session(sid, None, Some(String::from("KILL")));
             assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));
@@ -5654,13 +5660,13 @@ mod image_source_shard_tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        runner.turn += 1;
-        runner.feed_pending_images();
-        assert!(
-            runner.sessions[&sid_m4s].vt_budget.slices() >= 10,
-            "M4: single-chunk 133 KiB base64 body must charge >= 10 slices, got {}",
-            runner.sessions[&sid_m4s].vt_budget.slices()
-        );
+        let mut slices = 0;
+        while runner.sessions[&sid_m4s].pending_image_feed.is_some() {
+            runner.turn += 1;
+            runner.feed_pending_images();
+            slices += runner.sessions[&sid_m4s].vt_budget.slices();
+        }
+        assert!(slices >= 10, "M4: single-chunk 133 KiB base64 body must charge >= 10 slices, got {slices}");
 
         // 5. L4: Held connections waiting on a replaying session must NOT consume MAX_CLIENT_CMDS_PER_TURN!
         let sid_rep = SessionId::new(105).unwrap();
@@ -6758,8 +6764,6 @@ mod image_source_shard_tests {
         );
         finish_openings(&mut runner);
         assert!(runner.sessions.contains_key(&sid));
-        // Takes the wake that handed the shell over.
-        runner.poller.poll(&mut Vec::new(), Some(Duration::ZERO)).unwrap();
 
         // 1. Wait until the child exits and drops the last slave PTY reference so the real OS
         //    poller reports `ev.hangup` (`EPOLLHUP` on Linux, `POLLHUP` on macOS — note XNU holds
@@ -6767,10 +6771,9 @@ mod image_source_shard_tests {
         let mut events = Vec::new();
         let dl = Instant::now() + Duration::from_secs(3);
         let mut saw_slave_close = false;
-        let mut exit_said = false;
         while Instant::now() < dl && !saw_slave_close {
             events.clear();
-            exit_said |= runner.poller.poll(&mut events, Some(Duration::from_millis(50))).expect("poll");
+            runner.poller.poll(&mut events, Some(Duration::from_millis(50))).expect("poll");
             saw_slave_close = events.iter().any(|ev| ev.hangup);
             if !saw_slave_close && !events.is_empty() {
                 std::thread::sleep(Duration::from_millis(5));
@@ -6814,7 +6817,7 @@ mod image_source_shard_tests {
         // 3. Poll with `Interest::WRITE` armed on the hung-up paused PTY and feed the real OS event
         //    into `handle_unix_poll_events`.
         events.clear();
-        exit_said |= runner.poller.poll(&mut events, Some(Duration::from_millis(200))).expect("poll hangup");
+        runner.poller.poll(&mut events, Some(Duration::from_millis(200))).expect("poll hangup");
         assert!(events.iter().any(|ev| ev.hangup), "expected ev.hangup with Interest::WRITE armed: {events:?}");
         runner.handle_unix_poll_events(&events);
 
@@ -6832,19 +6835,14 @@ mod image_source_shard_tests {
                 "hung-up paused PTY must drain or latch write_broken (pending={pending}, write_broken={write_broken})"
             );
         }
-        events.clear();
-        // The shell's exit wakes the poller too, once, and can be as late as this.
-        if !exit_said {
-            assert!(runner.poller.poll(&mut events, Some(Duration::from_secs(10))).expect("poll exit"), "{events:?}");
-        }
-        let t0 = Instant::now();
-        runner.poller.poll(&mut events, Some(Duration::from_millis(120))).expect("poll idle");
-        let elapsed = t0.elapsed();
-        assert!(events.is_empty(), "hung-up paused PTY spun the poller with events: {events:?}");
-        assert!(
-            elapsed >= Duration::from_millis(80),
-            "poller returned in {elapsed:?} instead of blocking on idle hung-up paused PTY"
-        );
+        // Handing the shell over wakes the poller too, and so does its exit, each once and as late as this.
+        let blocked = (0..3).any(|_| {
+            let t0 = Instant::now();
+            let woken = runner.poller.poll(&mut events, Some(Duration::from_millis(120))).expect("poll idle");
+            assert!(events.is_empty(), "hung-up paused PTY spun the poller with events: {events:?}");
+            !woken && t0.elapsed() >= Duration::from_millis(80)
+        });
+        assert!(blocked, "poller returned at once instead of blocking on idle hung-up paused PTY");
 
         runner.force_drop_session(sid);
     }

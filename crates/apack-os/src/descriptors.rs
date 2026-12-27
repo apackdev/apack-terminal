@@ -1,6 +1,7 @@
 //! The broker's file descriptors: how many it may open, and that a shell inherits none of them.
 
 use std::io;
+use std::ops::Range;
 use std::os::fd::RawFd;
 use std::sync::OnceLock;
 
@@ -71,9 +72,7 @@ impl ChildDescriptors {
     ///
     /// Runs in a forked child of a threaded process: system calls only, no allocation and no lock.
     pub(crate) fn apply(&self) -> io::Result<()> {
-        if !mark_range_close_on_exec() {
-            mark_close_on_exec(3, self.end);
-        }
+        mark_close_on_exec(left_to_mark(mark_range_close_on_exec(), self.end));
         if let Some(limit) = &self.limit {
             // SAFETY: `limit` is an initialized `rlimit`, which `setrlimit` only reads.
             if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, limit) } != 0 {
@@ -96,10 +95,14 @@ fn mark_range_close_on_exec() -> bool {
     false
 }
 
-/// Marks the descriptors from `first` up to `end` close-on-exec, one by one. Those not open are skipped by
-/// the kernel (`EBADF`).
-fn mark_close_on_exec(first: RawFd, end: RawFd) {
-    for fd in first..end {
+/// The descriptors to mark one by one: none if one call has `marked_all`, and those from 3 up to `end` if not.
+fn left_to_mark(marked_all: bool, end: RawFd) -> Range<RawFd> {
+    if marked_all { end..end } else { 3..end }
+}
+
+/// Marks each of `fds` close-on-exec. Those not open are skipped by the kernel (`EBADF`).
+fn mark_close_on_exec(fds: Range<RawFd>) {
+    for fd in fds {
         // SAFETY: `F_SETFD` sets a flag of the descriptor and touches no memory.
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
@@ -127,6 +130,12 @@ mod tests {
     }
 
     #[test]
+    fn what_one_call_has_not_marked_is_left_from_the_first_after_the_terminal() {
+        assert_eq!(left_to_mark(false, 256), 3..256);
+        assert!(left_to_mark(true, 256).is_empty());
+    }
+
+    #[test]
     fn descriptors_in_the_range_are_marked_and_the_others_are_not() {
         /// A copy of `/dev/null` without the close-on-exec flag, at the lowest free number from `min`
         fn inheritable(null: &std::fs::File, min: RawFd) -> OwnedFd {
@@ -146,7 +155,7 @@ mod tests {
         let fds: Vec<OwnedFd> = (0..4).map(|_| inheritable(&null, 100)).collect();
         assert!(fds.iter().all(|fd| !marked(fd)), "duplicated without the flag");
         let end = fds[3].as_raw_fd();
-        mark_close_on_exec(fds[1].as_raw_fd(), end);
+        mark_close_on_exec(fds[1].as_raw_fd()..end);
         assert_eq!(fds.iter().map(marked).collect::<Vec<_>>(), [false, true, true, false]);
 
         #[cfg(target_os = "linux")]

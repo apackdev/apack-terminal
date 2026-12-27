@@ -368,12 +368,15 @@ fn a_session_ended_during_its_restore_leaves_its_recording_alone() {
     runner.run_tier2(TimestampMs::from_millis(1));
     assert_eq!(told(&rx), [], "it was recorded from the start");
     assert!(runner.sessions[&sid].replay.is_some());
+    // Without it the session waits, however soon its shell has gone.
+    let mut shell = runner.sessions.get_mut(&sid).unwrap().child.take().unwrap();
     runner.end_session(sid, End::Kill);
     assert_eq!(runner.sessions[&sid].summary().recording, RecordingState::Off);
     assert!(runner.sessions[&sid].replay.is_none());
     assert!(!runner.sessions[&sid].pending_wal_rollover);
     ingest_over_turns(&mut runner, sid, b"the shell's last words");
     runner.force_drop_session(sid);
+    shell.wait().unwrap();
     assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(20)));
     let reader = WalReader::open(&dir, &runner.shared.wal_registry).unwrap();
     assert_eq!(reader.segments().len(), 1);
