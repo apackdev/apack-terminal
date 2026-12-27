@@ -302,6 +302,26 @@ mod tests {
         assert!(JobGuard::attach(0).is_none());
     }
 
+    /// A broker that is itself ended drops no guard: Windows closes its handles, and that has to do.
+    #[test]
+    fn closing_the_last_handle_of_a_job_ends_its_processes() {
+        let mut child = ReapGuard(
+            std::process::Command::new("ping.exe")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn child"),
+        );
+        let guard = std::mem::ManuallyDrop::new(JobGuard::attach(child.0.id()).expect("attach job via pid"));
+        // SAFETY: the guard, which will not drop, is not used again, and nothing else has its handle.
+        assert_ne!(unsafe { CloseHandle(guard.raw()) }, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while child.0.try_wait().expect("try_wait").is_none() {
+            assert!(std::time::Instant::now() < deadline, "the child outlived its job");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn a_released_tree_lives_on() {
         let mut child = ReapGuard(

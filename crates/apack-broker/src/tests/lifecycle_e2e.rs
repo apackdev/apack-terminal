@@ -653,6 +653,21 @@ fn windows_edge_helpers_and_natural_child_exit() {
     crate::transport_windows::wait_for_win_wake(&cond, Some(Duration::from_secs(2)));
     assert!(t0.elapsed() < Duration::from_millis(500));
     assert!(!*cond.0.lock().unwrap());
+    // Without a time to wait for, it waits until it is woken.
+    let about_to_wake = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let waker = std::thread::spawn({
+        let (cond, about_to_wake) = (Arc::clone(&cond), Arc::clone(&about_to_wake));
+        move || {
+            std::thread::sleep(Duration::from_millis(100));
+            about_to_wake.store(true, std::sync::atomic::Ordering::SeqCst);
+            *cond.0.lock().unwrap() = true;
+            cond.1.notify_one();
+        }
+    });
+    crate::transport_windows::wait_for_win_wake(&cond, None);
+    assert!(about_to_wake.load(std::sync::atomic::Ordering::SeqCst), "nothing had woken it");
+    waker.join().unwrap();
+    assert!(!*cond.0.lock().unwrap());
 
     // 2. wait_for_win_mailbox returns immediately when `woken == true` and clears `woken`
     let mb = Mutex::new({

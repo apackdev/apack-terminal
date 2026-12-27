@@ -47,6 +47,8 @@ const DIR_OPTIONS: u32 = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SY
 const LEAF_OPTIONS: u32 = FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
 /// Opens a file through a reparse point of its own, as reading its contents takes.
 const CONTENTS_OPTIONS: u32 = FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT;
+/// Fails at a reparse point on the way to what is opened.
+const LEAF_ATTRIBUTES: OBJECT_ATTRIBUTE_FLAGS = OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE;
 
 fn drive_type_allowed(drive_type: u32) -> bool {
     drive_type == DRIVE_FIXED || drive_type == DRIVE_RAMDISK
@@ -130,6 +132,16 @@ fn file_id(file: &File) -> Option<(u32, u32, u32)> {
     Some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
 }
 
+/// Whether a file with these attributes has a reparse point.
+fn has_reparse_point(attributes: u32) -> bool {
+    attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+/// `contents`, if it is open on the same file as `leaf`.
+fn if_same_file(contents: File, leaf: &File) -> Option<File> {
+    (file_id(&contents)? == file_id(leaf)?).then_some(contents)
+}
+
 /// Opens `path` read-only on Windows using handle-relative `NtCreateFile` traversal after verifying
 /// an explicit local fixed/RAM-disk drive root, no link along any hop, and a post-open normalized
 /// DOS disk path.
@@ -174,21 +186,17 @@ pub fn open_file(path: &[u8]) -> Option<File> {
     // From the first such directory on the path is opened in one go, which fails at any link on it.
     let wide: Vec<u16> = rest.join("\\").encode_utf16().collect();
     let root = parent.as_raw_handle() as HANDLE;
-    let leaf = nt_open(root, &wide, FILE_GENERIC_READ, LEAF_OPTIONS, OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE)?;
+    let leaf = nt_open(root, &wide, FILE_GENERIC_READ, LEAF_OPTIONS, LEAF_ATTRIBUTES)?;
     let meta = leaf.metadata().ok()?;
     if !meta.is_file() {
         return None;
     }
-    let file = if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
-        leaf
-    } else {
+    let file = if has_reparse_point(meta.file_attributes()) {
         // Its contents are had only through its reparse point. Opened so, a link put in its place meanwhile
         // would be followed, but to another file.
-        let contents = nt_open(root, &wide, FILE_GENERIC_READ, CONTENTS_OPTIONS, OBJ_CASE_INSENSITIVE)?;
-        if file_id(&contents)? != file_id(&leaf)? {
-            return None;
-        }
-        contents
+        if_same_file(nt_open(root, &wide, FILE_GENERIC_READ, CONTENTS_OPTIONS, OBJ_CASE_INSENSITIVE)?, &leaf)?
+    } else {
+        leaf
     };
     let handle = file.as_raw_handle() as HANDLE;
     // SAFETY: `handle` belongs to `file` which stays open for this call.
@@ -393,6 +401,20 @@ mod tests {
         let id = |path| file_id(&File::open(path).expect("open")).expect("id");
         assert_eq!(id(&a), id(&a));
         assert_ne!(id(&a), id(&b));
+
+        let open = |path| File::open(path).expect("open");
+        assert!(if_same_file(open(&a), &open(&a)).is_some());
+        assert!(if_same_file(open(&b), &open(&a)).is_none(), "another file was put in its place");
+        assert_eq!(CONTENTS_OPTIONS | FILE_OPEN_REPARSE_POINT, LEAF_OPTIONS, "opened alike, but for its reparse point");
+    }
+
+    #[test]
+    fn a_reparse_point_is_told_from_the_other_attributes() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_NORMAL};
+        assert!(!has_reparse_point(FILE_ATTRIBUTE_NORMAL));
+        assert!(!has_reparse_point(FILE_ATTRIBUTE_ARCHIVE));
+        assert!(has_reparse_point(FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(has_reparse_point(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT));
     }
 
     /// A directory that this user may not open, but may go through.
