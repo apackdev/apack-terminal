@@ -21,7 +21,7 @@ const theme: Theme = {
   selectionForeground: 0xffffff,
 }
 
-describe('drawRow & sessionTheme (v2 PackedRow)', () => {
+describe('drawRow & sessionTheme (PackedRow)', () => {
   it('batches contiguous printable ASCII runs and splits cleanly at selection boundaries', () => {
     const r = row(0, 'hello world')
     const plain = drawRow(r, theme)

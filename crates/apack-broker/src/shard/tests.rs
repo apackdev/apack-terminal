@@ -1355,7 +1355,7 @@ mod image_source_shard_tests {
     #[test]
     fn pr5_review_fixes_visual_fallback_sanitization_virtual_blobs_and_multichunk_tf_wal() {
         use apack_proto::types::{CursorShape, CursorState, PackedRow, PackedRun, ViewModes};
-        use apack_wal::{KeyframeV2, SeekSlice, VisualKeyframe, WalConfig, WalReader, WalRecord, WalWorker, WalWriter};
+        use apack_wal::{Keyframe, SeekSlice, VisualKeyframe, WalConfig, WalReader, WalRecord, WalWorker, WalWriter};
 
         // 1. `apply_visual_fallback` (`H1`): hostile C0/C1 escapes in PackedRow.text cannot lock up VT
         //    or disable alt-screen; `col_start` indentation preserved; truncated FLAG_WRAPPED does NOT collapse rows!
@@ -1490,7 +1490,7 @@ mod image_source_shard_tests {
         let slice = SeekSlice {
             segment_id: 1,
             keyframe_at_ms: 0,
-            keyframe: KeyframeV2 { visual, engine: None },
+            keyframe: Keyframe { visual, engine: None },
             tail_records: vec![],
         };
         let store = Arc::new(Mutex::new(ImageStore::default()));
@@ -3328,7 +3328,7 @@ mod image_source_shard_tests {
     }
 
     /// The keyframe a fresh 20x4 session captures, for recordings written by hand.
-    fn blank_keyframe() -> apack_wal::KeyframeV2 {
+    fn blank_keyframe() -> apack_wal::Keyframe {
         let mut cfg = GhosttyConfig::new(GridSize::new(20, 4).unwrap());
         cfg.image_store = Some(Arc::new(Mutex::new(ImageStore::default())));
         let machine = SessionMachine::new(

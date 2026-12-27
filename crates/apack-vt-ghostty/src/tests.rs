@@ -2055,7 +2055,7 @@ fn pr114_round2_scrollback_caps_resize_rollback_and_history_budget() {
     use crate::engine::{cols_aware_batch_rows, commit_resize_state};
     use ghostty_vt_rs_sys as sys;
 
-    // 1. B1: Per-session scrollback byte cap is 256 MiB (matching v1 HISTORY_BYTES) and
+    // 1. B1: Per-session scrollback byte cap is 256 MiB and
     //    `GhosttyEngine::new` clamps oversized `scrollback_lines` cleanly.
     assert_eq!(crate::SCROLLBACK_MAX_BYTES, 256 << 20);
     let mut big_cfg = GhosttyConfig::new(grid(80, 10));
@@ -2687,7 +2687,7 @@ fn audit_b2_the_image_cache_syncs_when_read_not_per_feed() {
     assert_eq!(vt.image_syncs(), before + 1, "and not again until an image changes");
 }
 
-/// Stream 5's `v2_snapshot` fuzz find: a 1.7 KB snapshot whose header makes the decoder ask for
+/// Stream 5's `snapshot` fuzz find: a 1.7 KB snapshot whose header makes the decoder ask for
 /// `malloc(2,942,293,935)`. Whatever a snapshot declares, its decode holds at most
 /// `SNAPSHOT_DECODE_MAX_BYTES` at once, refusing the rest, and the restore fails leaving the
 /// engine as it was; a real snapshot restores within the cap.
@@ -4104,7 +4104,7 @@ fn audit9_vt_png_dim_image_store_unplaced_prune_placement_stride_osc52_and_probe
     // Prove alt-screen image i=77 survived untouched (per-screen cap, no alt-screen blackout!).
     vt_h1.feed(b"\x1b[?47h", &mut ev);
     assert_eq!(vt_h1.images().len(), 1, "primary flood must never prune alt-screen images");
-    // Snapshot + restore preserves deterministic stored-image counter across KeyframeV2.
+    // Snapshot + restore preserves deterministic stored-image counter across Keyframe.
     let snap = vt_h1.export_snapshot(4 << 20).expect("export snapshot");
     let mut vt_restored = mk_vt();
     vt_restored.set_max_stored_images(32);

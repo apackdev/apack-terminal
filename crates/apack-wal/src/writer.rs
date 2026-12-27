@@ -37,7 +37,7 @@ use crate::directory::{
     unless_missing, write_meta_atomic,
 };
 use crate::format::{
-    GapReason, KeyframeV2, MAX_RECORD_PAYLOAD, MAX_SEGMENT_RECORDS, MAX_WAL_TIMESTAMP_MS, RecordingMeta, SegmentFooter,
+    GapReason, Keyframe, MAX_RECORD_PAYLOAD, MAX_SEGMENT_RECORDS, MAX_WAL_TIMESTAMP_MS, RecordingMeta, SegmentFooter,
     WalRecord, encode_framed_record, hash_segment_records, scan_segment,
 };
 use crate::reader::read_sealed_header_and_footer;
@@ -133,7 +133,7 @@ impl WalConfig {
 }
 
 /// Hint returned by [`WalWriter::record_output`] telling the session shard whether to capture a
-/// fresh [`KeyframeV2`] and roll over to a new segment.
+/// fresh [`Keyframe`] and roll over to a new segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RolloverHint {
     /// Active segment is below target size (or VT is not yet at ground).
@@ -734,18 +734,14 @@ impl WalWriter {
     /// Seals any currently active segment, opens a new segment starting with `keyframe` as record 0,
     /// evicts oldest unpinned closed segments to enforce `config.budget_bytes`, and sweeps
     /// unreferenced image blobs.
-    pub fn start_segment_with_keyframe(
-        &mut self,
-        at_ms: u64,
-        keyframe: &KeyframeV2,
-    ) -> Result<EvictionReport, WalError> {
+    pub fn start_segment_with_keyframe(&mut self, at_ms: u64, keyframe: &Keyframe) -> Result<EvictionReport, WalError> {
         self.start_segment_with_keyframe_capped(at_ms, keyframe, MAX_SEGMENT_FILE_BYTES)
     }
 
     pub(crate) fn start_segment_with_keyframe_capped(
         &mut self,
         at_ms: u64,
-        keyframe: &KeyframeV2,
+        keyframe: &Keyframe,
         max_file_bytes: u64,
     ) -> Result<EvictionReport, WalError> {
         self.start_segment_with_keyframe_and_blobs_capped(at_ms, keyframe, &[], max_file_bytes)
@@ -758,7 +754,7 @@ impl WalWriter {
     pub(crate) fn start_segment_with_keyframe_and_blobs_capped(
         &mut self,
         at_ms: u64,
-        keyframe: &KeyframeV2,
+        keyframe: &Keyframe,
         blobs: &[WalBlob],
         max_file_bytes: u64,
     ) -> Result<(EvictionReport, Vec<BlobHash>), WalError> {
@@ -1186,7 +1182,7 @@ impl WalWriter {
 pub(crate) type CommandQueue = VecDeque<(usize, WorkerCmd)>;
 
 pub(crate) enum WorkerCmd {
-    StartSegment { seq: u64, at_ms: u64, keyframe: Box<KeyframeV2>, blobs: Vec<WalBlob> },
+    StartSegment { seq: u64, at_ms: u64, keyframe: Box<Keyframe>, blobs: Vec<WalBlob> },
     Output { at_ms: u64, bytes: Vec<u8>, vt_at_ground: bool },
     Resize { at_ms: u64, size: GridSize, cell_px: CellPx },
     Marks { at_ms: u64, key: Option<MarksKey>, last_seq: u64 },
@@ -1731,7 +1727,7 @@ impl WalHandle {
     /// (`!closed && control_queued < MAX_CONTROL_QUEUE_LEN && queued_bytes <= max_backlog`),
     /// matching [`Self::can_accept_segment`] 1:1 and charging `queued_bytes` so total peak memory
     /// stays bounded by `max_backlog + max_keyframe_bytes`.
-    pub fn start_segment(&self, at_ms: u64, keyframe: KeyframeV2) -> bool {
+    pub fn start_segment(&self, at_ms: u64, keyframe: Keyframe) -> bool {
         self.start_segment_with_blobs(at_ms, keyframe, Vec::new())
     }
 
@@ -1741,7 +1737,7 @@ impl WalHandle {
     pub fn start_segment_with_blobs(
         &self,
         at_ms: u64,
-        keyframe: KeyframeV2,
+        keyframe: Keyframe,
         blobs: Vec<(ImageEncoding, Vec<u8>)>,
     ) -> bool {
         !self.waits_to_retry() && self.enqueue_segment(at_ms, keyframe, blobs, self.max_backlog)
@@ -1752,7 +1748,7 @@ impl WalHandle {
     /// `> max_backlog_bytes` image blob to commit its final keyframe before sealing without
     /// blocking the shard thread. A failed recording is tried once more with it, whenever the next
     /// attempt was due.
-    pub fn start_segment_on_close(&self, at_ms: u64, keyframe: KeyframeV2) -> bool {
+    pub fn start_segment_on_close(&self, at_ms: u64, keyframe: Keyframe) -> bool {
         self.start_segment_on_close_with_blobs(at_ms, keyframe, Vec::new())
     }
 
@@ -1761,7 +1757,7 @@ impl WalHandle {
     pub fn start_segment_on_close_with_blobs(
         &self,
         at_ms: u64,
-        keyframe: KeyframeV2,
+        keyframe: Keyframe,
         blobs: Vec<(ImageEncoding, Vec<u8>)>,
     ) -> bool {
         self.enqueue_segment(at_ms, keyframe, blobs, usize::MAX)
@@ -1770,7 +1766,7 @@ impl WalHandle {
     fn enqueue_segment(
         &self,
         at_ms: u64,
-        keyframe: KeyframeV2,
+        keyframe: Keyframe,
         blobs: Vec<(ImageEncoding, Vec<u8>)>,
         backlog_limit: usize,
     ) -> bool {

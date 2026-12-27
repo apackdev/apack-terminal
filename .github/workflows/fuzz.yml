@@ -112,12 +112,12 @@ jobs:
             seed_args+=("seeds/$TARGET")
           fi
           # A target that builds a real engine per input grows ASan's own memory on Linux, ~19 KiB an input for
-          # `v2_snapshot` and ~1.5 KiB for `v2_vt` (plain builds stay flat; see `xtask/src/fuzz_smoke.rs`). Those run
+          # `snapshot` and ~1.5 KiB for `vt` (plain builds stay flat; see `xtask/src/fuzz_smoke.rs`). Those run
           # in bounded per-process chunks sharing one corpus, so that memory is given back between chunks instead of
           # reaching libFuzzer's 2 GiB RSS limit. The others run as one process (`-runs=-1` is no bound).
           case "$TARGET" in
-            v2_snapshot) runs=20000 ;;
-            v2_vt | v2_kitty_apc) runs=400000 ;;
+            snapshot) runs=20000 ;;
+            vt | kitty_apc) runs=400000 ;;
             *) runs=-1 ;;
           esac
           deadline=$((SECONDS + FUZZ_SECONDS))

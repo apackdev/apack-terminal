@@ -1,7 +1,7 @@
-# Benchmarks — apack-terminal v2
+# Benchmarks — apack-terminal
 
 `apack-terminal` ships a zero-external-dependency, reproducible release benchmark harness
-(`benches/v2_bench.rs`) invoked via `cargo xtask bench`. It measures the five core hot paths end-to-end
+(`benches/suite.rs`) invoked via `cargo xtask bench`. It measures the five core hot paths end-to-end
 against real `libghostty-vt`, real OS PTYs, real segmented WAL files, and a real isolated broker process.
 
 ## Running the Suite
@@ -26,7 +26,7 @@ Browser-side Canvas 2D vs WebGL2 glyph atlas timing lives separately in `view/be
 ## Baseline Results
 
 Measured on **Apple M1 Pro (10 cores), macOS 26.3.1 (`aarch64`), `rustc 1.99.1`, `--release`** on the
-`v2` integration branch (`c3d0aab` + `v2_bench`). The WAL figures (section 4) are from the same machine on a
+branch the broker was built on (`c3d0aab` and this harness). The WAL figures (section 4) are from the same machine on a
 later build, the review fixes on top of `ac12bf0`: the middle one of five runs, with other work going on.
 
 ### 1. Sustained PTY Flood Throughput & Peak Broker RSS (`pty_flood`)
@@ -96,7 +96,7 @@ and re-measures full-scrollback search on the compressed cold scrollback.
 
 Streams **`8.0 MiB`** (`2,048 × 4 KiB` CRC32C-framed records) into a segmented `WalWriter`
 (`segment_target_bytes = 512 KiB`, `budget_bytes = 64 MiB`) and into a terminal, as a session does, so each
-dual-layer `KeyframeV2` (`VisualKeyframe` + `GhosttyEngine::export_keyframe`) carries the history so far, up to
+dual-layer `Keyframe` (`VisualKeyframe` + `GhosttyEngine::export_keyframe`) carries the history so far, up to
 `2.2 MiB` of it. Every one of the `16` segment rollovers captures one and runs `sync_data()` + footer seal +
 directory sync. It then times footer-indexed `WalReader::open` and `64`
 evenly distributed `WalReader::records_for_moment(at_ms)` seeks across the entire recording span.
@@ -104,7 +104,7 @@ evenly distributed `WalReader::records_for_moment(at_ms)` seeks across the entir
 | Metric (`8.0 MiB`, `2,048` records, `16` rollovers) | Measured Baseline |
 | --- | ---: |
 | Streaming CRC32C-framed write throughput | **`95.5 MiB/s`** (`24,457 records/s`) |
-| Segment rollover + `KeyframeV2` + `sync_data` (p50 / p95 / max) | `17.85 ms` / `21.14 ms` / `21.94 ms` |
+| Segment rollover + `Keyframe` + `sync_data` (p50 / p95 / max) | `17.85 ms` / `21.14 ms` / `21.94 ms` |
 | Footer-indexed `WalReader::open` (all 17 segments) | **`2.74 ms`** |
 | Seek-to-timestamp `records_for_moment` (p50 / p95 / p99 / max) | **`3.88 ms` / `4.11 ms` / `4.19 ms` / `4.22 ms`** |
 

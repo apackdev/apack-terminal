@@ -101,7 +101,7 @@ export interface GlyphRun {
 /**
  * One row as things to draw, in cells: a painter multiplies by the size of a cell.
  *
- * Built directly from v2 `PackedRow` flat typed arrays with zero per-cell intermediate objects.
+ * Built directly from `PackedRow` flat typed arrays with zero per-cell intermediate objects.
  */
 export interface RowDrawing {
   /** Runs of cells with a background of their own; cells with the default are not listed */
@@ -175,7 +175,7 @@ interface OrderedHighlight {
 }
 
 /**
- * Converts a v2 `PackedRow` into a painter-ready `RowDrawing`, preserving run-batched printable
+ * Converts a `PackedRow` into a painter-ready `RowDrawing`, preserving run-batched printable
  * ASCII spans wherever style, selection, and WCAG highlight backgrounds are uniform.
  */
 export function drawRow(

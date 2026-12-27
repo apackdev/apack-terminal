@@ -1,7 +1,7 @@
 //! Reproducible release benchmark runner (`cargo xtask bench`).
 //!
 //! Builds the release `apack-terminal` broker binary first so the PTY flood benchmark measures an
-//! isolated broker subprocess RSS without test-harness overhead, then executes `benches/v2_bench.rs`
+//! isolated broker subprocess RSS without test-harness overhead, then executes `benches/suite.rs`
 //! under `--release`.
 
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ fn target_dir(root: &Path) -> PathBuf {
     }
 }
 
-/// Builds the release broker binary and runs the `v2_bench` harness, forwarding `args`.
+/// Builds the release broker binary and runs the `suite` harness, forwarding `args`.
 pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let build = Command::new(env!("CARGO"))
         .args(["build", "--locked", "--release", "--bin", "apack-terminal"])
@@ -35,14 +35,14 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     }
 
     let mut cmd = Command::new(env!("CARGO"));
-    cmd.args(["bench", "--locked", "--bench", "v2_bench", "--"])
+    cmd.args(["bench", "--locked", "--bench", "suite", "--"])
         .args(args)
         .env("APACK_TERMINAL_BIN", &bin_path)
         .current_dir(root);
 
-    let status = cmd.status().map_err(|e| format!("failed to run cargo bench --bench v2_bench: {e}"))?;
+    let status = cmd.status().map_err(|e| format!("failed to run cargo bench --bench suite: {e}"))?;
     if !status.success() {
-        return Err(format!("v2_bench exited with status {status}"));
+        return Err(format!("suite exited with status {status}"));
     }
     Ok(())
 }

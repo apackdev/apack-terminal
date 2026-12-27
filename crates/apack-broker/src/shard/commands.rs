@@ -245,7 +245,7 @@ impl ShardRunner {
             replay,
         };
 
-        // Persist any restored image blobs BEFORE starting segment 0's KeyframeV2 via the unified
+        // Persist any restored image blobs BEFORE starting segment 0's Keyframe via the unified
         // blob-gated rollover path (deferring cleanly if large restored blobs fill WAL backlog).
         if live_sess.wal.is_some() {
             live_sess.pending_wal_rollover = true;

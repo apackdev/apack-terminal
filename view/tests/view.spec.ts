@@ -1,4 +1,4 @@
-// TerminalView v2 lifecycle: ViewportHint, setVisible(false) pause, incremental SearchWatch,
+// TerminalView lifecycle: ViewportHint, setVisible(false) pause, incremental SearchWatch,
 // blinking cursor/text on TestClock, CommandRecord gutter marks & jumping, and numeric cache keys.
 import { beforeEach, describe, expect, it } from 'vitest'
 import { BLINK_MS, PackedStyleFlag, type CommandRecord } from '../src/index.ts'
@@ -11,7 +11,7 @@ import { mountedView, settled } from './_view.ts'
 
 beforeEach(() => installFrames())
 
-describe('TerminalView v2 core lifecycle', () => {
+describe('TerminalView core lifecycle', () => {
   it('sends declarative ViewportHint on fit/focus/visibility and pauses paints when hidden', () => {
     const source = new FakeSource()
     const { view, host, painted, painter } = mountedView({}, source)

@@ -132,11 +132,11 @@ pub(crate) unsafe fn read_decoder_u32(decoder: sys::SnapshotDecoder, key: Decode
 }
 
 /// Ends the engine's trailer on a snapshot ([`KittyTrailer`]).
-const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX3\0";
+const KITTY_TRAILER_MAGIC: [u8; 8] = *b"APKKTX\0\0";
 
 /// Fixed footer bytes of [`KittyTrailer`]: preceded by `stored_id_lens[0] + stored_id_lens[1]`
 /// little-endian `u32` explicit stored-image IDs so both screens' exact `stored_image_ids` sets
-/// round-trip bit-for-bit deterministically across `KeyframeV2` snapshot/restore.
+/// round-trip bit-for-bit deterministically across `Keyframe` snapshot/restore.
 ///
 /// Footer layout: `bytes` (`2 × u64` LE), 6-bit flags (`abort_pending[0..2]` in bits `0..=1`,
 /// `in_chunked_transmit[0..2]` in bits `2..=3`, `chunked_saw_frame[0..2]` in bits `4..=5`; valid

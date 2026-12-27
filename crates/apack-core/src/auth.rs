@@ -12,8 +12,8 @@ use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 
-const CLIENT_DOMAIN: &[u8] = b"apack-v2-client";
-const SERVER_DOMAIN: &[u8] = b"apack-v2-server";
+const CLIENT_DOMAIN: &[u8] = b"apack-client";
+const SERVER_DOMAIN: &[u8] = b"apack-server";
 
 /// 32-byte shared HMAC authentication secret with redacted [`fmt::Debug`] and constant-time equality.
 #[derive(Clone, Eq)]

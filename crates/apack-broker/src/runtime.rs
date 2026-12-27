@@ -14,7 +14,7 @@ use apack_os::transport::{
 use crate::config::BrokerConfig;
 use crate::transport_loop::{ReactorWake, run_control_reactor};
 
-/// Bound v2 terminal broker ready to run on the current thread or spawn onto a background thread.
+/// Bound terminal broker ready to run on the current thread or spawn onto a background thread.
 pub struct BrokerServer {
     config: BrokerConfig,
     listener: Listener,

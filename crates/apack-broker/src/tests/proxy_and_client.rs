@@ -1332,7 +1332,7 @@ impl Write for HalfClosableProxyClient {
 }
 
 /// Audit M3 through `proxy`: stdin EOF (which the proxy turns into `FIN`) right after a `Wait`
-/// still gets the `Wait` answer on stdout, as v1 did.
+/// still gets the `Wait` answer on stdout.
 #[test]
 fn audit_m3_proxy_stdin_eof_after_wait_still_gets_the_answer() {
     let tmp = tempdir().unwrap();
@@ -1377,7 +1377,7 @@ fn audit_m3_proxy_stdin_eof_after_wait_still_gets_the_answer() {
 
 /// Audit LOW (`audit_proxy_exit_status_when_never_answered`): a proxy whose broker accepts and hangs
 /// up without ever answering (on the first connection and on the reconnect) reports a failure, so
-/// `apack-terminal proxy` exits non-zero as v1 did; one that was asked nothing still succeeds.
+/// `apack-terminal proxy` exits non-zero; one that was asked nothing still succeeds.
 #[cfg(unix)]
 #[test]
 fn audit_low_proxy_fails_when_the_broker_never_answers() {

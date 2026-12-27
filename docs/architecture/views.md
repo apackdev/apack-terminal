@@ -1,4 +1,4 @@
-# Views & Rendering — apack-terminal v2
+# Views & Rendering — apack-terminal
 
 `@apackdev/terminal-view` (`view/`) is a zero-VT TypeScript terminal renderer driven exclusively by
 coalesced differential `FrameUpdate` messages from the broker's `libghostty-vt` core.
@@ -102,7 +102,7 @@ PTY bytes ─▶ GhosttyEngine (broker shard) ─▶ SessionMachine (dirty diff)
                                      cursor, modes, palette, images_gen,
                                      epoch, full_sync)
                                                     ▼
-                    TerminalView ◀── BrokerSessionSource ◀── TerminalClient (v2 wire)
+                    TerminalView ◀── BrokerSessionSource ◀── TerminalClient (wire)
                          │
             ┌────────────┴────────────┐
             ▼                         ▼

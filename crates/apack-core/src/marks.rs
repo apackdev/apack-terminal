@@ -179,7 +179,7 @@ impl MarksTracker {
         }
     }
 
-    /// Restores tracker state transactionally from a WAL [`KeyframeV2`](apack_wal) snapshot.
+    /// Restores tracker state transactionally from a WAL [`Keyframe`](apack_wal) snapshot.
     ///
     /// Historical commands have no places: the anchors a keyframe's line numbers came from were the
     /// recorded engine's, and a restored VT numbers its lines afresh.
@@ -771,7 +771,7 @@ fn to_32(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Percent-decodes `%XX` escapes in OSC 633 fields (matching v1 `master:src/markers.rs`), leaving
+/// Percent-decodes `%XX` escapes in OSC 633 fields, leaving
 /// stray `%` and all backslashes verbatim so Windows paths (`\\server\share`, `C:\temp\x41`) are
 /// never mangled.
 fn unescape_osc633(raw: &str) -> String {

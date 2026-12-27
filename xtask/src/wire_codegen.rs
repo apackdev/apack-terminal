@@ -2933,7 +2933,7 @@ fn render_messages_ts() -> String {
 
     let mut out = String::from(GENERATED_HEADER);
     out.push_str(
-        "/**\n * Complete v2 wire message definitions and encoders/decoders generated directly from\n * `crates/apack-proto/src/messages.rs`.\n */\n",
+        "/**\n * Complete wire message definitions and encoders/decoders generated directly from\n * `crates/apack-proto/src/messages.rs`.\n */\n",
     );
 
     // Imports from `./constants.ts`.
@@ -3526,7 +3526,7 @@ mod tests {
         };
 
         let all_client: Vec<ClientMsg> = vec![
-            ClientMsg::Hello { protocol_version: 2, client_nonce: [0; 32], client_name: String::new() },
+            ClientMsg::Hello { protocol_version: 1, client_nonce: [0; 32], client_name: String::new() },
             ClientMsg::AuthProof { hmac: [0; 32] },
             ClientMsg::AcquireLease { kind: LeaseKind::BrokerImmediate },
             ClientMsg::ReleaseLease { lease_id: 1 },
@@ -3607,7 +3607,7 @@ mod tests {
 
         let all_broker: Vec<BrokerMsg> = vec![
             BrokerMsg::HelloOk {
-                protocol_version: 2,
+                protocol_version: 1,
                 auth_required: false,
                 server_nonce: [0; 32],
                 word_delimiters: String::new(),

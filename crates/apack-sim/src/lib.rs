@@ -1,4 +1,4 @@
-//! Deterministic sans-IO simulation harness for `apack-terminal` v2.
+//! Deterministic sans-IO simulation harness for `apack-terminal`.
 //!
 //! Connects simulated clients, [`apack_core::broker::BrokerCore`], and
 //! [`apack_core::session::SessionMachine`] backed by [`mock_vt::MockVt`] over virtual time and

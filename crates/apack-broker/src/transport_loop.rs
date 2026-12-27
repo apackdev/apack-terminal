@@ -257,7 +257,7 @@ pub(crate) fn shard_join_deadline(now: Instant) -> Instant {
 /// Returns `true` when the start grace should end the broker: no lifecycle client ever completed
 /// its handshake, the grace has passed, and no connection is open or draining. A client that
 /// connected within the grace (still handshaking, or an `inspect` mid-request) keeps the broker
-/// up until its connection closes, as v1 judged the grace on accept.
+/// up until its connection closes: the grace is judged on accept.
 pub(crate) fn start_grace_expired(ever_connected: bool, grace_passed: bool, no_connections: bool) -> bool {
     !ever_connected && grace_passed && no_connections
 }

@@ -1,4 +1,4 @@
-# The workspace: modular sans-IO v2 crates plus the shipped `apack-terminal` broker binary and
+# The workspace: modular sans-IO crates plus the shipped `apack-terminal` broker binary and
 # repository `xtask` automation (`cargo xtask <task>`).
 [workspace]
 members = [
@@ -34,7 +34,7 @@ apack-wal = { path = "crates/apack-wal" }
 tempfile = "3.27.0"
 
 [[bench]]
-name = "v2_bench"
+name = "suite"
 harness = false
 
 # **The PNG decoder, memchr and SHA-256 are built optimised in debug/test builds too**: they are pure

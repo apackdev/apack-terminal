@@ -1,4 +1,4 @@
-//! Operating-system drivers for `apack-terminal` v2.
+//! Operating-system drivers for `apack-terminal`.
 //!
 //! This crate isolates all platform-specific OS interactions behind narrow, safety-typed boundaries
 //! so `apack-core` remains 100% sans-IO and deterministic:
@@ -108,7 +108,7 @@ impl OsError {
         Self::Io { context, source }
     }
 
-    /// Maps this OS error to the closest v2 protocol [`ErrorCode`].
+    /// Maps this OS error to the closest protocol [`ErrorCode`].
     pub fn error_code(&self) -> ErrorCode {
         match self {
             Self::Unsupported(_) => ErrorCode::Unsupported,

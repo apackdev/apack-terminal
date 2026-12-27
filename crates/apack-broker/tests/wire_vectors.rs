@@ -1,7 +1,7 @@
-//! Golden v2 wire & mutual-HMAC test vectors shared with `@apackdev/terminal-view`.
+//! Golden wire & mutual-HMAC test vectors shared with `@apackdev/terminal-view`.
 //!
-//! Run `UPDATE_VECTORS=1 cargo test -p apack-broker --test wire_vectors_v2` to regenerate
-//! `node/wire-vectors-v2.json`; normal test runs verify that the committed vectors match
+//! Run `UPDATE_VECTORS=1 cargo test -p apack-broker --test wire_vectors` to regenerate
+//! `node/wire-vectors.json`; normal test runs verify that the committed vectors match
 //! `apack-proto` and `apack-core::auth` byte-for-byte.
 
 use std::borrow::Cow;
@@ -23,7 +23,7 @@ use apack_proto::types::{
 };
 use apack_proto::{FIN_FRAME, PROTOCOL_VERSION};
 
-#[path = "wire_vectors_v2/value.rs"]
+#[path = "wire_vectors/value.rs"]
 mod value;
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -165,7 +165,7 @@ fn build_base_client_vectors() -> Vec<ClientVector> {
             msg: ClientMsg::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 client_nonce: [0x11; 32],
-                client_name: String::from("terminal-view-v2"),
+                client_name: String::from("terminal-view"),
             },
         },
         ClientVector {
@@ -1190,7 +1190,7 @@ fn build_broker_vectors() -> Vec<BrokerVector> {
         "hello_ok_no_auth".into(),
         ctl,
         BrokerMsg::HelloOk {
-            protocol_version: 2,
+            protocol_version: 1,
             auth_required: false,
             server_nonce: [0x55; 32],
             word_delimiters: String::from(" "),
@@ -1606,23 +1606,22 @@ fn generate_vectors_json() -> (String, value::Coverage) {
 }
 
 #[test]
-fn golden_wire_vectors_v2_match_committed_file() {
+fn golden_wire_vectors_match_committed_file() {
     let (generated, _) = generate_vectors_json();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
-    let path = root.join("node").join("wire-vectors-v2.json");
+    let path = root.join("node").join("wire-vectors.json");
 
     if std::env::var_os("UPDATE_VECTORS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        std::fs::write(&path, &generated).expect("write node/wire-vectors-v2.json");
+        std::fs::write(&path, &generated).expect("write node/wire-vectors.json");
         return;
     }
 
-    let committed = std::fs::read_to_string(&path).expect(
-        "node/wire-vectors-v2.json missing; run UPDATE_VECTORS=1 cargo test -p apack-broker --test wire_vectors_v2",
-    );
+    let committed = std::fs::read_to_string(&path)
+        .expect("node/wire-vectors.json missing; run UPDATE_VECTORS=1 cargo test -p apack-broker --test wire_vectors");
     let committed_norm = committed.replace("\r\n", "\n");
     assert_eq!(
         committed_norm, generated,
-        "node/wire-vectors-v2.json drifted from apack-proto; regenerate with UPDATE_VECTORS=1 cargo test -p apack-broker --test wire_vectors_v2"
+        "node/wire-vectors.json drifted from apack-proto; regenerate with UPDATE_VECTORS=1 cargo test -p apack-broker --test wire_vectors"
     );
 }
 

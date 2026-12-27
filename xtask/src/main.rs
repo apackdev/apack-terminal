@@ -1,7 +1,7 @@
 //! The repository's own tasks, run as `cargo xtask <task>`:
 //!
-//! - `generate`: regenerates `view/src/wire/{constants,types,messages}.ts` and `node/wire-vectors-v2.json` from `apack-proto` and `apack-core`.
-//! - `check-generated`: fails when committed generated TS wire files or `node/wire-vectors-v2.json` differ from what `generate` writes.
+//! - `generate`: regenerates `view/src/wire/{constants,types,messages}.ts` and `node/wire-vectors.json` from `apack-proto` and `apack-core`.
+//! - `check-generated`: fails when committed generated TS wire files or `node/wire-vectors.json` differ from what `generate` writes.
 //! - `notices`: writes the release binaries' third-party notices, `THIRD-PARTY-NOTICES` and
 //!   `COPYRIGHT-rust-library.html`, at the repository's root (`src/notices.rs`).
 //! - `check-notices`: fails when what `notices` would write differs from what is committed.
@@ -17,7 +17,7 @@
 //! - `pre-push`: the checks CI runs on a change that this platform can run, the change's mutants included,
 //!   cheapest first, stopping at the first that fails: what to run before a push. Not the libFuzzer smoke,
 //!   the AddressSanitizer suite, the browser end-to-end suite, or another platform's suite and clippy.
-//! - `bench`: builds the release broker binary and runs the reproducible `v2_bench` suite.
+//! - `bench`: builds the release broker binary and runs the reproducible `suite` suite.
 //! - `fuzz-smoke`: replays committed fuzz seed corpora and runs a bounded nightly libFuzzer smoke check.
 //! - `vt-prebuilt`: fetches and verifies the prebuilt `libghostty-vt` archive `ghostty-vt-rs-sys` links, so the
 //!   build itself reaches no network.

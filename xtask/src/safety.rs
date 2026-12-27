@@ -4945,7 +4945,7 @@ mod tests {
         // Must accept legitimate repo `#[path = "..."]` pointing to `.rs` files inside ROOTS.
         for (rel_path, src) in [
             ("tests/fuzz_corpus.rs", "#[path = \"../fuzz/src/harnesses.rs\"]\nmod harnesses;\n"),
-            ("crates/apack-broker/tests/wire_vectors_v2.rs", "#[path = \"wire_vectors_v2/value.rs\"]\nmod value;\n"),
+            ("crates/apack-broker/tests/wire_vectors.rs", "#[path = \"wire_vectors/value.rs\"]\nmod value;\n"),
             ("src/lib.rs", "#[cfg_attr(unix, path = \"unix_impl.rs\")]\nmod platform;\nstruct S;\n"),
         ] {
             let (count, missing) = check_file_source_at(src, Path::new(rel_path)).expect("parse valid path test");

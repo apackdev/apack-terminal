@@ -1,7 +1,7 @@
-//! Reproducible throughput, latency, memory, and flood benchmark suite for `apack-terminal` v2.
+//! Reproducible throughput, latency, memory, and flood benchmark suite for `apack-terminal`.
 //!
 //! Run via `cargo xtask bench` (builds the release `apack-terminal` binary first so `pty_flood`
-//! measures an isolated broker subprocess RSS) or directly via `cargo bench --bench v2_bench`.
+//! measures an isolated broker subprocess RSS) or directly via `cargo bench --bench suite`.
 //!
 //! Supported flags:
 //! - `--filter <substr>`: run only benchmarks whose name contains `<substr>`.
@@ -33,7 +33,7 @@ use apack_proto::types::{
 };
 use apack_vt_ghostty::{GhosttyConfig, GhosttyEngine};
 use apack_wal::{
-    EngineCheckpoint, KeyframeV2, RecordingRegistry, RolloverHint, VisualKeyframe, WalConfig, WalReader, WalWriter,
+    EngineCheckpoint, Keyframe, RecordingRegistry, RolloverHint, VisualKeyframe, WalConfig, WalReader, WalWriter,
 };
 
 #[derive(Debug, Clone)]
@@ -63,7 +63,7 @@ fn parse_args() -> BenchArgs {
                 filter = Some(other.to_owned());
             }
             other => {
-                eprintln!("v2_bench: unknown argument `{other}` (--filter <substr>, --quick, --json)");
+                eprintln!("suite: unknown argument `{other}` (--filter <substr>, --quick, --json)");
                 std::process::exit(2);
             }
         }
@@ -102,7 +102,7 @@ fn unique_endpoint(dir: &Path, label: &str) -> String {
     #[cfg(windows)]
     {
         let _ = dir;
-        format!(r"\\.\pipe\apack-v2-bench-{label}-{}-{seq}", std::process::id())
+        format!(r"\\.\pipe\apack-bench-{label}-{}-{seq}", std::process::id())
     }
 }
 
@@ -311,7 +311,7 @@ fn bench_pty_flood(quick: bool) -> PtyFloodResult {
     let fixture_path = tmp.path().join("flood-1m.txt");
     {
         let mut block = Vec::with_capacity(chunk_bytes);
-        let line = b"apack-v2-flood-bench-0123456789abcdef0123456789abcdef0123456789abcdef\n";
+        let line = b"apack-pty-flood-line-0123456789abcdef0123456789abcdef0123456789abcdef\n";
         while block.len() + line.len() <= chunk_bytes {
             block.extend_from_slice(line);
         }
@@ -762,7 +762,7 @@ struct WalBenchResult {
     seek: LatencyStats,
 }
 
-fn capture_keyframe(engine: &GhosttyEngine, size: GridSize, cell_px: CellPx) -> KeyframeV2 {
+fn capture_keyframe(engine: &GhosttyEngine, size: GridSize, cell_px: CellPx) -> Keyframe {
     let meta = engine.meta();
     let all_rows: Vec<u16> = (0..size.rows.get()).collect();
     let mut primary_rows = Vec::with_capacity(all_rows.len());
@@ -792,7 +792,7 @@ fn capture_keyframe(engine: &GhosttyEngine, size: GridSize, cell_px: CellPx) -> 
         snapshot_bytes: export.snapshot.expect("GhosttyEngine::export_keyframe"),
         blobs: export.blobs,
     });
-    KeyframeV2 { visual, engine }
+    Keyframe { visual, engine }
 }
 
 fn bench_wal_stream_rollover_seek(quick: bool) -> WalBenchResult {
@@ -1127,7 +1127,7 @@ fn should_run(args: &BenchArgs, name: &str) -> bool {
 
 fn main() {
     let args = parse_args();
-    println!("=== apack-terminal v2 Benchmark Suite ({}) ===", if args.quick { "quick" } else { "full" });
+    println!("=== apack-terminal Benchmark Suite ({}) ===", if args.quick { "quick" } else { "full" });
     println!("os={} arch={}", std::env::consts::OS, std::env::consts::ARCH);
     println!();
 
@@ -1272,7 +1272,7 @@ fn main() {
     }
 
     if json_entries.is_empty() {
-        eprintln!("v2_bench: --filter {:?} names no benchmark", args.filter.as_deref().unwrap_or(""));
+        eprintln!("suite: --filter {:?} names no benchmark", args.filter.as_deref().unwrap_or(""));
         std::process::exit(2);
     }
     if args.json {

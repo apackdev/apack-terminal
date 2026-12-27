@@ -85,7 +85,7 @@ fn cli_binary_usage_version_serve_inspect_and_proxy() {
     assert!(ok.status.success());
     let stdout = String::from_utf8_lossy(&ok.stdout);
     assert!(stdout.contains("apack-terminal"), "unexpected stdout: {stdout}");
-    assert!(stdout.contains("protocol v2"), "unexpected stdout: {stdout}");
+    assert!(stdout.contains("protocol v1"), "unexpected stdout: {stdout}");
 
     let bad = Command::new(bin).arg("--not-a-command").output().expect("spawn apack-terminal bad");
     assert!(!bad.status.success());
@@ -97,7 +97,7 @@ fn cli_binary_usage_version_serve_inspect_and_proxy() {
     #[cfg(unix)]
     let sock = tmp.path().join("p/cli-e2e.sock").to_string_lossy().into_owned();
     #[cfg(windows)]
-    let sock = format!(r"\\.\pipe\apack-v2-cli-test-{}", std::process::id());
+    let sock = format!(r"\\.\pipe\apack-cli-test-{}", std::process::id());
 
     let mut cfg = BrokerConfig::for_socket(&sock);
     cfg.shard_count = 1;
@@ -148,7 +148,7 @@ fn cli_binary_usage_version_serve_inspect_and_proxy() {
     #[cfg(unix)]
     let auto_sock = tmp.path().join("p/cli-autostart.sock").to_string_lossy().into_owned();
     #[cfg(windows)]
-    let auto_sock = format!(r"\\.\pipe\apack-v2-cli-auto-{}", std::process::id());
+    let auto_sock = format!(r"\\.\pipe\apack-cli-auto-{}", std::process::id());
     let mut auto_proxy = KillOnDrop::new(
         Command::new(bin)
             .args(["proxy", "--socket", &auto_sock])
@@ -181,7 +181,7 @@ fn cli_binary_usage_version_serve_inspect_and_proxy() {
     #[cfg(unix)]
     let grace_sock = tmp.path().join("p/cli-grace.sock").to_string_lossy().into_owned();
     #[cfg(windows)]
-    let grace_sock = format!(r"\\.\pipe\apack-v2-cli-grace-{}", std::process::id());
+    let grace_sock = format!(r"\\.\pipe\apack-cli-grace-{}", std::process::id());
     let grace = Command::new(bin)
         .args(["serve", "--socket", &grace_sock, "--shards", "1"])
         .env(apack_os::transport::START_GRACE_ENV, "80")
@@ -194,7 +194,7 @@ fn cli_binary_usage_version_serve_inspect_and_proxy() {
     #[cfg(unix)]
     let auth_sock = tmp.path().join("p/cli-auth.sock").to_string_lossy().into_owned();
     #[cfg(windows)]
-    let auth_sock = format!(r"\\.\pipe\apack-v2-cli-auth-{}", std::process::id());
+    let auth_sock = format!(r"\\.\pipe\apack-cli-auth-{}", std::process::id());
     let auth_secret = "pr6-super-secret-broker-key";
     let mut auth_srv = KillOnDrop::new(
         Command::new(bin)
@@ -474,7 +474,7 @@ fn held_broker(name: &str) -> HeldBroker<BrokerClient<impl std::io::Read + std::
     #[cfg(unix)]
     let sock = dir.path().join(format!("p/{name}.sock")).to_string_lossy().into_owned();
     #[cfg(windows)]
-    let sock = format!(r"\\.\pipe\apack-v2-cli-{name}-{}", std::process::id());
+    let sock = format!(r"\\.\pipe\apack-cli-{name}-{}", std::process::id());
     let mut cfg = BrokerConfig::for_socket(&sock);
     cfg.shard_count = 1;
     let handle = BrokerServer::bind(cfg).unwrap().spawn().unwrap();
@@ -552,7 +552,7 @@ fn an_empty_auth_key_is_a_startup_error() {
     #[cfg(unix)]
     let sock = tmp.path().join("empty-key.sock").to_string_lossy().into_owned();
     #[cfg(windows)]
-    let sock = format!(r"\\.\pipe\apack-v2-cli-empty-key-{}", tmp.path().file_name().unwrap().to_string_lossy());
+    let sock = format!(r"\\.\pipe\apack-cli-empty-key-{}", tmp.path().file_name().unwrap().to_string_lossy());
     for args in [vec!["serve", "--socket", sock.as_str()], vec!["inspect", "--socket", sock.as_str()]] {
         let out = Command::new(bin)
             .args(&args)

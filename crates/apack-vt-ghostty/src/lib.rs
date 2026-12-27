@@ -1,9 +1,9 @@
-//! `libghostty-vt` backing engine for `apack-terminal` v2.
+//! `libghostty-vt` backing engine for `apack-terminal`.
 //!
 //! Wraps unmodified `ghostty-vt-rs-sys` (`0.3.0`) behind [`apack_core::vt::VtEngine`], emitting
 //! style-run [`apack_proto::types::PackedRow`]s in a single pass, deduplicating Kitty graphics
 //! into a global content-addressed [`ImageStore`] (`256 MiB` cap), enforcing zero file/SHM reads
-//! inside the VT core, and exposing bounded binary snapshots for v2 keyframes.
+//! inside the VT core, and exposing bounded binary snapshots for keyframes.
 
 pub mod engine;
 pub mod error;
@@ -85,11 +85,11 @@ pub const KITTY_TRANSFER_MAX_BYTES: u64 = {
     base64 + base64 / 16
 };
 
-/// Per-session `libghostty-vt` scrollback memory cap (`256 MiB`, matching v1 `HISTORY_BYTES`).
+/// Per-session `libghostty-vt` scrollback memory cap (`256 MiB`).
 pub const SCROLLBACK_MAX_BYTES: usize = 256 << 20;
 
 /// Global scrollback memory pressure threshold (`512 MiB`) triggering eager compression across sessions.
 pub const GLOBAL_SCROLLBACK_PRESSURE_BYTES: u64 = 512 << 20;
 
-/// Maximum bytes of one unknown OSC sequence retained by `libghostty-vt` (matches v1 `PAYLOAD_CAP`).
+/// Maximum bytes of one unknown OSC sequence retained by `libghostty-vt`.
 pub const UNKNOWN_OSC_MAX_BYTES: usize = 4 * 1024;

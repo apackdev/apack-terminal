@@ -959,7 +959,7 @@ mod tests {
     /// to a broker that has just exited: still "held", so the proxy polls and respawns.
     #[test]
     fn bind_error_for_a_name_already_gone_is_held() {
-        let name = format!(r"\\.\pipe\apack-v2-os-gone-{}", std::process::id());
+        let name = format!(r"\\.\pipe\apack-os-gone-{}", std::process::id());
         let mapped = map_bind_error(&name, io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32));
         assert!(matches!(mapped, crate::OsError::AlreadyHeld), "a vanished holder reads as held: {mapped:?}");
     }
@@ -967,7 +967,7 @@ mod tests {
     /// A pipe name already taken by this user's own listener is a broker already running.
     #[test]
     fn second_bind_of_own_pipe_is_already_held() {
-        let name = format!(r"\\.\pipe\apack-v2-os-own-held-{}", std::process::id());
+        let name = format!(r"\\.\pipe\apack-os-own-held-{}", std::process::id());
         let _first = crate::transport::bind_local_listener(&name).expect("first bind");
         let second = crate::transport::bind_local_listener(&name);
         assert!(matches!(second, Err(crate::OsError::AlreadyHeld)), "own pipe must read as held: {second:?}");
@@ -998,7 +998,7 @@ mod tests {
     /// admits this user (the owner check answers) or refuses it (the DACL answers).
     #[test]
     fn bind_over_another_owners_pipe_is_held_by_another_user() {
-        let open_name = format!(r"\\.\pipe\apack-v2-os-squat-open-{}", std::process::id());
+        let open_name = format!(r"\\.\pipe\apack-os-squat-open-{}", std::process::id());
         let _open_squat = squat_as_administrators(&open_name, "D:P(A;;GA;;;WD)");
         let open = crate::transport::bind_local_listener(&open_name);
         assert!(
@@ -1006,7 +1006,7 @@ mod tests {
             "a pipe that admits us but is owned by another account must not read as our broker: {open:?}"
         );
 
-        let shut_name = format!(r"\\.\pipe\apack-v2-os-squat-shut-{}", std::process::id());
+        let shut_name = format!(r"\\.\pipe\apack-os-squat-shut-{}", std::process::id());
         let _shut_squat = squat_as_administrators(&shut_name, "D:P(A;;GA;;;SY)");
         let refused = crate::transport::connect_local_stream(&shut_name).map(|_| ()).expect_err("DACL refuses us");
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
@@ -1025,7 +1025,7 @@ mod tests {
         use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
         use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
 
-        let name = format!(r"\\.\pipe\apack-v2-os-busy-{}", std::process::id());
+        let name = format!(r"\\.\pipe\apack-os-busy-{}", std::process::id());
         let wide = widestring::U16CString::from_str(&name).expect("name");
         // SAFETY: `wide` is NUL-terminated and outlives the call; one instance at most, default
         // security; the handle is checked and owned immediately.
@@ -1078,7 +1078,7 @@ mod tests {
         use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
         use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
 
-        let name = format!(r"\\.\pipe\apack-v2-os-busy-free-{}", std::process::id());
+        let name = format!(r"\\.\pipe\apack-os-busy-free-{}", std::process::id());
         let wide = widestring::U16CString::from_str(&name).expect("name");
         let instance = || {
             // SAFETY: `wide` is NUL-terminated and outlives the call; two instances at most, default
@@ -1169,7 +1169,7 @@ mod tests {
     fn client_end_admits_identification_only_before_and_after_a_read() {
         use windows_sys::Win32::Security::SecurityIdentification;
 
-        let name = format!(r"\\.\pipe\apack-v2-os-sqos-{}", std::process::id());
+        let name = format!(r"\\.\pipe\apack-os-sqos-{}", std::process::id());
         let listener = crate::transport::bind_local_listener(&name).expect("bind");
         let connect_name = name.clone();
         let client_th = std::thread::spawn(move || crate::transport::connect_local_stream(&connect_name));
@@ -1206,7 +1206,7 @@ mod tests {
         /// `ACCESS_ALLOWED_ACE_TYPE` (`winnt.h`).
         const ACCESS_ALLOWED: u8 = 0;
 
-        let name = format!(r"\\.\pipe\apack-v2-os-dacl-{}", std::process::id());
+        let name = format!(r"\\.\pipe\apack-os-dacl-{}", std::process::id());
         let _listener = crate::transport::bind_local_listener(&name).expect("bind");
         let Stream::NamedPipe(client) = crate::transport::connect_local_stream(&name).expect("connect");
         let handle = client.as_handle().as_raw_handle() as HANDLE;
@@ -1270,7 +1270,7 @@ mod tests {
 
     #[test]
     fn pipe_owner_check_let_go_and_hang_up() {
-        let name = format!(r"\\.\pipe\apack-v2-os-test-{}", std::process::id());
+        let name = format!(r"\\.\pipe\apack-os-test-{}", std::process::id());
         let listener = ListenerOptions::new()
             .name(name.clone().to_fs_name::<GenericFilePath>().expect("pipe name"))
             .security_descriptor(crate::security::owner_only_security_descriptor().expect("owner descriptor"))
@@ -1322,7 +1322,7 @@ mod tests {
 
         // Second pipe: let_go on an idle pipe with no pending I/O cancels nothing (returns false),
         // and hang_up disconnects a connected idle pipe (returns true) then false on repeat.
-        let idle_name = format!(r"\\.\pipe\apack-v2-os-hangup-{}", std::process::id());
+        let idle_name = format!(r"\\.\pipe\apack-os-hangup-{}", std::process::id());
         let idle_listener = ListenerOptions::new()
             .name(idle_name.clone().to_fs_name::<GenericFilePath>().expect("name"))
             .create_sync()
@@ -1340,7 +1340,7 @@ mod tests {
         // initial `NeedsFlushVal::Once`. Verify by writing a byte directly to the raw client handle
         // before wrapping, keeping the server silent for 500 ms, and confirming `pipe.inner().flush()`
         // returns immediately instead of blocking in `FlushFileBuffers`.
-        let flush_name = format!(r"\\.\pipe\apack-v2-os-client-flush-{}", std::process::id());
+        let flush_name = format!(r"\\.\pipe\apack-os-client-flush-{}", std::process::id());
         let flush_listener = ListenerOptions::new()
             .name(flush_name.clone().to_fs_name::<GenericFilePath>().expect("flush pipe name"))
             .security_descriptor(crate::security::owner_only_security_descriptor().expect("owner descriptor"))

@@ -33,57 +33,57 @@ path = "../crates/apack-vt-ghostty"
 members = ["."]
 
 [[bin]]
-name = "v2_wire"
-path = "fuzz_targets/v2_wire.rs"
+name = "wire"
+path = "fuzz_targets/wire.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "v2_wal"
-path = "fuzz_targets/v2_wal.rs"
+name = "wal"
+path = "fuzz_targets/wal.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "v2_vt"
-path = "fuzz_targets/v2_vt.rs"
+name = "vt"
+path = "fuzz_targets/vt.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "v2_kitty_apc"
-path = "fuzz_targets/v2_kitty_apc.rs"
+name = "kitty_apc"
+path = "fuzz_targets/kitty_apc.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "v2_snapshot"
-path = "fuzz_targets/v2_snapshot.rs"
+name = "snapshot"
+path = "fuzz_targets/snapshot.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "v2_marks"
-path = "fuzz_targets/v2_marks.rs"
+name = "marks"
+path = "fuzz_targets/marks.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "v2_broker_core"
-path = "fuzz_targets/v2_broker_core.rs"
+name = "broker_core"
+path = "fuzz_targets/broker_core.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "v2_session_status"
-path = "fuzz_targets/v2_session_status.rs"
+name = "session_status"
+path = "fuzz_targets/session_status.rs"
 test = false
 doc = false
 bench = false

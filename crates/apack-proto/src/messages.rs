@@ -1,4 +1,4 @@
-//! Unified v2 wire messages for control, view, event, and raw-output streams.
+//! Unified wire messages for control, view, event, and raw-output streams.
 //!
 //! Every message has an explicit `u16` wire discriminant in [`msg_type`] and a total, bounds-checked
 //! binary encoder/decoder. Both [`ClientMsg::decode`] and [`BrokerMsg::decode`] reject trailing
@@ -345,7 +345,7 @@ pub enum ClientMsg {
         client_name: String,
     },
     /// Client's HMAC-SHA256 authentication proof computed over
-    /// `"apack-v2-client" || client_nonce || server_nonce`.
+    /// `"apack-client" || client_nonce || server_nonce`.
     AuthProof {
         /// 32-byte HMAC-SHA256 digest.
         hmac: [u8; 32],
@@ -841,7 +841,7 @@ pub enum BrokerMsg {
         capabilities: u32,
     },
     /// Mutual-auth confirmation carrying the server's HMAC proof over
-    /// `"apack-v2-server" || server_nonce || client_nonce`.
+    /// `"apack-server" || server_nonce || client_nonce`.
     AuthOk {
         /// 32-byte server HMAC-SHA256 digest.
         server_hmac: [u8; 32],

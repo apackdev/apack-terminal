@@ -13,18 +13,18 @@ import { cellsOfCodePoint } from '../src/width.ts'
 /** A palette whose sixteen themed colours are each recognisable: entry `n` is `0xA000n0`. */
 export const PALETTE = xtermPalette(Array.from({ length: 16 }, (_, index) => 0xa00000 | (index << 4)))
 
-/** Encodes a 24-bit RGB colour (`0xRRGGBB`) into a v2 `PackedStyle` colour word. */
+/** Encodes a 24-bit RGB colour (`0xRRGGBB`) into a `PackedStyle` colour word. */
 export function packedRgb(rgb: number): number {
   return (0x01_00_00_00 | (rgb & 0x00ff_ffff)) >>> 0
 }
 
-/** Encodes a 0..=255 palette index into a v2 `PackedStyle` colour word. */
+/** Encodes a 0..=255 palette index into a `PackedStyle` colour word. */
 export function packedPalette(index: number): number {
   return (index + 1) >>> 0
 }
 
 /**
- * Builds a v2 `PackedRow` from plain text (handles ASCII runs and wide/non-ASCII clusters cleanly).
+ * Builds a `PackedRow` from plain text (handles ASCII runs and wide/non-ASCII clusters cleanly).
  */
 export function row(
   line: number,
@@ -94,7 +94,7 @@ export function row(
   })
 }
 
-/** Builds a v2 `FrameUpdate` over a 4-row, 20-column screen unless overridden. */
+/** Builds a `FrameUpdate` over a 4-row, 20-column screen unless overridden. */
 export function frame(parts: Partial<FrameUpdate> = {}): FrameUpdate {
   return {
     seq: 1,

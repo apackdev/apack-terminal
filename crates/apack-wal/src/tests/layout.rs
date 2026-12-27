@@ -18,7 +18,7 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 /// A keyframe with something in every field, and every kind of command outcome.
-fn full_keyframe() -> KeyframeV2 {
+fn full_keyframe() -> Keyframe {
     let (on_primary, on_alt, elided) = (BlobHash([0xA1; 32]), BlobHash([0xA2; 32]), BlobHash([0xA3; 32]));
     let mut keyframe = sample_keyframe(Some(on_alt), Some(on_alt), Some([0xEE; 32]));
     let visual = &mut keyframe.visual;
@@ -58,7 +58,8 @@ fn a_keyframe_keeps_its_layout() {
         hex(&keyframe.encode_uncompressed()),
         KEYFRAME_GOLDEN.split_whitespace().collect::<String>(),
         "keyframes are laid out differently now: recordings already on disk cannot be read any more. If that is \
-         meant, change KEYFRAME_LAYOUT and put the bytes on the left in keyframe_layout.hex"
+         meant, put the bytes on the left in keyframe_layout.hex, and once a release has users, raise \
+         KEYFRAME_LAYOUT too"
     );
     assert_eq!(unhex(KEYFRAME_GOLDEN)[..2], KEYFRAME_LAYOUT.to_le_bytes());
     let (read, _) = decode_one_record(&framed_payload(1, &unhex(KEYFRAME_GOLDEN))).unwrap();
@@ -97,12 +98,12 @@ fn other_records_the_header_and_the_footer_keep_their_layout() {
         assert_eq!(read, TimedRecord { at_ms: 1, record });
     }
     let meta = RecordingMeta::new(1, [7; 16]);
-    assert_eq!(hex(&meta.encode()), "41504b5245433200020000000100000000000000070707070707070707070707070707075dcbb651");
+    assert_eq!(hex(&meta.encode()), "41504b5245430000010000000100000000000000070707070707070707070707070707074108fa7b");
     let footer =
         SegmentFooter { first_ms: 1, last_ms: 2, records_end_offset: 3, record_count: 4, records_sha256: [5; 32] };
     assert_eq!(
         hex(&footer.encode()),
-        "41504b465452320001000000000000000200000000000000030000000000000004000000050505050505050505050505050505050505050505050505050505050505050565300769"
+        "41504b4654520000010000000000000002000000000000000300000000000000040000000505050505050505050505050505050505050505050505050505050505050505789f0a24"
     );
 }
 
