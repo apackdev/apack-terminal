@@ -404,6 +404,7 @@ pub(super) fn capture(machine: &SessionMachine<GhosttyEngine>, abi_hash: &[u8; 3
         marks_active_vouched_seq: machine.marks_active_vouched_seq(),
         marks_refused: machine.marks_refused(),
         last_cwd: machine.cwd().map(str::to_owned),
+        host_name: vt.host_name().to_owned(),
         commands: machine.commands(),
     };
     let engine = export.snapshot.map(|snapshot_bytes| EngineCheckpoint {
@@ -467,7 +468,8 @@ pub(crate) fn build_keyframe_engine(
     vt_cfg.cell_px = slice.keyframe.visual.cell_px;
     vt_cfg.scrollback_lines = scrollback_lines;
     vt_cfg.image_store = Some(Arc::clone(image_store));
-    vt_cfg.host_name = apack_os::host_name();
+    // The name may have changed since (it can follow the network): what was here then still is.
+    vt_cfg.host_name = slice.keyframe.visual.host_name.clone();
     let mut engine = GhosttyEngine::new(vt_cfg)?;
     let restored_lossless = slice
         .keyframe
@@ -673,6 +675,9 @@ fn finish_replay(sess: &mut LiveSession, pending: PendingReplay, effects: &mut V
         // cannot swallow live shell output or stall segment 0 (`M5`). It is replay cleanup, not
         // shell output, so it is not recorded.
         sess.machine.vt_mut().feed(&[0x18], &mut Vec::new());
+    }
+    if pending.then_live.is_some() {
+        sess.machine.vt_mut().set_host_name(apack_os::host_name());
     }
     let finish = match pending.then_live {
         Some(mode) => ReplayFinish::Live { mode, now: now_wall_ms() },

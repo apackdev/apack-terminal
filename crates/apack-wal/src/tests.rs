@@ -112,6 +112,7 @@ fn sample_keyframe(blob_a: Option<BlobHash>, blob_b: Option<BlobHash>, abi: Opti
         marks_active_vouched_seq: Some(7),
         marks_refused: 2,
         last_cwd: Some(String::from("/tmp")),
+        host_name: String::from("mac.local"),
         commands: vec![CommandRecord {
             id: 1,
             command: Some(String::from("ls -la")),
@@ -1453,7 +1454,7 @@ fn evict_credits_freed_blob_bytes_before_cascading_segments() {
     // Segment 2 has no blobs (~small keyframe), plus 23.1 KiB of output so seg1+seg2+blob <= 40_000
     // while adding seg3 crosses 40_000 (and seg2+seg3 alone < 40_000).
     w.start_segment_with_keyframe(200, &sample_keyframe(None, None, None)).unwrap();
-    w.record_output(210, &vec![b'a'; 23_100], true).unwrap();
+    w.record_output(210, &vec![b'a'; 23_070], true).unwrap();
     let ev = w.start_segment_with_keyframe(300, &sample_keyframe(None, None, None)).unwrap();
     // Evicting seg1 sweeps the 16 KiB blob immediately and credits it to `total`, so seg2 MUST survive!
     assert_eq!(ev.evicted_segments, 1);
@@ -2130,6 +2131,20 @@ fn pr4_async_close_reaper_panic_guard_backlog_atomic_degrade_and_security() {
         copy.estimated_memory_bytes()
     };
     assert_eq!(exact_cwd.estimated_memory_bytes() - no_cwd_mem, apack_proto::MAX_STRING_BYTES);
+
+    // The name of the machine is held to the same bound, and counted.
+    let mut over_name = sample_keyframe(None, None, None);
+    over_name.visual.host_name = "n".repeat(apack_proto::MAX_STRING_BYTES + 1);
+    assert!(matches!(
+        encode_framed_record(100, &WalRecord::Keyframe(Box::new(over_name.clone())), &mut Vec::new()),
+        Err(WalError::LimitExceeded(_))
+    ));
+    assert!(over_name.degrade_to_limits(1 << 24, 1 << 24));
+    assert_eq!(over_name.visual.host_name.len(), apack_proto::MAX_STRING_BYTES);
+    assert!(!over_name.degrade_to_limits(1 << 24, 1 << 24), "a name of just the limit is kept");
+    let named_mem = over_name.estimated_memory_bytes();
+    over_name.visual.host_name.clear();
+    assert_eq!(named_mem - over_name.estimated_memory_bytes(), apack_proto::MAX_STRING_BYTES);
 
     let mut shed_cwd = cmd_empty.clone();
     shed_cwd.visual.last_cwd = Some("/".to_owned() + &"z".repeat(512));

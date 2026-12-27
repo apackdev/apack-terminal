@@ -107,8 +107,11 @@ stream `0` with request ID `0`, and closes it. That can come before the client's
 login shell (`argv` empty) starts in the home directory instead. Without a `cwd` both start there.
 
 `CwdChanged.cwd` is a path only when the directory is on the broker's machine: a shell that reports one with
-another host (OSC 7 with `file://` or `kitty-shell-cwd://`) gives a `file://host/path` URL. An empty one means the
-shell has none now. An empty `Clipboard.data` clears the clipboard.
+another host (OSC 7 with `file://` or `kitty-shell-cwd://`) gives a `file://host/path` URL. Where the reported name
+or the machine's own has no domain, only their first labels are compared, since prompts often leave the domain out:
+`mac` and `mac.home.net` are one machine, `mac.home.net` and `mac.work.net` are two. A recording is replayed with the
+name the machine had when it was made. An empty `cwd` means the shell has none now. An empty `Clipboard.data` clears
+the clipboard.
 
 A search holds the newest `MAX_SEARCH_MATCHES = 2,000` matches, in screen order. `truncated` in `SearchMatches` and
 `SearchDelta` says that older ones were left out.

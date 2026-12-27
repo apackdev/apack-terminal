@@ -4,7 +4,7 @@ import { sessionTheme, type Theme } from './draw.ts'
 import { ImageCache } from './images.ts'
 import { Input } from './input.ts'
 import { urls, type Detector } from './links.ts'
-import { columnAfter, localTextOf } from './local-query.ts'
+import { columnAfter } from './local-query.ts'
 import { fontOf, type Font, type Painter } from './painter.ts'
 import { RowStore } from './row-store.ts'
 import { Selection } from './selection.ts'
@@ -352,13 +352,23 @@ export class TerminalView {
    */
   async selectOutput(command: CommandRecord): Promise<boolean> {
     const rows = this.selectRows(command)
-    return this.selectUnendedLine(command, rows, command.endLine === null ? null : this.printedBy(command))
+    const text = this.textOfRows(rows)
+    return this.selectUnendedLine(command, rows, command.endLine === null ? null : this.printedBy(command), text)
   }
 
   private selectRows(command: CommandRecord): CellSpan | null {
     const rows = this.outputOf(command)
     if (rows) this.selection.select(rows)
     return rows
+  }
+
+  /** The text of `rows`, which have just been selected, as far as the history still holds them. */
+  private async textOfRows(rows: CellSpan | null): Promise<string | null> {
+    try {
+      return rows ? await this.selection.text() : ''
+    } catch {
+      return null
+    }
   }
 
   /** The text `command` printed, or `null` when the source has no way to say or no longer knows. */
@@ -374,11 +384,12 @@ export class TerminalView {
     command: CommandRecord,
     rows: CellSpan | null,
     printed: Promise<string | null> | null,
+    text: Promise<string | null>,
   ): Promise<boolean> {
     const { outputLine, endLine } = command
     const { epoch } = this.store
     const { version } = this.selection
-    const [output, lines] = await Promise.all([printed, rows ? this.selection.text().catch(() => null) : ''])
+    const [output, lines] = await Promise.all([printed, text])
     const rest = output === null || lines === null ? '' : unendedLine(output, lines)
     if (rest === '' || outputLine === null || endLine === null) return rows !== null
     const row = this.store.row(endLine)
@@ -413,15 +424,18 @@ export class TerminalView {
   }
 
   focus(): void { this.input.field.focus({ preventScroll: true }) }
-  /** Selects what `command` printed and copies it, to its last character. */
+  /**
+   * Selects what `command` printed and copies it, to its last character. Where the source no longer knows all of it,
+   * since its first lines have left the history, the rows that are left are copied.
+   */
   async copyCommand(command: CommandRecord): Promise<boolean> {
     const rows = this.selectRows(command)
     if (!this.source.commandOutput) return rows !== null && this.copy()
+    const text = this.textOfRows(rows)
     const printed = this.printedBy(command)
-    void this.selectUnendedLine(command, rows, printed)
-    const held = rows ? localTextOf(this.store, rows) : null
+    void this.selectUnendedLine(command, rows, printed, text)
     return copyWhenKnown(
-      printed.then((output) => output ?? held ?? ''),
+      printed.then(async (output) => output ?? (await text) ?? ''),
       this.options.onCopy,
       () => this.disposed || this.disposing,
     )

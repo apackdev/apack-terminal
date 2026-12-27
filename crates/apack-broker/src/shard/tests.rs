@@ -1485,6 +1485,7 @@ mod image_source_shard_tests {
             marks_active_vouched_seq: None,
             marks_refused: 0,
             last_cwd: None,
+            host_name: String::from("mac.before.example"),
             commands: vec![],
         };
         let slice = SeekSlice {
@@ -1523,9 +1524,9 @@ mod image_source_shard_tests {
         assert!(pri_out[2].text.contains("P2_CONT"));
         assert_eq!(pri_out[2].flags & PackedRow::FLAG_WRAPPED, 0);
         assert!(pri_out[3].text.contains("P3_HARD"));
-        // A replay takes this machine's directories for its own, as the session did.
+        // A replay takes the directories of the machine it was recorded on for its own, as the session did.
         let mut ev_cwd = Vec::new();
-        eng.feed(format!("\x1b]7;file://{}/a%20b\x07", apack_os::host_name()).as_bytes(), &mut ev_cwd);
+        eng.feed(b"\x1b]7;file://mac.before.example/a%20b\x07", &mut ev_cwd);
         assert_eq!(ev_cwd, [apack_core::vt::VtEvent::Cwd(String::from("/a b"))]);
 
         // Direct unit check on `split_st_ground_chunk` (both leading ST and mid-chunk ST + no-ST).
@@ -4775,6 +4776,60 @@ mod image_source_shard_tests {
             let text = cursor_text(&runner, restored);
             assert!(text.contains("BEFORE") && text.contains("NEW_SHELL"), "{text:?}");
         }
+    }
+
+    /// A machine's name can change (it can follow the network), so a recording goes by the one its machine had: a
+    /// directory reported under it is still a path when the recording is shown again. A shell started from one
+    /// reports the name of now.
+    #[test]
+    fn a_recorded_directory_is_told_by_the_name_the_machine_had() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rec = tmp.path().join("rec");
+        let (mut runner, _rx) = make_test_runner();
+        let cwd = |runner: &ShardRunner, sid| runner.sessions[&sid].machine.cwd().map(str::to_owned);
+        let report = |host: &str, dir: &str| format!("\x1b]7;file://{host}/{dir}\x07").into_bytes();
+        let (before, now) = ("mac.before.example", apack_os::host_name());
+
+        let sid = SessionId::new(90).unwrap();
+        insert_image_session(&mut runner, sid, true);
+        runner.sessions.get_mut(&sid).unwrap().machine.vt_mut().set_host_name(String::from(before));
+        record_session(&mut runner, sid, &rec, WalConfig::default());
+        ingest_over_turns(&mut runner, sid, &report(before, "was%20here"));
+        assert_eq!(cwd(&runner, sid).as_deref(), Some("/was here"));
+        runner.finish_and_remove_session(sid, Some(0), None);
+        assert!(runner.shared.wal_reaper.drain_bounded(Duration::from_secs(5)));
+
+        let rewound = SessionId::new(91).unwrap();
+        let conn = ConnId::new(1).unwrap();
+        rewind(&mut runner, rewound, conn, RequestId::from_raw(1), rec.to_str().unwrap(), None, None);
+        finish_replays(&mut runner);
+        assert_eq!(cwd(&runner, rewound).as_deref(), Some("/was here"));
+        assert_eq!(runner.sessions[&rewound].machine.vt().host_name(), before);
+
+        let restored = SessionId::new(92).unwrap();
+        insert_image_session(&mut runner, restored, false);
+        let sess = runner.sessions.get_mut(&restored).unwrap();
+        sess.replay = restore_machine_from_dir(
+            &mut sess.machine,
+            &rec,
+            &runner.shared.wal_registry,
+            &runner.shared.engine_abi_hash,
+            &runner.shared.image_store,
+            100,
+            None,
+            GridSize::new(80, 24).unwrap(),
+            CellPx { width: 8, height: 16 },
+        )
+        .unwrap();
+        finish_replays(&mut runner);
+        assert_eq!(cwd(&runner, restored).as_deref(), Some("/was here"));
+        ingest_over_turns(&mut runner, restored, &report(&now, "is%20here"));
+        assert_eq!(cwd(&runner, restored).as_deref(), Some("/is here"));
+        let elsewhere = format!("file://{before}/was%20here");
+        ingest_over_turns(&mut runner, restored, &report(before, "was%20here"));
+        assert_eq!(cwd(&runner, restored), Some(elsewhere));
+        let sess = &runner.sessions[&restored];
+        assert_eq!(capture_keyframe(&sess.machine, &runner.shared.engine_abi_hash).visual.host_name, now);
     }
 
     /// Audit finding 28: every way output reaches a session's VT engine (PTY reads cut anywhere,

@@ -789,7 +789,9 @@ fn a_reported_directory_is_a_path_only_when_it_is_on_this_machine() {
         ("file://LocalHost/a%20b", "/a b"),
         ("file://mac.local/a%20b", "/a b"),
         ("file://MAC.local/a%20b", "/a b"),
-        ("file://mac/a%20b", "file://mac/a%20b"),
+        ("file://mac/a%20b", "/a b"),
+        ("kitty-shell-cwd://Mac/a%20b", "/a%20b"),
+        ("file://mac.home.net/a%20b", "file://mac.home.net/a%20b"),
         ("file://web1/a%20b", "file://web1/a%20b"),
         // Kitty's paths are not percent-encoded, so one that looks it is a name with a `%` in it.
         ("kitty-shell-cwd:///a b", "/a b"),
@@ -808,7 +810,18 @@ fn a_reported_directory_is_a_path_only_when_it_is_on_this_machine() {
     ] {
         assert_eq!(decode_cwd(raw, "mac.local"), want, "{raw}");
     }
-    assert_eq!(decode_cwd("file://mac.local/a", ""), "file://mac.local/a", "no host is ours if ours is not known");
+    // A machine that goes by its short name may be reported with its domain, but not one of another name.
+    for (raw, want) in [
+        ("file://web1/a", "/a"),
+        ("file://WEB1.example.net/a", "/a"),
+        ("file://web10.example.net/a", "file://web10.example.net/a"),
+        ("file://example.web1/a", "file://example.web1/a"),
+    ] {
+        assert_eq!(decode_cwd(raw, "web1"), want, "{raw}");
+    }
+    for raw in ["file://mac.local/a", "file://mac/a", "file://.local/a"] {
+        assert_eq!(decode_cwd(raw, ""), raw, "no host is ours if ours is not known");
+    }
 }
 
 /// The host the engine is given is the one its events go by, and an empty OSC 7 is passed on.
@@ -828,6 +841,13 @@ fn an_empty_osc_7_reports_a_cleared_directory() {
         vt.feed(osc.as_bytes(), &mut ev);
         assert_eq!(ev, [VtEvent::Cwd(String::from(want))], "{osc:?}");
     }
+
+    assert_eq!(vt.host_name(), "mac.local");
+    vt.set_host_name(String::from("web1"));
+    assert_eq!(vt.host_name(), "web1");
+    let mut ev = Vec::new();
+    vt.feed(b"\x1b]7;file://web1/srv\x07\x1b]7;file://mac.local/srv\x07", &mut ev);
+    assert_eq!(ev, ["/srv", "file://mac.local/srv"].map(|cwd| VtEvent::Cwd(String::from(cwd))));
 }
 
 /// A write with nothing in it clears the clipboard, and a program that asks is told of one that did nothing.

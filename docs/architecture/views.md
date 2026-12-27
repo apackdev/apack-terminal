@@ -215,7 +215,8 @@ to force Canvas 2D).
   for a word or line the broker is still widening. A move with no button held ends the press, because the
   release went elsewhere, such as to a menu. On a Mac, Control-click asks for the menu and starts no selection.
 - **Command output (`selectOutput`, `copyCommand`):** `copyCommand` copies the broker's text of what the
-  command printed, to its last character, or the held rows where the broker no longer knows. `selectOutput`
+  command printed, to its last character. Once the first of it has left the history the broker no longer knows
+  it, and the rows that are left are copied. `selectOutput`
   selects the whole rows at once. A last line that ended without a newline shares its row with the next
   prompt, and only the broker knows where it stops, so the selection grows to there when it has answered:
   the promise resolves then, to whether the command printed anything.
@@ -285,7 +286,11 @@ to force Canvas 2D).
   underlined on every row it spans. A URL with userinfo (`https://github.com@evil.example`), detected or declared
   with OSC 8, is not a link. A detected link that goes on past what is drawn is read from the rows held off the
   screen or in a fold, up to 8,192 cells (`MAX_JOINED_CELLS`) on each side. If one of those rows is not loaded,
-  the view asks for it and offers nothing until it is there: a URL cut short opens another page. A detected
+  the view asks for it and offers nothing until it is there: a URL cut short opens another page. One that goes on
+  past those cells is not offered at all. A URL does not go on past a character that no URL holds, such as a quote,
+  so one in a very long line of JSON is offered whatever is further along. What ends a match of a host's own
+  `Detector` is not known: without a blank next to it the view waits for the rows that are not loaded, and past
+  those cells it refuses only a match that reaches the last of them. A detected
   `file:` link is offered only when it names no host, or `localhost`, since Windows opens any other as a network
   share and sends that computer the person's login; a declared `file:` link never is. CJK punctuation, quotation
   marks and box-drawing characters end a URL. The preview adds the host in the form the network uses where the

@@ -1,7 +1,7 @@
 // Selecting and copying what a command printed, to its last character: a command that ends without a newline leaves
 // the shell to draw its prompt on the same row, and only the source knows where the one stops and the other starts.
 import { beforeEach, describe, expect, it } from 'vitest'
-import type { CommandRecord, PackedRow } from '../src/source.ts'
+import type { CellSpan, CommandRecord, PackedRow } from '../src/source.ts'
 import { unendedLine } from '../src/view-commands.ts'
 import { installFrames, runFrames } from './_frames.ts'
 import { FakeSource } from './_source.ts'
@@ -100,6 +100,39 @@ describe('the output of a command', () => {
     expect(await view.selectOutput(finished(1, 2))).toBe(true)
     expect(await view.copyCommand(finished(1, 2))).toBe(true)
     expect(copied).toEqual(['one'])
+  })
+
+  it.each([null, new Error('session removed')])('is copied as far as the history still has it (%s)', async (answer) => {
+    const { view, source, copied } = shown([row(0, 'filler')], answer)
+    const asked: CellSpan[] = []
+    source.remoteTextAnswer = (span) => {
+      asked.push(span)
+      return 'the lines that are left'
+    }
+    // Lines 0 to 49 have left the history, and none of the others is loaded
+    source.send(frame({ seq: 2, size: { cols: 20, rows: 1 }, firstActiveLine: 90, scrollbackLines: 40, rows: [row(90, 'z')] }))
+    expect(await view.copyCommand(finished(11, 60))).toBe(true)
+    expect(copied).toEqual(['the lines that are left'])
+    expect(asked).toEqual([cells(50, 59, 19)])
+
+    expect(await view.copyCommand(finished(11, 40))).toBe(false)
+    expect(copied).toHaveLength(1)
+  })
+
+  it('is what was selected at first though the person selects something else while the source is asked', async () => {
+    const { view, copied } = shown([row(0, '$ x'), row(1, 'one'), row(2, '$ next')], null)
+    const done = view.copyCommand(finished(1, 2))
+    view.selection.select(cells(0, 0, 3))
+    expect(await done).toBe(true)
+    expect(copied).toEqual(['one'])
+  })
+
+  it('is not copied when neither its text nor its rows can be had', async () => {
+    const { view, source, copied } = shown([row(0, 'filler')], null)
+    source.remoteTextAnswer = () => { throw new Error('epoch gone') }
+    source.send(frame({ seq: 2, size: { cols: 20, rows: 1 }, firstActiveLine: 90, scrollbackLines: 90, rows: [row(90, 'z')] }))
+    expect(await view.copyCommand(finished(11, 60))).toBe(false)
+    expect(copied).toEqual([])
   })
 
   it('asks for the last row when that is not loaded', async () => {
