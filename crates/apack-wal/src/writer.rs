@@ -564,6 +564,12 @@ impl WalWriter {
         self.active.as_ref().map(|a| a.size_bytes)
     }
 
+    /// Takes the active segment to hold `count` records, without writing any.
+    #[cfg(test)]
+    pub(crate) fn count_records_as(&mut self, count: u32) {
+        self.active.as_mut().expect("an active segment").record_count = count;
+    }
+
     /// Returns the number of retained segments (closed + active).
     pub fn segment_count(&self) -> usize {
         self.closed.len() + usize::from(self.active.is_some())

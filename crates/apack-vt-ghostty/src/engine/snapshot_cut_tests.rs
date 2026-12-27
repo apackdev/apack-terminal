@@ -579,6 +579,18 @@ fn each_part_of_a_snapshot_is_kept_down_to_the_last_size_it_fits_in() {
     let fits = whole(&sending).len() + TABLE_END;
     assert!(!sending.export_keyframe(fits).transfer_dropped && sending.export_keyframe(fits - 1).transfer_dropped);
 
+    // What an image being sent takes is not there for the pixels of another.
+    let mut both = engine();
+    feed(&mut both, rgba(1, 1, 50, 50));
+    feed(&mut both, image("a=T,f=32,i=8,s=50,v=50,m=1", &pixels(1, 50, 30, 4)));
+    let blobs = |max: usize| {
+        let export = both.export_keyframe(max);
+        assert!(!export.transfer_dropped && export.snapshot.unwrap().len() <= max);
+        export.blobs.len()
+    };
+    let fits = whole(&both).len() + TABLE_END;
+    assert_eq!((blobs(fits), blobs(fits - 1)), (0, 1));
+
     let mut shown = engine();
     feed(&mut shown, rgba(1, 1, 50, 50));
     let snapshot = whole(&shown);

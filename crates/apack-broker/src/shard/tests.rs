@@ -4265,6 +4265,33 @@ mod image_source_shard_tests {
         }
     }
 
+    /// A hang-up whose shell is still there when it is first looked at ends once the shell has gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_hang_up_ends_once_its_shell_has_gone() {
+        use apack_os::signal::{ChildExitProbe, probe_child_exit_unreaped};
+        let (mut runner, _rx) = make_test_runner();
+        runner.shared.kill_escalate_after = Duration::from_secs(60);
+        let sid = SessionId::new(1).unwrap();
+        start_program(&mut runner, sid, ["/bin/sh", "-c", "trap '' HUP; echo READY; exec sleep 60"]);
+        assert!(run_until(&mut runner, Duration::from_secs(10), |r| cursor_text(r, sid).contains("READY")));
+        let leader = runner.sessions[&sid].pid.unwrap().pid() as u32;
+        runner.end_session(sid, End::HangUp);
+        runner.try_reap_session(sid);
+        assert!(runner.sessions.contains_key(&sid) && process_runs(leader));
+
+        let _ = apack_os::signal::deliver_signal(
+            leader,
+            apack_proto::types::SignalKind::Kill,
+            apack_proto::types::SignalScope::Group,
+        );
+        while probe_child_exit_unreaped(leader) == ChildExitProbe::StillRunning {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        runner.try_reap_session(sid);
+        assert!(!runner.sessions.contains_key(&sid));
+    }
+
     /// A stopping shard ends a session as its ending's grace running out does: hung up, a shell that still runs
     /// goes with its process group, though a job there ignores hang-ups; being killed, all that is found goes.
     #[cfg(unix)]
@@ -4323,6 +4350,32 @@ mod image_source_shard_tests {
         assert_eq!(runner.terminals_checked, looked);
         runner.reopen_terminals(looked + TERMINAL_RECHECK);
         assert_eq!(runner.terminals_checked, looked + TERMINAL_RECHECK);
+    }
+
+    /// Only a terminal that was let go of is read for having been opened again, and it only when the session may
+    /// be read: one in use is the poller's.
+    #[cfg(unix)]
+    #[test]
+    fn only_let_go_terminals_that_may_be_read_are_looked_at() {
+        let (mut runner, _rx) = make_test_runner();
+        let sid = SessionId::new(1).unwrap();
+        start_program(&mut runner, sid, ["/bin/sh", "-c", "printf HERE; exec sleep 60"]);
+        let Some(&LivePty::Unix { token, .. }) = runner.sessions[&sid].pty.as_ref() else { unreachable!() };
+        // Until there is something to read, which is left unread.
+        let mut events = Vec::new();
+        while !events.iter().any(|e: &apack_os::pty_poller::PollEvent| e.token == token && e.readable) {
+            events.clear();
+            runner.poller.poll(&mut events, Some(Duration::from_secs(10))).unwrap();
+        }
+        for (let_go, paused, read) in [(false, false, false), (true, true, false), (true, false, true)] {
+            let sess = runner.sessions.get_mut(&sid).unwrap();
+            sess.paused_by_stream = paused;
+            let Some(LivePty::Unix { eof, .. }) = sess.pty.as_mut() else { unreachable!() };
+            *eof = let_go;
+            runner.reopen_terminals(runner.terminals_checked + TERMINAL_RECHECK);
+            assert_eq!(cursor_text(&runner, sid).contains("HERE"), read, "let go {let_go}, paused {paused}");
+        }
+        runner.force_drop_session(sid);
     }
 
     /// A program can close its terminal and open it again later. What it writes then is read, though the

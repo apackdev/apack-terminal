@@ -624,6 +624,7 @@ fn a_case_sensitive_search_finds_a_needle_with_blanks_around_it_in_a_longer_run_
         assert_eq!(lines_with(&text, " FOO"), [2], "{before:?}");
         assert_eq!(lines_with(&text, " foo "), [1], "{before:?}");
         assert_eq!(lines_with(&text, " fOO"), [0u64; 0], "{before:?}");
+        assert_eq!(lines_with(&text, " foO"), [0u64; 0], "{before:?}");
     }
     assert_eq!(lines_with("x  Foo", "  Foo"), [0]);
     assert_eq!(lines_with("x Foo", "  Foo"), [0u64; 0], "one blank is not two");
@@ -1477,7 +1478,10 @@ fn snapshot_export_mid_sequence_at_ground_corrupt_rejection_and_blink_preservati
     assert_eq!(last_snapshot_record_end(&snap[..5]), 5);
 
     // Exceeding `max_bytes` must fail with `OUT_OF_SPACE` rather than returning an unrestorable truncated snapshot.
-    assert!(src.export_snapshot(snap.len() / 2).is_err());
+    for max in [0, snap.len() / 2, snap.len() - 1] {
+        assert_eq!(src.export_snapshot(max).unwrap_err().code, ghostty_vt_rs_sys::Result::OUT_OF_SPACE, "{max}");
+    }
+    assert!(src.export_snapshot(snap.len()).unwrap() == snap);
 
     // Destination has `cursor_defaults = (Bar, false)` -> restoring MUST preserve `src`'s blinking=true
     // WITHOUT corrupting the in-flight `\x1b[38;2;` CSI continuation!

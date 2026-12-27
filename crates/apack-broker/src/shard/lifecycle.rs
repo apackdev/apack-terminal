@@ -1013,3 +1013,31 @@ pub(crate) fn parse_exit_status(status: &portable_pty::ExitStatus) -> (Option<i3
         (Some(status.exit_code() as i32), None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// A kill's search for what was started since its sweep reads the processes at intervals, and until one
+    /// is over it counts something as left.
+    #[cfg(unix)]
+    #[test]
+    fn a_kill_looks_again_once_an_interval() {
+        use super::{End, Ending, Sight, TERMINATE_POLL_INTERVAL, look_again};
+        use apack_os::signal::{ChildExitProbe, probe_child_exit_unreaped};
+        use std::time::{Duration, Instant};
+        // Gone, with its PID kept from anything else until it is waited for.
+        let mut leader = std::process::Command::new("true").spawn().unwrap();
+        while probe_child_exit_unreaped(leader.id()) == ChildExitProbe::StillRunning {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let start = Instant::now();
+        let mut ending = Ending::new(End::Kill, start);
+        let next = start + TERMINATE_POLL_INTERVAL;
+        for (now, left, looked) in
+            [(start, false, start), (next - Duration::from_nanos(1), true, start), (next, false, next)]
+        {
+            assert_eq!(look_again(&mut ending, leader.id(), false, &mut Sight::default(), now), left);
+            assert_eq!(ending.looked, Some(looked));
+        }
+        leader.wait().unwrap();
+    }
+}

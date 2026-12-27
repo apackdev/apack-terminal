@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::directory::claim_recording_dir;
-use crate::format::{MAX_SEGMENT_RECORDS, TimedRecord};
+use crate::format::{MAX_SEGMENT_RECORDS, TimedRecord, hash_segment_records};
 use crate::reader::index_segments;
 use crate::writer::{
     DiskOp, MAX_RETRY_DELAY, MIN_RETRY_DELAY, RefusedLiveBlobs, Shared, Worker, WorkerCmd, next_retry_delay,
@@ -154,24 +154,32 @@ fn a_failed_write_loses_only_what_it_did_not_write() {
     );
 }
 
-#[test]
-fn what_was_written_of_output_that_fails_halfway_is_not_missing() {
-    let tmp = tempdir().unwrap();
-    let registry = RecordingRegistry::new();
-    let mut writer = writer_in(tmp.path(), WalConfig::default(), &registry);
+/// A writer in `dir` whose disk failed after the first of two records of output, 5 bytes short.
+fn writer_that_failed_halfway(dir: &Path, registry: &RecordingRegistry) -> WalWriter {
+    let mut writer = writer_in(dir, WalConfig::default(), registry);
     writer.start_segment_with_keyframe(100, &keyframe()).unwrap();
     writer.faults.lock().unwrap().push(DiskOp::AppendAfter(2));
     let output = vec![b'x'; MAX_RECORD_PAYLOAD + 5];
     assert!(matches!(writer.record_output(110, &output, true), Err(WalError::Io(_))));
     writer.faults.lock().unwrap().clear();
-    drop(writer);
-    let mut writer = writer_in(tmp.path(), WalConfig::default(), &registry);
+    writer
+}
+
+#[test]
+fn what_was_written_of_output_that_fails_halfway_is_not_missing() {
+    let tmp = tempdir().unwrap();
+    let registry = RecordingRegistry::new();
+    writer_that_failed_halfway(tmp.path(), &registry).seal_active().unwrap();
+    assert_eq!(tails(tmp.path(), &registry)[0][1..], [(110, gap(5, GapReason::DiskError))]);
+}
+
+#[test]
+fn what_was_written_of_output_that_fails_halfway_is_kept_by_a_writer_that_goes() {
+    let tmp = tempdir().unwrap();
+    let registry = RecordingRegistry::new();
+    drop(writer_that_failed_halfway(tmp.path(), &registry));
+    drop(writer_in(tmp.path(), WalConfig::default(), &registry));
     assert_eq!(tails(tmp.path(), &registry)[0].len(), 1, "the writer was dropped before it could say what is missing");
-    writer.faults.lock().unwrap().push(DiskOp::AppendAfter(3));
-    assert!(matches!(writer.record_output(120, &output, true), Err(WalError::Io(_))));
-    writer.faults.lock().unwrap().clear();
-    writer.seal_active().unwrap();
-    assert_eq!(tails(tmp.path(), &registry)[0][2..], [(120, gap(5, GapReason::DiskError))]);
 }
 
 #[test]
@@ -483,9 +491,12 @@ fn a_segment_holds_only_so_many_records() {
         writer_in(tmp.path(), WalConfig { segment_target_bytes: u64::MAX, ..WalConfig::default() }, &registry);
     writer.start_segment_with_keyframe(100, &keyframe()).unwrap();
     // The keyframe is the first of them.
-    for count in 2..=MAX_SEGMENT_RECORDS - 8 {
+    let half = MAX_SEGMENT_RECORDS / 2;
+    let counts = [2, half - 1, half, MAX_SEGMENT_RECORDS - 8];
+    for count in counts {
+        writer.count_records_as(count - 1);
         let hint = writer.record_output(100, b"x", true).unwrap();
-        assert_eq!(hint == RolloverHint::NeedKeyframe, count >= MAX_SEGMENT_RECORDS / 2, "{count}");
+        assert_eq!(hint == RolloverHint::NeedKeyframe, count >= half, "{count}");
     }
     // Output leaves room to say that some is missing.
     assert_eq!(writer.record_output(200, b"lost", false).unwrap(), RolloverHint::NeedKeyframe);
@@ -494,20 +505,32 @@ fn a_segment_holds_only_so_many_records() {
         written += 1;
     }
     assert_eq!(written, 7);
-    writer.seal_active().unwrap();
     drop(writer);
 
-    let path = tmp.path().join(segment_filename(1));
-    let mut bytes = fs::read(&path).unwrap();
+    let mut bytes = fs::read(tmp.path().join(segment_filename(1))).unwrap();
     let scan = scan_segment(&bytes);
-    assert_eq!(scan.records.len(), MAX_SEGMENT_RECORDS as usize);
-    assert_eq!(scan.records[MAX_SEGMENT_RECORDS as usize - 8].record, gap(4, GapReason::BacklogOverflow));
-    assert!(scan.footer.is_some());
-    // A file with more is read up to there.
-    bytes.truncate(scan.valid_records_end);
-    encode_framed_record(400, &WalRecord::Output(b"x".to_vec()), &mut bytes).unwrap();
+    let missing = 1 + counts.len();
+    assert_eq!(scan.records.len(), missing + 1 + written);
+    assert_eq!(scan.records[missing].record, gap(4, GapReason::BacklogOverflow));
+
+    // A segment with as many as there can be is read with its footer, and one with more up to there.
+    bytes.truncate(scan.keyframe_end);
+    for _ in 1..MAX_SEGMENT_RECORDS {
+        encode_framed_record(100, &WalRecord::Output(b"x".to_vec()), &mut bytes).unwrap();
+    }
+    let footer = SegmentFooter {
+        first_ms: 100,
+        last_ms: 100,
+        records_end_offset: bytes.len() as u64,
+        record_count: MAX_SEGMENT_RECORDS,
+        records_sha256: hash_segment_records(&bytes),
+    };
+    let scan = scan_segment(&[&bytes[..], &footer.encode()].concat());
+    assert_eq!((scan.records.len(), scan.footer), (MAX_SEGMENT_RECORDS as usize, Some(footer)));
+    let full = bytes.len();
+    encode_framed_record(100, &WalRecord::Output(b"x".to_vec()), &mut bytes).unwrap();
     let scan = scan_segment(&bytes);
-    assert_eq!(scan.records.len(), MAX_SEGMENT_RECORDS as usize);
+    assert_eq!((scan.records.len(), scan.valid_records_end), (MAX_SEGMENT_RECORDS as usize, full));
     assert!(scan.had_torn_tail && !scan.unsupported);
 }
 

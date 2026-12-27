@@ -1099,10 +1099,12 @@ mod tests {
         }
     }
 
-    /// Records 200 PTY reads each carrying a new image (`i=7`, replacing the last), each read
+    /// Records 80 PTY reads each carrying a new image (`i=7`, replacing the last), each read
     /// ending inside an unterminated OSC when `never_ground`, through the same calls a shard makes
-    /// per read and per idle tick. Returns `(bytes on disk, blob files on disk)`.
-    fn record_images(budget: u64, never_ground: bool) -> (u64, usize) {
+    /// per read and per idle tick, and checks that the recording stays within its budget, which either
+    /// the reads or their images would fill. Returns the blob files on disk.
+    fn record_images(never_ground: bool) -> usize {
+        let budget = 64 * 1024;
         let tmp = tempfile::tempdir().unwrap();
         let rec_dir = tmp.path().join("rec");
         let reg = RecordingRegistry::new();
@@ -1131,7 +1133,8 @@ mod tests {
         assert!(sess.wal_has_segment);
         let mut seed = 0x1234_5678u32;
         let mut max_disk = 0;
-        for i in 0u64..200 {
+        let (mut read, mut images) = (0, 0);
+        for i in 0u64..80 {
             let mut px = vec![0u8; 16 * 16 * 4];
             for b in &mut px {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -1149,6 +1152,8 @@ mod tests {
             if never_ground {
                 chunk.extend_from_slice(b"\x1b]0;x");
             }
+            read += chunk.len() as u64;
+            images += png.len() as u64;
             let mut fx = Vec::new();
             let now_ms = 200 + i;
             sess.machine.on_pty_output(
@@ -1177,26 +1182,27 @@ mod tests {
         let blobs = std::fs::read_dir(rec_dir.join("blobs")).map(|d| d.count()).unwrap_or(0);
         close_session_wal(&mut sess, &abi_hash, &store, &reaper);
         assert!(reaper.drain_bounded(std::time::Duration::from_secs(5)));
-        (max_disk, blobs)
+        assert!(read.min(images) > budget + 8 * 1024, "{read} bytes read, {images} of images");
+        // The budget less the active segment, which is never evicted (a target of 4 KiB, then the read
+        // that passed it).
+        assert!(max_disk <= budget + 8 * 1024, "{max_disk} bytes on disk");
+        blobs
     }
 
     /// Audit H2: PTY output that never returns to ground (each read a complete image, then the
     /// start of an OSC) never lets a rollover keyframe come; the blobs it writes are still kept only
-    /// while on screen, and the recording stays within its budget, as it does on ground.
+    /// while on screen, and the recording stays within its budget.
     #[test]
     fn audit_hostile_output_never_at_ground_keeps_blobs_within_budget() {
-        let budget = 64 * 1024;
-        for never_ground in [false, true] {
-            let (max_disk, blobs) = record_images(budget, never_ground);
-            // The budget less the active segment, which is never evicted (a target of 4 KiB, then
-            // the read that passed it).
-            assert!(max_disk <= budget + 8 * 1024, "never_ground={never_ground}: {max_disk} bytes on disk");
-            if never_ground {
-                // No keyframe since the first: only the image on screen (and perhaps the one the
-                // keyframe holds). On ground each retained keyframe keeps the image it showed.
-                assert!(blobs <= 2, "{blobs} blob files");
-            }
-        }
+        let blobs = record_images(true);
+        // No keyframe since the first: only the image on screen (and perhaps the one the keyframe holds).
+        assert!(blobs <= 2, "{blobs} blob files");
+    }
+
+    /// On ground each retained keyframe keeps the image it showed, within the same budget.
+    #[test]
+    fn audit_hostile_output_at_ground_keeps_blobs_within_budget() {
+        record_images(false);
     }
 
     /// Audit finding 18: an image larger than the recording keeps (half its budget) is skipped

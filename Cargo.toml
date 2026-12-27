@@ -37,7 +37,7 @@ tempfile = "3.27.0"
 name = "v2_bench"
 harness = false
 
-# **The PNG decoder and memchr are built optimised in debug/test builds too**: they are pure
+# **The PNG decoder, memchr and SHA-256 are built optimised in debug/test builds too**: they are pure
 # dependencies compiled once and never mutated, keeping test & mutation runs fast.
 [profile.dev.package.png]
 opt-level = 3
@@ -48,6 +48,8 @@ opt-level = 3
 [profile.dev.package.crc32fast]
 opt-level = 3
 [profile.dev.package.memchr]
+opt-level = 3
+[profile.dev.package."sha2@0.10"]
 opt-level = 3
 
 # Mild optimisation for test builds so heavy VT/WAL/simulation tests stay fast under nextest deadlines.

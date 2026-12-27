@@ -346,21 +346,22 @@ impl GhosttyEngine {
     /// unrestorable snapshot missing its `FINISH` record). [`Self::export_keyframe`] leaves out what
     /// does not fit instead.
     pub fn export_snapshot(&self, max_bytes: usize) -> Result<Vec<u8>, GhosttyError> {
+        let trailer = self.kitty_trailer().encode();
+        // What is left of `max_bytes`, and nothing from the first piece on that does not fit.
+        let mut room = max_bytes.checked_sub(trailer.len());
         let mut out = Vec::new();
-        let mut cut = false;
         let res = self.encode_into(&mut |data| {
-            cut |= data.len() > max_bytes.saturating_sub(out.len());
-            if !cut {
+            room = room.and_then(|left| left.checked_sub(data.len()));
+            if room.is_some() {
                 out.extend_from_slice(data);
             }
-            !cut
+            room.is_some()
         });
-        let trailer = self.kitty_trailer();
-        if cut || out.len().saturating_add(trailer.encoded_len()) > max_bytes {
+        if room.is_none() {
             return Err(GhosttyError { call: "export_snapshot", code: sys::Result::OUT_OF_SPACE });
         }
         GhosttyError::check("ghostty_snapshot_encode", res)?;
-        out.extend_from_slice(&trailer.encode());
+        out.extend_from_slice(&trailer);
         Ok(out)
     }
 

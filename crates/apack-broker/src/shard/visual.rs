@@ -589,7 +589,23 @@ mod tests {
     /// The engine deletes pictures near its cap on placements, all that is placed of one at once. Those
     /// lowest on the screen are the ones to keep.
     #[test]
-    fn the_highest_of_too_many_pictures_are_left_out() {
+    fn the_highest_row_of_too_many_pictures_is_left_out() {
+        redraw_a_row_too_many(0, 1, 16);
+    }
+
+    #[test]
+    fn the_first_of_a_row_is_left_out_for_one_picture_more() {
+        redraw_a_row_too_many(1, 1, 15);
+    }
+
+    #[test]
+    fn two_rows_are_left_out_for_a_row_of_pictures_more() {
+        redraw_a_row_too_many(16, 2, 16);
+    }
+
+    /// Redraws rows of 16 pieces of a picture, a row more than there may be, and `extra` pictures on the
+    /// lowest: `on_highest` are left on the row `highest`, none above it, and all below.
+    fn redraw_a_row_too_many(extra: usize, highest: u64, on_highest: usize) {
         let store = Arc::new(Mutex::new(ImageStore::default()));
         let png = encode_png_rgba(1, 1, &[1, 2, 3, 255]).unwrap();
         let blob = store.lock().unwrap().insert_encoded(apack_proto::types::ImageEncoding::Png, png).unwrap();
@@ -608,26 +624,28 @@ mod tests {
                     .collect(),
             })
             .collect();
-        for (extra, highest) in [(0, 1), (1, 1), (16, 2)] {
-            let mut again = engine(&store);
-            visual.images = (0..extra)
-                .map(|_| ImagePlacement {
-                    blob,
-                    line: rows - 1,
-                    col: 17,
-                    source_rect: [0, 0, 1, 1],
-                    cell_offset: [0, 0],
-                    pixel_size: [1, 1],
-                    cell_span: [1, 1],
-                    z_index: 0,
-                })
-                .collect();
-            redraw(&mut again, &visual);
-            let images = again.images();
-            assert_eq!(images.len(), MAX_PLACED, "{extra}");
-            assert_eq!(images.iter().map(|image| image.line).min(), Some(highest), "{extra}");
-            assert_eq!(images.iter().filter(|image| image.line == highest).count(), if extra == 1 { 15 } else { 16 });
-        }
+        visual.images = vec![
+            ImagePlacement {
+                blob,
+                line: rows - 1,
+                col: 17,
+                source_rect: [0, 0, 1, 1],
+                cell_offset: [0, 0],
+                pixel_size: [1, 1],
+                cell_span: [1, 1],
+                z_index: 0,
+            };
+            extra
+        ];
+        let mut again = engine(&store);
+        redraw(&mut again, &visual);
+        let images = again.images();
+        assert_eq!(images.len(), MAX_PLACED);
+        assert_eq!(images.iter().map(|image| image.line).min(), Some(highest));
+        assert_eq!(images.iter().filter(|image| image.line == highest).count(), on_highest);
+        // There is room for what the program draws next, which deletes none of them.
+        again.feed(picture("a=T,C=1,i=1", 1, 1).as_bytes(), &mut Vec::new());
+        assert_eq!(again.images().len(), MAX_PLACED + 1);
     }
 
     #[test]

@@ -731,8 +731,8 @@ impl GhosttyEngine {
             };
             cur_line = next;
         }
-        // The last row wraps and is empty but for its padding, so the blanks before it end the text.
-        if !wait_scan && in_wrapped_line && pending_spaces > 0 {
+        // When the last row wraps and is empty but for its padding, the blanks before it end the text.
+        if !wait_scan && in_wrapped_line {
             visit(pending_newlines, pending_spaces, "");
         }
     }
