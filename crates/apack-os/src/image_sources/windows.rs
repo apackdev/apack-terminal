@@ -142,6 +142,27 @@ fn if_same_file(contents: File, leaf: &File) -> Option<File> {
     (file_id(&contents)? == file_id(leaf)?).then_some(contents)
 }
 
+/// Opens the directories that lead to the last of `components`, one in the other from `parent` on, as far as
+/// they may be opened. Returns the last one opened and the components that are left from there, or `None` if
+/// one is a link or no directory.
+fn open_directories<'a>(mut parent: File, components: &'a [&'a str]) -> Option<(File, &'a [&'a str])> {
+    let (_, directories) = components.split_last()?;
+    let mut rest = components;
+    for directory in directories {
+        let wide: Vec<u16> = directory.encode_utf16().collect();
+        let root = parent.as_raw_handle() as HANDLE;
+        let Some(next) = nt_open(root, &wide, DIR_ACCESS, DIR_OPTIONS, OBJ_CASE_INSENSITIVE) else {
+            break;
+        };
+        if !is_directory(&next) {
+            return None;
+        }
+        parent = next;
+        rest = &rest[1..];
+    }
+    Some((parent, rest))
+}
+
 /// Opens `path` read-only on Windows using handle-relative `NtCreateFile` traversal after verifying
 /// an explicit local fixed/RAM-disk drive root, no link along any hop, and a post-open normalized
 /// DOS disk path.
@@ -161,26 +182,11 @@ pub fn open_file(path: &[u8]) -> Option<File> {
         u16::from(b':'),
         u16::from(b'\\'),
     ];
-    let mut parent = nt_open(std::ptr::null_mut(), &root_wide, DIR_ACCESS, DIR_OPTIONS, OBJ_CASE_INSENSITIVE)?;
-    if !is_directory(&parent) {
+    let drive_root = nt_open(std::ptr::null_mut(), &root_wide, DIR_ACCESS, DIR_OPTIONS, OBJ_CASE_INSENSITIVE)?;
+    if !is_directory(&drive_root) {
         return None;
     }
-
-    let mut rest = components.as_slice();
-    while let [dir, below @ ..] = rest
-        && !below.is_empty()
-    {
-        let wide: Vec<u16> = dir.encode_utf16().collect();
-        let root = parent.as_raw_handle() as HANDLE;
-        let Some(next) = nt_open(root, &wide, DIR_ACCESS, DIR_OPTIONS, OBJ_CASE_INSENSITIVE) else {
-            break;
-        };
-        if !is_directory(&next) {
-            return None;
-        }
-        parent = next;
-        rest = below;
-    }
+    let (parent, rest) = open_directories(drive_root, &components)?;
 
     // Windows lets a user through a directory that they may not open, on the way to a file that they may.
     // From the first such directory on the path is opened in one go, which fails at any link on it.
@@ -390,6 +396,23 @@ mod tests {
         std::fs::write(&unanswered, b"pixels").expect("write");
         set_reparse_tag(&unanswered, TAG);
         assert!(open_file(unanswered.to_string_lossy().as_bytes()).is_none());
+    }
+
+    #[test]
+    fn the_directories_on_the_way_are_opened_one_by_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("a").join("b");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        let opened = |components: &[&str]| {
+            let (last, rest) = open_directories(open_directory(dir.path(), FILE_TRAVERSE), components)?;
+            Some((file_id(&last).expect("id"), rest.len()))
+        };
+        let id = |path: &std::path::Path| file_id(&open_directory(path, 0)).expect("id");
+        assert_eq!(opened(&["a", "b", "img.bin"]), Some((id(&nested), 1)));
+        assert_eq!(opened(&["img.bin"]), Some((id(dir.path()), 1)));
+        let up_to_a = Some((id(&dir.path().join("a")), 2));
+        assert_eq!(opened(&["a", "missing", "img.bin"]), up_to_a, "what cannot be opened is left");
+        assert_eq!(opened(&[]), None);
     }
 
     #[test]
