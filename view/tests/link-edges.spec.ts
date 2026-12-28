@@ -79,6 +79,44 @@ describe('a link on a wrapped line', () => {
     expect(linkAt(over.parts.at(-1)!, 1, [urls], over.rowAt, 40)).toBeNull()
   })
 
+  describe('longer than is read of it', () => {
+    const url = 'https://example.com/some/path'
+    const list = (join: string, count: number) => wrapped(Array<string>(count).fill(url).join(join), 100)
+    const middle = (parts: readonly PackedRow[], detectors: readonly Detector[], known = parts) => {
+      const own = parts[parts.length >> 1]!
+      const column = own.text.indexOf('example')
+      expect(column).toBeGreaterThan(0)
+      return { found: findLink(own, column, detectors, (line) => known[line], 100), own }
+    }
+    /** As `urls` is, but not known to end at a quote */
+    const other: Detector = { kind: 'other', find: (text) => urls.find(text) }
+
+    it.each(['","', '\u201d', '<br>'])('is offered where %j ends it, with no blank on the line', (join) => {
+      const parts = list(join, 1_000)
+      expect(parts.length * 100).toBeGreaterThan(3 * MAX_JOINED_CELLS)
+      expect(middle(parts, [urls]).found).toMatchObject({ target: url, kind: 'url' })
+      expect(middle(parts, [other]).found).toMatchObject({ target: url, kind: 'other' })
+    })
+
+    it('is offered though the rows beyond the quotes are not loaded, which another detector waits for', () => {
+      const parts = list('","', 1_000)
+      const { own } = middle(parts, [urls])
+      const near = parts.map((part) => (Math.abs(part.line - own.line) <= 2 ? part : undefined)) as PackedRow[]
+      expect(middle(parts, [urls], near).found).toMatchObject({ target: url })
+      expect(middle(parts, [other], near).found).toBe(own.line - 3)
+    })
+
+    it('is not offered where nothing ends it, and no row is asked for in vain', () => {
+      const parts = list('/', 1_000)
+      const { own } = middle(parts, [urls])
+      expect(middle(parts, [urls]).found).toBeNull()
+      expect(middle(parts, [other]).found).toBeNull()
+      // The row above could be asked for, and the match would still go on too far below.
+      const below = parts.map((part) => (part.line >= own.line ? part : undefined)) as PackedRow[]
+      expect(middle(parts, [urls], below).found).toBeNull()
+    })
+  })
+
   it('is cut nowhere by a caller that gives no rows, who is told of no link instead', () => {
     expect(linkAt(rows[0]!, 1, [urls])).toBeNull()
     expect(linkAt(row(9, 'https://a.example'), 1, [urls])?.target).toBe('https://a.example')

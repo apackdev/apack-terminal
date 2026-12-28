@@ -784,6 +784,7 @@ fn capture_keyframe(engine: &GhosttyEngine, size: GridSize, cell_px: CellPx) -> 
         marks_active_vouched_seq: None,
         marks_refused: 0,
         last_cwd: None,
+        host_name: engine.host_name().to_owned(),
         commands: vec![],
     };
     let export = engine.export_keyframe(apack_wal::MAX_ENGINE_SNAPSHOT_BYTES);

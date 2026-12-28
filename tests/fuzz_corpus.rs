@@ -544,6 +544,7 @@ fn regenerate_fuzz_seeds() {
             marks_active_vouched_seq: None,
             marks_refused: 1,
             last_cwd: Some(String::from("/tmp")),
+            host_name: String::from("host"),
             commands: Vec::new(),
         },
         engine: None,

@@ -395,6 +395,17 @@ pub(super) fn selection_matches_exact(formatter: sys::Formatter, sel: &sys::Sele
     matched
 }
 
+/// Whether `host`, which a shell reported, is the machine of the name `host_name`.
+///
+/// Prompts often report the name without its domain (`%m` in zsh, `hostname -s`), or with it where the system goes
+/// by the short one (`hostname -f`), so where one of the two has no domain, the other's is not compared.
+fn same_machine(host: &str, host_name: &str) -> bool {
+    let first_label = |name: &str| name.split('.').next().unwrap_or_default().to_ascii_lowercase();
+    let either_is_short = !host.contains('.') || !host_name.contains('.');
+    host.eq_ignore_ascii_case(host_name)
+        || (either_is_short && !host_name.is_empty() && first_label(host) == first_label(host_name))
+}
+
 /// Decodes a reported working directory, on a machine of the name `host_name`.
 ///
 /// One on this machine is given as its path. One on another machine keeps its host, as a `file://host/path`
@@ -408,7 +419,7 @@ pub(crate) fn decode_cwd(raw: &str, host_name: &str) -> String {
     let Some((host, path)) = url.and_then(|url| Some(url.split_at(url.find('/')?))) else {
         return raw.to_owned();
     };
-    if !["", "localhost", host_name].iter().any(|local| host.eq_ignore_ascii_case(local)) {
+    if !["", "localhost"].iter().any(|local| host.eq_ignore_ascii_case(local)) && !same_machine(host, host_name) {
         return if encoded { raw.to_owned() } else { format!("file://{host}{}", path.replace('%', "%25")) };
     }
     let path = if encoded { percent_decode(path) } else { path.to_owned() };

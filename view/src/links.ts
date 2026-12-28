@@ -121,10 +121,11 @@ function safeDeclaredTarget(target: string): string | null {
 const AFTER_URL =
   '<>"\'`\u00ab\u00bb\u201c-\u201f\u2039\u203a\u2500-\u259f\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65'
 
-const URL_CANDIDATE = new RegExp(
-  `\\b(?:https?|ftp|file):\\/\\/[^\\s${AFTER_URL}${FORBIDDEN_TARGET_CHARS.source.slice(1, -1)}]+`,
-  'g',
-)
+/** What no URL in text holds, so that one never goes on past it */
+const NOT_IN_URL = `\\s${AFTER_URL}${FORBIDDEN_TARGET_CHARS.source.slice(1, -1)}`
+const ENDS_URL = new RegExp(`[${NOT_IN_URL}]`)
+
+const URL_CANDIDATE = new RegExp(`\\b(?:https?|ftp|file):\\/\\/[^${NOT_IN_URL}]+`, 'g')
 
 /**
  * URLs with a scheme a person would recognise. What may follow one in prose — a full stop, a closing quote, a
@@ -296,6 +297,21 @@ export function linkAt(
   return typeof found === 'number' ? null : found
 }
 
+/** A row that a wrapped line goes on into and that was not read */
+interface UnreadRow {
+  readonly line: number
+  /** More than `MAX_JOINED_CELLS` away, so not read even when it is known */
+  readonly tooFar: boolean
+}
+
+/** Whether what `detector` matched may go on into `unread`, with the text `between` the two. */
+function mayGoOn(detector: Detector, between: string, unread: UnreadRow): boolean {
+  if (detector === urls) return !ENDS_URL.test(between)
+  // What ends a match of another detector is not known, but for a blank. A row that can be asked for is, to be
+  // sure. One that is too far away is never read, and only a match that reaches it is taken to go on there.
+  return unread.tooFar ? between === '' : !/\s/.test(between)
+}
+
 /** As `linkAt`, but answers the line of the row that has to be known first where that is what is missing. */
 export function findLink(
   row: PackedRow,
@@ -332,26 +348,29 @@ export function findLink(
 
   if (detectors.length === 0) return null
 
-  // 2. Join the wrapped logical line, noting the first row on each side that it goes on into but is not read
+  // 2. Join the wrapped logical line, noting the first row on each side that it goes on into but is not read: one
+  // that is not known, or is too far away
   const joined: PackedRow[] = [row]
   const mostRows = Math.ceil(MAX_JOINED_CELLS / Math.max(1, columns ?? 1))
-  let unreadAbove: number | null = null
+  let unreadAbove: UnreadRow | null = null
   for (let line = row.line - 1; line >= 0; line -= 1) {
     const above = rowAt(line)
     if (above === null || (above !== undefined && !isWrapped(above))) break
-    if (above === undefined || row.line - line > mostRows) {
-      unreadAbove = line
+    const tooFar = row.line - line > mostRows
+    if (above === undefined || tooFar) {
+      unreadAbove = { line, tooFar }
       break
     }
     joined.unshift(above)
   }
-  let unreadBelow: number | null = null
+  let unreadBelow: UnreadRow | null = null
   for (let last = row; isWrapped(last); ) {
     const line = last.line + 1
     const next = rowAt(line)
     if (next === null) break
-    if (next === undefined || line - row.line > mostRows) {
-      unreadBelow = line
+    const tooFar = line - row.line > mostRows
+    if (next === undefined || tooFar) {
+      unreadBelow = { line, tooFar }
       break
     }
     joined.push(next)
@@ -408,9 +427,12 @@ export function findLink(
       if (offset < match.start || offset >= match.end) continue
       const target = match.target ?? text.slice(match.start, match.end)
       if (namesRemoteFile(target)) continue
-      // With nothing blank between it and a row that is not read, what matched may go on there.
-      if (unreadAbove !== null && !/\s/.test(text.slice(0, match.start))) return unreadAbove
-      if (unreadBelow !== null && !/\s/.test(text.slice(match.end))) return unreadBelow
+      const above = unreadAbove && mayGoOn(detector, text.slice(0, match.start), unreadAbove) ? unreadAbove : null
+      const below = unreadBelow && mayGoOn(detector, text.slice(match.end), unreadBelow) ? unreadBelow : null
+      // Asking for a row does not help a match that goes on too far away.
+      if (above?.tooFar || below?.tooFar) return null
+      const unread = above ?? below
+      if (unread) return unread.line
       // The cells whose text starts inside the match, on each row it spans.
       const runs: LinkRun[] = []
       let ownRun: LinkRun | undefined

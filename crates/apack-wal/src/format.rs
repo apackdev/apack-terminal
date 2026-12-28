@@ -257,6 +257,9 @@ pub struct VisualKeyframe {
     pub marks_refused: u64,
     /// Last accepted shell working directory at keyframe capture time, if any.
     pub last_cwd: Option<String>,
+    /// The name of the machine at keyframe capture time, which tells the directories reported in the records that
+    /// follow as being on it from those on another. Empty if it was not known.
+    pub host_name: String,
     /// Bounded command history ring (`<= MAX_COMMANDS`).
     pub commands: Vec<CommandRecord>,
 }
@@ -288,6 +291,7 @@ impl VisualKeyframe {
             marks_active_vouched_seq: _,
             marks_refused: _,
             last_cwd,
+            host_name,
             commands,
         } = self;
         check_payload_limit(palette.palette.len(), MAX_PALETTE_OVERRIDES, "visual palette overrides")?;
@@ -304,6 +308,7 @@ impl VisualKeyframe {
         if let Some(cwd) = last_cwd {
             check_payload_limit(cwd.len(), apack_proto::MAX_STRING_BYTES, "visual last_cwd")?;
         }
+        check_payload_limit(host_name.len(), apack_proto::MAX_STRING_BYTES, "visual host_name")?;
         check_payload_limit(commands.len(), MAX_COMMANDS, "visual commands")?;
         for cmd in commands {
             if let Some(text) = &cmd.command {
@@ -336,6 +341,7 @@ impl VisualKeyframe {
             marks_active_vouched_seq: _,
             marks_refused: _,
             last_cwd,
+            host_name,
             commands,
         } = self;
         let mut degraded = false;
@@ -365,6 +371,7 @@ impl VisualKeyframe {
         if let Some(cwd) = last_cwd {
             degraded |= truncate_utf8_to_max(cwd, apack_proto::MAX_STRING_BYTES);
         }
+        degraded |= truncate_utf8_to_max(host_name, apack_proto::MAX_STRING_BYTES);
         degraded |= clamp_front(commands, MAX_COMMANDS);
         for cmd in commands.iter_mut() {
             if let Some(text) = &mut cmd.command {
@@ -395,6 +402,7 @@ impl VisualKeyframe {
             marks_active_vouched_seq: _,
             marks_refused: _,
             last_cwd,
+            host_name,
             commands,
         } = self;
         let mut total = 128usize.saturating_add(palette.palette.len().saturating_mul(4));
@@ -411,6 +419,7 @@ impl VisualKeyframe {
         if let Some(cwd) = last_cwd {
             total = total.saturating_add(cwd.len());
         }
+        total = total.saturating_add(host_name.len());
         for cmd in commands {
             total = total
                 .saturating_add(cmd.command.as_ref().map_or(0, String::len))
@@ -437,6 +446,7 @@ impl VisualKeyframe {
         w.opt(self.marks_active_vouched_seq.as_ref(), |w, seq| w.var_u64(*seq));
         w.var_u64(self.marks_refused);
         w.opt(self.last_cwd.as_ref(), |w, cwd| w.str(cwd));
+        w.str(&self.host_name);
         w.slice(&self.commands, |w, cmd| cmd.encode(w));
     }
 
@@ -459,6 +469,7 @@ impl VisualKeyframe {
         let marks_active_vouched_seq = r.opt(Reader::var_u64)?;
         let marks_refused = r.var_u64()?;
         let last_cwd = r.opt(Reader::str)?;
+        let host_name = r.str()?;
         let commands = r.vec_bounded(MAX_COMMANDS, "visual commands", CommandRecord::decode)?;
         Ok(Self {
             size,
@@ -477,6 +488,7 @@ impl VisualKeyframe {
             marks_active_vouched_seq,
             marks_refused,
             last_cwd,
+            host_name,
             commands,
         })
     }

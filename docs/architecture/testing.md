@@ -134,7 +134,8 @@ Windows runner for `.cargo/windows-only` files (`.github/workflows/mutants.yml`)
   on any crash, panic, sanitizer violation, or OOM.
 - **Nightly Fuzzing (`.github/workflows/fuzz.yml`):** Automatically discovers every `[[bin]]` target in
   `fuzz/Cargo.toml` and fuzzes each with libFuzzer + persisted corpora. The targets that build a real engine per
-  input run in bounded chunks, since AddressSanitizer's own memory grows with every input.
+  input run in bounded chunks, since AddressSanitizer's own memory grows with every input. The smoke check and
+  this run share their sanitizer options and those bounds (`xtask/src/fuzz_smoke.rs`).
 
 ## 6. Repeatable Performance & Flood Benchmarks (`cargo xtask bench`)
 

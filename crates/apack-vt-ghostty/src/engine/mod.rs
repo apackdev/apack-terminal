@@ -117,8 +117,8 @@ pub struct GhosttyConfig {
     pub terminfo_name: String,
     /// Optional shared broker-wide deduplicated [`ImageStore`].
     pub image_store: Option<Arc<Mutex<ImageStore>>>,
-    /// This machine's name, which shells put in the directories they report: one reported with any other
-    /// is on another machine. Empty if not known.
+    /// This machine's name, which shells put in the directories they report, with or without its domain: one
+    /// reported with any other is on another machine. Empty if not known.
     pub host_name: String,
 }
 
@@ -1031,6 +1031,18 @@ impl GhosttyEngine {
     /// Returns a handle to the shared deduplicated [`ImageStore`].
     pub fn image_store(&self) -> &Arc<Mutex<ImageStore>> {
         &self.image_store
+    }
+
+    /// The name of the machine that reported directories are on, [`GhosttyConfig::host_name`] at first.
+    pub fn host_name(&self) -> &str {
+        // SAFETY: the callbacks that borrow this state mutably only run while `&mut self` is held, to feed or
+        // resize the terminal, and none changes the name.
+        unsafe { &(*self.callbacks.as_ptr()).host_name }
+    }
+
+    /// Changes [`Self::host_name`] for the directories reported from here on.
+    pub fn set_host_name(&mut self, host_name: String) {
+        self.callbacks.with_mut(|cb| cb.host_name = host_name);
     }
 
     /// Returns `true` when the VT parser and UTF-8 decoder are cleanly at ground state (no pending continuation).

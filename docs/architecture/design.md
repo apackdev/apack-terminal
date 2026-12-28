@@ -577,7 +577,9 @@ through `safe_fs` (`O_NOFOLLOW | O_NONBLOCK` + regular-file verification):
   budget (`replay_output_with`), then `finish_replay` (monotonically advancing `epoch`, resetting/replaying
   marks & statuses, refreshing `SearchWatch`es, announcing the title and directory there, and forcing full sync):
   1. `VisualKeyframe` — broker-owned, version-stable snapshot of screen rows, up to `1_000` history rows,
-     cursor, modes, palette, image placements, `MarksKey` state, and command history (sanitized on fallback).
+     cursor, modes, palette, image placements, `MarksKey` state, and command history (sanitized on fallback),
+     and the name the machine had, by which the directories reported in the records after it are told from those
+     on another machine: it can change, with the network for instance. A new shell goes by the name of now.
      While the alternate screen is in use it also has the primary one behind it: rows, cursor and images.
      `shard/visual.rs` draws a terminal from it by feeding a new engine the output that shows the same:
      styles, links, wrapped rows, images from `blobs/`, palette, modes, cursor shape, on both screens. An

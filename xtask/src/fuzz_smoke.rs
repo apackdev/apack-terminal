@@ -132,13 +132,32 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Per-process run cap for `snapshot` under AddressSanitizer on Linux.
+/// AddressSanitizer's options for every fuzz run, here and in `.github/workflows/fuzz.yml`.
 ///
-/// Standalone Linux runs without ASan stay flat across 200,000 corrupted snapshots (0 bytes held
-/// after free), whereas ASan's shadow memory grows ~19 KiB per input on `snapshot` regardless
-/// of decode cap, hitting libFuzzer's 2 GiB RSS limit in a 10 s run (~60k inputs). Capping each
-/// process at 20,000 runs keeps ASan shadow RSS around ~400 MiB while still fuzzing every PR.
-const SNAPSHOT_MAX_RUNS_PER_PROCESS: u64 = 20_000;
+/// A small quarantine and a prompt release of freed pages keep the allocator small while a target builds an
+/// engine per input.
+///
+/// `clear_shadow_mmap_threshold` keeps the shadow memory small. The engine maps its terminal pages (388 KiB
+/// each) directly, and Zig's page allocator asks for each new one just below the last, so on Linux they move
+/// down through the address space although every one is unmapped again. AddressSanitizer clears the shadow of
+/// each mapping, by default with zeros written over it when it is under 64 KiB, as a page's 48.5 KiB is: about
+/// 200 KiB more resident memory an input on `vt`, and the 2 GiB limit within 10 s. Above the threshold it maps
+/// fresh shadow instead, which takes no memory until it is used.
+const ASAN_OPTIONS: &str =
+    "quarantine_size_mb=16:max_redzone=64:allocator_release_to_os_interval_ms=50:clear_shadow_mmap_threshold=4096";
+
+/// The most inputs one process may run of a target that builds real engines, on every platform.
+///
+/// The shadow page two neighbouring mappings share is still written (see [`ASAN_OPTIONS`]), so memory grows by
+/// about 17 KiB an input on `vt` and by more on a `snapshot` corpus full of snapshots that restore. These caps
+/// keep a process under libFuzzer's 2 GiB limit; the nightly workflow runs one process after another.
+fn max_runs_per_process(target: &str) -> Option<u64> {
+    match target {
+        "snapshot" => Some(20_000),
+        "vt" | "kitty_apc" => Some(50_000),
+        _ => None,
+    }
+}
 
 /// Builds the libFuzzer flags for one fuzzing pass of `target`.
 fn fuzz_flags(target: &str, config: &Config) -> Vec<String> {
@@ -146,12 +165,7 @@ fn fuzz_flags(target: &str, config: &Config) -> Vec<String> {
     if config.seconds > 0 {
         flags.push(format!("-max_total_time={}", config.seconds));
     }
-    let runs = if target == "snapshot" {
-        Some(config.runs.map_or(SNAPSHOT_MAX_RUNS_PER_PROCESS, |r| r.min(SNAPSHOT_MAX_RUNS_PER_PROCESS)))
-    } else {
-        config.runs
-    };
-    if let Some(runs) = runs {
+    if let Some(runs) = config.runs.into_iter().chain(max_runs_per_process(target)).min() {
         flags.push(format!("-runs={runs}"));
     }
     flags
@@ -175,12 +189,9 @@ fn run_libfuzzer(
 ) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
     cmd.current_dir(fuzz_dir).args(["+nightly", "fuzz", "run"]);
-    // Keep ASan quarantine small and release freed pages promptly so stateless per-input
-    // `GhosttyEngine` fuzzing does not accumulate multi-GiB dirty allocator slabs in 10s runs.
-    let base_asan = "quarantine_size_mb=16:max_redzone=64:allocator_release_to_os_interval_ms=50";
     let asan_opts = match std::env::var("ASAN_OPTIONS") {
-        Ok(existing) if !existing.trim().is_empty() => format!("{base_asan}:{existing}"),
-        _ => base_asan.to_owned(),
+        Ok(existing) if !existing.trim().is_empty() => format!("{ASAN_OPTIONS}:{existing}"),
+        _ => ASAN_OPTIONS.to_owned(),
     };
     cmd.env("ASAN_OPTIONS", asan_opts);
     if let Some(triple) = &config.target_triple {
@@ -377,5 +388,21 @@ path = "fuzz_targets/kitty_apc.rs"
         assert_eq!(fuzz_flags("snapshot", &small_runs), vec!["-max_len=65536", "-max_total_time=10", "-runs=500"]);
         let huge_runs = Config { runs: Some(100_000), ..Config::default() };
         assert_eq!(fuzz_flags("snapshot", &huge_runs), vec!["-max_len=65536", "-max_total_time=10", "-runs=20000"]);
+        assert_eq!(fuzz_flags("vt", &default_cfg), vec!["-max_len=65536", "-max_total_time=10", "-runs=50000"]);
+        assert_eq!(fuzz_flags("kitty_apc", &huge_runs), vec!["-max_len=65536", "-max_total_time=10", "-runs=50000"]);
+        assert_eq!(fuzz_flags("wire", &huge_runs), vec!["-max_len=65536", "-max_total_time=10", "-runs=100000"]);
+    }
+
+    /// The nightly run has the smoke run's memory limit, so it needs the same options and no larger caps.
+    #[test]
+    fn the_nightly_workflow_bounds_memory_as_the_smoke_run_does() {
+        let workflow = include_str!("../../.github/workflows/fuzz.yml");
+        // By line, whatever line endings a Windows checkout has
+        let has = |wanted: &str| workflow.lines().any(|line| line.trim() == wanted);
+        assert!(has(&format!("ASAN_OPTIONS: {ASAN_OPTIONS}")), "fuzz.yml has other options");
+        for (targets, first) in [("snapshot", "snapshot"), ("vt | kitty_apc", "vt")] {
+            let arm = format!("{targets}) runs={} ;;", max_runs_per_process(first).unwrap());
+            assert!(has(&arm), "fuzz.yml has no `{arm}`");
+        }
     }
 }
